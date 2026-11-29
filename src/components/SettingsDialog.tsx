@@ -136,18 +136,19 @@ export function SettingsDialog() {
             aria-modal="true"
             aria-label={t('settings.title')}
             tabIndex={-1}
-            className="panel w-full max-w-md p-6 outline-none"
+            className="panel flex max-h-[calc(100vh-2rem)] w-full max-w-md flex-col p-6 outline-none"
             initial={{ opacity: 0, scale: 0.96, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.97, y: 4 }}
             transition={{ duration: 0.18, ease: 'easeOut' }}
             onClick={(event) => event.stopPropagation()}
           >
-            <h2 className="text-base font-semibold text-zinc-100">
+            <h2 className="shrink-0 text-base font-semibold text-zinc-100">
               {t('settings.title')}
             </h2>
 
-            <div className="mt-5 flex flex-col gap-5">
+            {/* Scrolls when the window is too short; the title and buttons stay visible. */}
+            <div className="-mx-1 mt-5 flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-1">
               {/* Max concurrent jobs */}
               <div>
                 <div className="flex items-center justify-between gap-3">
@@ -384,7 +385,7 @@ export function SettingsDialog() {
             </div>
 
             {/* Footer */}
-            <div className="mt-6 flex items-center justify-end gap-2">
+            <div className="mt-6 flex shrink-0 items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setSettingsOpen(false)}
