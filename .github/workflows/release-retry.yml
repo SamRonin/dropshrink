@@ -5,21 +5,20 @@ name: Release retry
 # ~15 minutes without a runner being assigned. This companion workflow keeps
 # the Release pipeline alive:
 #
-#   * When a Release run fails because macOS build jobs were cancelled in the
-#     runner queue (no steps executed), re-run exactly those jobs — up to
-#     MAX_ATTEMPTS per push — so a temporary capacity shortage never breaks a
-#     release permanently.
-#   * When a Release run fully succeeds, publish the draft release with the
-#     version's bilingual release notes.
+#   * When a Release run failed **only** because macOS build jobs were
+#     cancelled in the runner queue (no step executed), re-run exactly those
+#     jobs — one API call per job id, up to MAX_ATTEMPTS per tag — so a
+#     temporary capacity shortage never breaks a release permanently.
+#     Genuine failures (Linux, Windows, a macOS build error, a failing verify
+#     job) are never re-run and never masked by an auto-retry.
+#   * When a Release run fully succeeded, publish the draft release — but only
+#     after verifying that every expected platform artifact is actually
+#     attached, so an incomplete build can never be published.
 #
 on:
   workflow_run:
     workflows: [Release]
     types: [completed]
-
-permissions:
-  actions: write
-  contents: write
 
 concurrency:
   group: release-retry-${{ github.event.workflow_run.id }}
@@ -30,46 +29,129 @@ env:
 
 jobs:
   rerun-starved-macos:
-    name: Re-run starved macOS builds
+    name: Re-run starved macOS build jobs
     if: github.event.workflow_run.conclusion == 'failure'
     runs-on: ubuntu-latest
+    permissions:
+      # Least privilege: re-running individual jobs is all this job needs.
+      actions: write
     steps:
-      - name: Re-run cancelled macOS build jobs (bounded by attempt count)
+      - name: Re-run only the starved macOS build jobs (bounded by attempt count)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         run: |
           set -euo pipefail
-          echo "Release run $RUN_ID failed (attempt $ATTEMPT of max $MAX_ATTEMPTS)."
+          echo "Release run $RUN_ID failed (attempt $ATTEMPT of max $MAX_ATTEMPTS)." | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
             echo "::warning::Auto-retry limit ($MAX_ATTEMPTS attempts) reached — manual intervention required."
             echo "Re-run the failed macOS jobs at: ${{ github.event.workflow_run.html_url }}"
             exit 1
           fi
 
-          # A "starved" job never ran a single step: it was cancelled while
-          # waiting for a hosted runner. Genuine build failures ran steps and
-          # must NOT be retried automatically.
-          STALE=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs" \
-            --jq '[.jobs[] | select(.name | test("macos")) | select(.conclusion == "cancelled" and (.steps | length == 0))] | length')
-          echo "Starved (cancelled with 0 steps) macOS jobs: $STALE"
-          if [ "$STALE" -eq 0 ]; then
-            echo "No starved macOS jobs — this failure is real, not a runner shortage."
+          # Inspect every job of the failed run (paginate for large matrices).
+          # A job counts as "starved" only when ALL of the following hold:
+          #   * it is a macOS build job (the saturated arm64/x64 pool),
+          #   * its conclusion is "cancelled",
+          #   * it never ran a single step (cancelled while waiting for a
+          #     hosted runner to be assigned).
+          # Everything else — a real Linux/Windows failure, a macOS job that
+          # failed during its build, a failing verify job, a cancelled
+          # non-macOS job — is a genuine failure: rerunning anything would
+          # either hide it or burn runners pointlessly, so the workflow
+          # refuses to retry and leaves the failure visible.
+          JOBS="$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | {"id": .id, "name": .name, "conclusion": .conclusion, "steps": (.steps | length)}')"
+          STARVED_IDS="$(echo "$JOBS" | jq -r '
+            select(.conclusion == "cancelled" and .steps == 0 and (.name | test("macos"))) | .id' | sort -u)"
+          GENUINE="$(echo "$JOBS" | jq -r '
+            select(
+              .conclusion == "failure" or .conclusion == "startup_failure" or
+              (.conclusion == "cancelled" and ((.name | test("macos") | not) or .steps > 0))
+            ) | .name' | sort -u)"
+
+          STARVED_COUNT="$(echo -n "$STARVED_IDS" | grep -c '^' || true)"
+          echo "Starved (cancelled with 0 steps) macOS jobs: $STARVED_COUNT" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          if [ "$STARVED_COUNT" -eq 0 ]; then
+            echo "No starved macOS jobs — this failure is real, not a runner shortage." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if [ -n "$GENUINE" ]; then
+            echo "::error::The run also contains genuine failures — they must not be auto-retried:"
+            echo "$GENUINE" | sed 's/^/  - /' | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "Investigate these jobs first: ${{ github.event.workflow_run.html_url }}"
             exit 1
           fi
 
+          echo "Re-running only the starved macOS jobs (by job id):" | tee -a "$GITHUB_STEP_SUMMARY"
           sleep 120   # small backoff before re-entering the provisioning queue
-          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/rerun-failed-jobs"
-          echo "Re-run requested (next attempt: $((ATTEMPT + 1)))."
+          RERUNNED=0
+          for JOB_ID in $STARVED_IDS; do
+            JOB_NAME="$(echo "$JOBS" | jq -r "select(.id == $JOB_ID) | .name")"
+            if gh api -X POST "repos/$GITHUB_REPOSITORY/actions/jobs/$JOB_ID/rerun" >/dev/null; then
+              echo "  - rerun requested: $JOB_NAME (id $JOB_ID)" | tee -a "$GITHUB_STEP_SUMMARY"
+              RERUNNED=$((RERUNNED + 1))
+            else
+              echo "::warning::Re-run request failed for job $JOB_NAME (id $JOB_ID)."
+            fi
+          done
+          if [ "$RERUNNED" -eq 0 ]; then
+            echo "::error::No re-run request succeeded — manual intervention required."
+            exit 1
+          fi
+          echo "Re-run requested for $RERUNNED job(s); next attempt: $((ATTEMPT + 1)) of $MAX_ATTEMPTS." | tee -a "$GITHUB_STEP_SUMMARY"
 
   publish-release:
     name: Publish draft release when complete
     if: github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
+    permissions:
+      # Least privilege: publishing the draft release is all this job needs.
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Verify the build artifacts are complete before publishing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          # Every artifact the release matrix is expected to attach: Linux
+          # (AppImage + zsync + deb), Windows x64/arm64 (MSI + NSIS setup) and
+          # macOS x64/arm64 (DMG + updater app.tar.gz).
+          REQUIRED=(
+            "DropShrink_${VERSION}_aarch64.dmg"
+            "DropShrink_${VERSION}_x64.dmg"
+            "DropShrink_${VERSION}_arm64_en-US.msi"
+            "DropShrink_${VERSION}_x64_en-US.msi"
+            "DropShrink_${VERSION}_arm64-setup.exe"
+            "DropShrink_${VERSION}_x64-setup.exe"
+            "DropShrink_${VERSION}_amd64.AppImage"
+            "DropShrink_${VERSION}_amd64.AppImage.zsync"
+            "DropShrink_${VERSION}_amd64.deb"
+            "DropShrink_aarch64.app.tar.gz"
+            "DropShrink_x64.app.tar.gz"
+          )
+          ASSETS="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          MISSING=0
+          for name in "${REQUIRED[@]}"; do
+            if ! grep -qx "$name" <<< "$ASSETS"; then
+              echo "::error::Release $TAG is missing asset: $name"
+              MISSING=1
+            fi
+          done
+          if [ "$MISSING" -ne 0 ]; then
+            echo "Refusing to publish an incomplete release — the draft stays unpublished for manual inspection."
+            exit 1
+          fi
+          EXPECTED_COUNT=${#REQUIRED[@]}
+          echo "All $EXPECTED_COUNT expected artifacts are attached to $TAG."
 
       - name: Publish the draft release with bilingual notes
         env:

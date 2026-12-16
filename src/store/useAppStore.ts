@@ -42,6 +42,8 @@ interface AppState {
   /** Reset a finished job to the queued state (retry initiated by the user). */
   resetJob: (id: string) => void
   removeJob: (id: string) => void
+  /** Remove several jobs at once (failed enqueue-start cleanup). */
+  removeJobs: (ids: string[]) => void
   clearFinished: () => void
 
   // Dropzone
@@ -89,9 +91,19 @@ export const useAppStore = create<AppState>((set) => ({
       // Events for jobs the UI no longer knows about (removed or cleared on
       // either side) must never re-create or mutate phantom state.
       if (!target) return {}
+      // Events from a superseded attempt (older generation than the one the
+      // job is on) must be ignored entirely — a stale worker may still emit
+      // progress or a terminal event after a retry started.
+      if (update.generation !== undefined && update.generation < target.generation) {
+        return {}
+      }
+      const isNewGeneration =
+        update.generation !== undefined && update.generation > target.generation
       // A late non-terminal event (e.g. a progress tick racing with the kill
-      // of the ffmpeg process) must not un-finish a finished job.
+      // of the ffmpeg process) must not un-finish a finished job. Events that
+      // open a new generation (retry) are exempt — they legitimately reset it.
       if (
+        !isNewGeneration &&
         isFinished(target.status) &&
         update.status !== undefined &&
         !isFinished(update.status)
@@ -104,6 +116,10 @@ export const useAppStore = create<AppState>((set) => ({
             ? {
                 ...job,
                 status: update.status ?? job.status,
+                generation:
+                  update.generation !== undefined && update.generation > job.generation
+                    ? update.generation
+                    : job.generation,
                 progress:
                   update.progress === undefined ? job.progress : update.progress,
                 etaSecs:
@@ -146,6 +162,10 @@ export const useAppStore = create<AppState>((set) => ({
       ),
     })),
   removeJob: (id) => set((state) => ({ jobs: state.jobs.filter((j) => j.id !== id) })),
+  removeJobs: (ids) => {
+    const gone = new Set(ids)
+    set((state) => ({ jobs: state.jobs.filter((j) => !gone.has(j.id)) }))
+  },
   clearFinished: () => set((state) => ({ jobs: state.jobs.filter((j) => !isFinished(j.status)) })),
 
   isDragging: false,
@@ -162,7 +182,13 @@ export const useAppStore = create<AppState>((set) => ({
 
 /** Selector helper: number of jobs currently queued/processing. */
 export function activeJobCount(jobs: Job[]): number {
-  return jobs.filter((j) => j.status === 'queued' || j.status === 'probing' || j.status === 'processing').length
+  return jobs.filter(
+    (j) =>
+      j.status === 'queued' ||
+      j.status === 'probing' ||
+      j.status === 'processing' ||
+      j.status === 'canceling',
+  ).length
 }
 
 /** Selector helper: number of finished jobs (done/error/canceled). */

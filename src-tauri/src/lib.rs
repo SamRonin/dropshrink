@@ -35,6 +35,7 @@ pub fn run() {
             commands::detect_ffmpeg,
             commands::redetect_ffmpeg,
             commands::enqueue_files,
+            commands::start_jobs,
             commands::take_pending_open,
             commands::cancel_job,
             commands::retry_job,

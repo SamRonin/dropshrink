@@ -37,6 +37,7 @@ export const STATUS_LABEL_KEYS: Record<JobStatus, string> = {
   queued: 'status.queued',
   probing: 'status.probing',
   processing: 'status.processing',
+  canceling: 'status.canceling',
   done: 'status.done',
   error: 'status.error',
   canceled: 'status.canceled',
@@ -67,6 +68,20 @@ export function translateBackendError(
   const notFound = message.match(/^file_not_found: (.+)$/)
   if (notFound) {
     return `${t('error.file_not_found')} — ${notFound[1]}`
+  }
+  const notReadable = message.match(/^file_not_readable: (.+)$/)
+  if (notReadable) {
+    return `${t('error.file_not_readable')} — ${notReadable[1]}`
+  }
+  const permissionDenied = message.match(/^file_permission_denied: (.+)$/)
+  if (permissionDenied) {
+    return `${t('error.file_permission_denied')} — ${permissionDenied[1]}`
+  }
+  const settingsFailed = message.match(
+    /^settings_(dir|write|serialize)_failed: (.+)$/,
+  )
+  if (settingsFailed) {
+    return `${t('error.settings_save')} — ${settingsFailed[2]}`
   }
   return message
 }

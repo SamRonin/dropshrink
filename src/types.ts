@@ -11,6 +11,7 @@ export type JobStatus =
   | 'queued'
   | 'probing'
   | 'processing'
+  | 'canceling'
   | 'done'
   | 'error'
   | 'canceled'
@@ -34,11 +35,16 @@ export interface Job {
   error: string | null
   /** Non-fatal note (i18n `warning.*` key), e.g. CPU fallback, output removed. */
   warning: string | null
+  /** Attempt counter; bumped on every retry. Events from older attempts are
+   *  rejected by the store so a stale worker can never repaint a new run. */
+  generation: number
 }
 
 /** Payload of the `job-update` event emitted by the Rust backend. */
 export interface JobUpdate {
   id: string
+  /** Attempt this event belongs to; older generations are ignored. */
+  generation?: number
   status?: JobStatus
   progress?: number | null
   etaSecs?: number | null

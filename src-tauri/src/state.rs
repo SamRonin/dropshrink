@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use tokio::sync::Notify;
@@ -8,6 +8,7 @@ use tokio::sync::Notify;
 use crate::detect::FfmpegStatus;
 use crate::jobs::JobKind;
 use crate::jobs::JobStatus;
+use crate::jobs::JobUpdate;
 use crate::jobs::Preset;
 use crate::settings::Settings;
 
@@ -30,22 +31,38 @@ pub struct JobSpec {
 pub struct JobControl {
     pub spec: JobSpec,
     /// Latest lifecycle status reported by the runner. Source of truth for
-    /// which jobs may be retried or removed from the registry.
+    /// which jobs may be retried or removed from the registry. `Canceled` is
+    /// only ever written by the worker itself after the process really died
+    /// and cleanup finished — the UI-visible request to cancel is `Canceling`.
     pub status: JobStatus,
     /// Set when the user cancels. Never reset by the worker itself — only
     /// `retry_job` clears it, and only once the previous attempt stopped.
     pub cancel: Arc<AtomicBool>,
-    /// Kill switch of the running encode, registered by the runner while its
-    /// ffmpeg child is alive. `cancel_job` signals it and the waiter task —
-    /// which exclusively owns the child process — stops it immediately.
-    /// (Waiting on a shared `Mutex<Child>` made `cancel_job` block until the
-    /// encode finished, so ffmpeg was never actually stopped early.)
+    /// Notified when a cancel is requested, so a worker parked while waiting
+    /// for a free slot wakes up and exits promptly instead of waiting for a
+    /// slot it would never use.
+    pub cancel_notify: Arc<Notify>,
+    /// Kill switch of the running probe/encode, registered by the runner while
+    /// its ffmpeg/ffprobe child is alive. `cancel_job` signals it and the
+    /// waiter task — which exclusively owns the child process — stops it
+    /// immediately. (Waiting on a shared `Mutex<Child>` made `cancel_job`
+    /// block until the encode finished, so ffmpeg was never actually stopped
+    /// early.)
     pub kill: Option<Arc<Notify>>,
     /// Bumped on every retry. Workers capture their generation at spawn time
     /// and exit if it changed, so a stale worker (e.g. one that was still
     /// waiting for a slot when the job was canceled and retried) can never
     /// run the same job alongside its replacement.
     pub generation: u64,
+    /// `true` once the worker of the current generation fully exited — after
+    /// the process (if any) was stopped and its cleanup finished. Together
+    /// with a terminal `status` this is the proof that a retry/removal cannot
+    /// collide with a still-running attempt.
+    pub worker_done: bool,
+    /// `true` when a worker was spawned for the current generation. Guards
+    /// `start_jobs`/`retry_job` against spawning a second worker for the same
+    /// attempt; reset when a new generation starts.
+    pub started: bool,
 }
 
 impl JobControl {
@@ -54,8 +71,11 @@ impl JobControl {
             spec,
             status: JobStatus::Queued,
             cancel: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
             kill: None,
             generation: 0,
+            worker_done: false,
+            started: false,
         }
     }
 
@@ -65,10 +85,12 @@ impl JobControl {
         self.status.is_terminal()
     }
 
-    /// Active states: a worker task exists and may still touch disk or emit
-    /// events, so the job must stay in the registry.
-    pub fn is_active(&self) -> bool {
-        !self.is_finished()
+    /// The attempt really ended: terminal status **and** the worker exited
+    /// after stopping its process and finishing cleanup. Only this clears a
+    /// job for retry/removal — a bare terminal status is not enough (a
+    /// canceled encode may still be shutting down).
+    pub fn is_fully_finished(&self) -> bool {
+        self.status.is_terminal() && self.worker_done
     }
 }
 
@@ -177,10 +199,6 @@ impl AppState {
         self.jobs.lock().unwrap().contains_key(id)
     }
 
-    pub fn job_generation(&self, id: &str) -> Option<u64> {
-        self.jobs.lock().unwrap().get(id).map(|c| c.generation)
-    }
-
     /// True while `generation` is still the job's current one and the job
     /// still exists (was not removed). Stale workers use this to exit.
     pub fn is_current_generation(&self, id: &str, generation: u64) -> bool {
@@ -191,9 +209,10 @@ impl AppState {
             .is_some_and(|c| c.generation == generation)
     }
 
-    /// Update the lifecycle status. Non-terminal updates never overwrite a
-    /// terminal one, so late events (progress ticks arriving after a cancel)
-    /// cannot resurrect a finished job.
+    /// Update the lifecycle status directly. Test-only helper: production code
+    /// goes through `apply_update` (the central generation gate) or the
+    /// cancel/retry core, which mutate the registry under their own locks.
+    #[cfg(test)]
     pub fn set_job_status(&self, id: &str, status: JobStatus) {
         let mut jobs = self.jobs.lock().unwrap();
         if let Some(control) = jobs.get_mut(id) {
@@ -204,28 +223,78 @@ impl AppState {
         }
     }
 
-    /// Remove a finished job, returning its spec. Refuses active jobs so no
-    /// worker task or child process is left unmanaged. Unknown ids resolve to
-    /// `Ok(None)` (already removed) to keep the operation idempotent.
+    /// Central, atomic gate for every worker-originated state/progress change
+    /// (and therefore every event the worker may emit). Checks the generation
+    /// and the update rules **under the same lock** that decides the outcome,
+    /// so a retry racing with a worker update can never interleave: either
+    /// the update belongs to the current generation and is applied, or it is
+    /// dropped entirely — including on the wire.
+    ///
+    /// Returns the stamped update to emit, or `None` when the update must be
+    /// silently discarded:
+    /// - unknown job (removed),
+    /// - update from a superseded (stale) generation,
+    /// - any non-terminal update while a cancel was requested or the attempt
+    ///   already ended (`Canceling` protection / no resurrection).
+    pub fn apply_update(
+        &self,
+        id: &str,
+        generation: u64,
+        mut update: JobUpdate,
+    ) -> Option<JobUpdate> {
+        let mut jobs = self.jobs.lock().unwrap();
+        let control = jobs.get_mut(id)?;
+        if control.generation != generation {
+            return None;
+        }
+        let cancel_requested = control.cancel.load(Ordering::SeqCst);
+        let incoming = update.status;
+        if let Some(status) = incoming {
+            if !status.is_terminal() {
+                // A cancel was requested (or already finished the attempt):
+                // the worker must not drag the job back into a work state.
+                if cancel_requested || control.is_finished() {
+                    return None;
+                }
+            }
+        } else if cancel_requested || control.is_finished() {
+            // Progress-only ticks after a cancel or after the attempt ended
+            // are inert noise — drop them before they can reach the UI.
+            return None;
+        }
+        if let Some(status) = incoming {
+            control.status = status;
+        }
+        update.generation = Some(generation);
+        Some(update)
+    }
+
+    /// Remove a fully finished job (terminal status **and** exited worker),
+    /// returning its spec. Refuses anything else so no worker task or child
+    /// process is ever left unmanaged — a canceled job whose worker is still
+    /// killing ffmpeg / cleaning up stays in the registry until it settles.
+    /// Unknown ids resolve to `Ok(None)` (already removed) to keep the
+    /// operation idempotent.
     pub fn remove_finished_job(&self, id: &str) -> Result<Option<JobSpec>, ()> {
         let mut jobs = self.jobs.lock().unwrap();
         let Some(control) = jobs.get(id) else {
             return Ok(None);
         };
-        if control.is_active() {
+        if !control.is_fully_finished() {
             return Err(());
         }
         let control = jobs.remove(id).expect("job checked above");
         Ok(Some(control.spec))
     }
 
-    /// Remove every finished (done/error/canceled) job. Returns the number of
-    /// removed jobs. Active jobs are never touched.
+    /// Remove every fully finished (done/error/canceled + worker exited) job.
+    /// Returns the number of removed jobs. Anything whose attempt is still
+    /// stopping or cleaning up is never touched.
     pub fn clear_finished_jobs(&self) -> usize {
         let mut jobs = self.jobs.lock().unwrap();
         let finished: Vec<String> = jobs
             .iter()
-            .filter(|(_, control)| control.is_finished())
+            .filter(|(_, control)| control.is_fully_finished())
             .map(|(id, _)| id.clone())
             .collect();
         for id in &finished {
@@ -393,36 +462,39 @@ mod tests {
         assert!(matches!(jobs["j1"].status, JobStatus::Canceled));
     }
 
-    #[test]
-    fn remove_finished_job_rules() {
-        let state = state_with_max(2);
-        register(&state, "done-job");
-        register(&state, "active-job");
-
-        state.set_job_status("done-job", JobStatus::Done);
-        state.set_job_status("active-job", JobStatus::Processing);
-
-        // Unknown id → Ok(None), idempotent (e.g. already removed on the UI).
-        assert!(state
-            .remove_finished_job("never-registered")
-            .unwrap()
-            .is_none());
-        // Active job → refused.
-        assert!(state.remove_finished_job("active-job").is_err());
-        assert!(state.job_exists("active-job"));
-        // Finished job → removed, spec returned.
-        let removed = state.remove_finished_job("done-job").unwrap();
-        assert_eq!(
-            removed.expect("finished job must be removable").id,
-            "done-job"
-        );
-        assert!(!state.job_exists("done-job"));
-        // Removing again → Ok(None), stays idempotent.
-        assert!(state.remove_finished_job("done-job").unwrap().is_none());
+    /// Mark a job as fully finished the way the worker does: terminal status
+    /// first, then the worker-done marker once the attempt settled.
+    fn finish(state: &AppState, id: &str, status: JobStatus) {
+        state.set_job_status(id, status);
+        state.jobs.lock().unwrap().get_mut(id).unwrap().worker_done = true;
     }
 
     #[test]
-    fn clear_finished_only_removes_terminal_jobs() {
+    fn remove_requires_terminal_status_and_exited_worker() {
+        let state = state_with_max(2);
+        register(&state, "done-job");
+        register(&state, "canceling-job");
+
+        state.set_job_status("done-job", JobStatus::Done);
+        // Terminal status alone is not enough: the worker may still be
+        // cleaning up, so removal must be refused until worker_done lands.
+        assert!(state.remove_finished_job("done-job").is_err());
+        assert!(state.job_exists("done-job"));
+        finish(&state, "done-job", JobStatus::Done);
+        assert!(state.remove_finished_job("done-job").unwrap().is_some());
+
+        // A canceled-but-still-stopping attempt (Canceling) is never removable.
+        state.set_job_status("canceling-job", JobStatus::Canceling);
+        assert!(state.remove_finished_job("canceling-job").is_err());
+        finish(&state, "canceling-job", JobStatus::Canceled);
+        assert!(state
+            .remove_finished_job("canceling-job")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn clear_finished_only_removes_fully_finished_jobs() {
         let state = state_with_max(2);
         for (id, status) in [
             ("a", JobStatus::Done),
@@ -430,13 +502,24 @@ mod tests {
             ("c", JobStatus::Canceled),
             ("d", JobStatus::Processing),
             ("e", JobStatus::Queued),
+            ("f", JobStatus::Canceling),
         ] {
             register(&state, id);
             state.set_job_status(id, status);
         }
+        // "a" has a terminal status but its worker has not reported exit yet.
+        assert_eq!(state.clear_finished_jobs(), 0);
+        for (id, status) in [
+            ("a", JobStatus::Done),
+            ("b", JobStatus::Error),
+            ("c", JobStatus::Canceled),
+        ] {
+            finish(&state, id, status);
+        }
         assert_eq!(state.clear_finished_jobs(), 3);
         assert!(state.job_exists("d"));
         assert!(state.job_exists("e"));
+        assert!(state.job_exists("f"), "a stopping attempt is not clearable");
         assert!(!state.job_exists("a"));
         assert!(!state.job_exists("b"));
         assert!(!state.job_exists("c"));
@@ -447,13 +530,122 @@ mod tests {
     #[test]
     fn canceled_job_is_active_no_longer() {
         let control = JobControl::new(spec("x"));
-        assert!(control.is_active());
+        assert!(!control.is_finished());
         let mut control = control;
         control.status = JobStatus::Canceled;
         assert!(control.is_finished());
+        assert!(
+            !control.is_fully_finished(),
+            "terminal status without worker_done is not a real finish"
+        );
+        control.worker_done = true;
+        assert!(control.is_fully_finished());
         control.status = JobStatus::Error;
-        assert!(control.is_finished());
+        assert!(control.is_fully_finished());
         control.status = JobStatus::Done;
         assert!(control.is_finished());
+    }
+
+    // --- Central update gate (generation guard) -------------------------------
+
+    fn update(id: &str, status: JobStatus) -> JobUpdate {
+        JobUpdate {
+            status: Some(status),
+            ..JobUpdate::new(id)
+        }
+    }
+
+    #[test]
+    fn apply_update_stamps_and_applies_current_generation() {
+        let state = state_with_max(2);
+        register(&state, "j1");
+        let stamped = state
+            .apply_update("j1", 0, update("j1", JobStatus::Processing))
+            .expect("current-generation update must be accepted");
+        assert_eq!(stamped.generation, Some(0));
+        assert!(matches!(stamped.status, Some(JobStatus::Processing)));
+        assert!(matches!(
+            state.jobs.lock().unwrap()["j1"].status,
+            JobStatus::Processing
+        ));
+    }
+
+    #[test]
+    fn apply_update_drops_stale_generation() {
+        let state = state_with_max(2);
+        register(&state, "j1");
+        // The registry moved on to generation 1 (a retry happened).
+        state.jobs.lock().unwrap().get_mut("j1").unwrap().generation = 1;
+        // A stale worker (generation 0) may neither change the status ...
+        assert!(state
+            .apply_update("j1", 0, update("j1", JobStatus::Error))
+            .is_none());
+        // ... nor push progress.
+        let mut progress_only = JobUpdate::new("j1");
+        progress_only.progress = Some(Some(50.0));
+        assert!(state.apply_update("j1", 0, progress_only).is_none());
+        assert!(matches!(
+            state.jobs.lock().unwrap()["j1"].status,
+            JobStatus::Queued
+        ));
+    }
+
+    #[test]
+    fn apply_update_drops_work_states_after_cancel_request() {
+        let state = state_with_max(2);
+        register(&state, "j1");
+        state.jobs.lock().unwrap()["j1"]
+            .cancel
+            .store(true, Ordering::SeqCst);
+        state.set_job_status("j1", JobStatus::Canceling);
+
+        // Progress ticks racing with the kill are inert.
+        let mut progress_only = JobUpdate::new("j1");
+        progress_only.progress = Some(Some(42.0));
+        assert!(state.apply_update("j1", 0, progress_only).is_none());
+        // The worker cannot drag the job back into a work state either.
+        assert!(state
+            .apply_update("j1", 0, update("j1", JobStatus::Processing))
+            .is_none());
+
+        // Only the terminal report of the attempt itself passes.
+        let mut canceled = update("j1", JobStatus::Canceled);
+        canceled.error = Some(Some("error.canceled".into()));
+        assert!(state.apply_update("j1", 0, canceled).is_some());
+        assert!(matches!(
+            state.jobs.lock().unwrap()["j1"].status,
+            JobStatus::Canceled
+        ));
+    }
+
+    #[test]
+    fn apply_update_never_unfinishes() {
+        let state = state_with_max(2);
+        register(&state, "j1");
+        state.set_job_status("j1", JobStatus::Done);
+        assert!(state
+            .apply_update("j1", 0, update("j1", JobStatus::Processing))
+            .is_none());
+        assert!(matches!(
+            state.jobs.lock().unwrap()["j1"].status,
+            JobStatus::Done
+        ));
+        // Unknown job → dropped.
+        assert!(state
+            .apply_update("ghost", 0, update("ghost", JobStatus::Done))
+            .is_none());
+    }
+
+    #[test]
+    fn canceling_status_is_not_terminal() {
+        let state = state_with_max(2);
+        register(&state, "j1");
+        state.set_job_status("j1", JobStatus::Canceling);
+        let jobs = state.jobs.lock().unwrap();
+        assert!(!jobs["j1"].status.is_terminal());
+        assert!(
+            !jobs["j1"].is_fully_finished(),
+            "a canceling attempt stays under the worker's control"
+        );
     }
 }

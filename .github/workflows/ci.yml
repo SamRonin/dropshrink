@@ -10,6 +10,12 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Least privilege: CI only reads the repository (tests, builds, lint). It
+# never publishes anything, so nothing beyond `contents: read` is granted —
+# neither here nor per job.
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true

@@ -27,6 +27,10 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 # Deterministic paused-time scheduling for the queue/scheduler unit tests.
 tokio = { version = "1", features = ["test-util"] }
+# `tauri::test` provides a mock app handle so worker/lifecycle integration
+# tests can run the real runner code (spawn → probe → encode → settle)
+# without a windowing system. Test-only: it is never linked into the app.
+tauri = { version = "2", features = ["test"] }
 
 [profile.release]
 codegen-units = 1

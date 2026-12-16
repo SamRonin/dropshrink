@@ -20,6 +20,7 @@ function job(overrides: Partial<Job> = {}): Job {
     outputSize: null,
     error: null,
     warning: null,
+    generation: 0,
     ...overrides,
   }
 }
@@ -80,6 +81,7 @@ describe('STATUS_LABEL_KEYS', () => {
       'queued',
       'probing',
       'processing',
+      'canceling',
       'done',
       'error',
       'canceled',

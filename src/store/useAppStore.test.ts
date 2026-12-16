@@ -20,6 +20,7 @@ function job(overrides: Partial<Job> = {}): Job {
     outputSize: null,
     error: null,
     warning: null,
+    generation: 0,
     ...overrides,
   }
 }
@@ -91,6 +92,84 @@ describe('useAppStore — queue', () => {
     useAppStore.getState().applyUpdate({ id: 'a', status: 'error', error: 'error.encode_failed' })
     expect(useAppStore.getState().jobs[0].status).toBe('error')
     expect(useAppStore.getState().jobs[0].error).toBe('error.encode_failed')
+  })
+
+  // --- Generation guard -------------------------------------------------------
+
+  it('applyUpdate rejects events from an older generation (stale retry worker)', () => {
+    resetStore([job({ id: 'a', status: 'queued', generation: 1 })])
+    // The old attempt (generation 0) was superseded by a retry — its terminal
+    // event must not repaint the fresh attempt.
+    useAppStore.getState().applyUpdate({
+      id: 'a',
+      generation: 0,
+      status: 'error',
+      error: 'error.canceled',
+    })
+    expect(useAppStore.getState().jobs[0].status).toBe('queued')
+    expect(useAppStore.getState().jobs[0].error).toBeNull()
+    // A stale progress tick is equally inert.
+    useAppStore.getState().applyUpdate({ id: 'a', generation: 0, progress: 77 })
+    expect(useAppStore.getState().jobs[0].progress).toBeNull()
+  })
+
+  it('applyUpdate adopts a newer generation and resets stale fields', () => {
+    resetStore([
+      job({
+        id: 'a',
+        status: 'error',
+        error: 'error.encode_failed',
+        progress: 40,
+        outputPath: '/tmp/old.mp4',
+        generation: 0,
+      }),
+    ])
+    // The backend retry announces the fresh attempt with a bumped generation.
+    useAppStore.getState().applyUpdate({
+      id: 'a',
+      generation: 1,
+      status: 'queued',
+      progress: null,
+      error: null,
+    })
+    const current = useAppStore.getState().jobs[0]
+    expect(current.generation).toBe(1)
+    expect(current.status).toBe('queued')
+    expect(current.error).toBeNull()
+    expect(current.progress).toBeNull()
+  })
+
+  it('a fast-finished job never loses its final state (enqueue → immediate update)', () => {
+    // Regression for the enqueue race: the job is registered in the store
+    // first (two-phase start), so the very next event — even the final one of
+    // an instantly finished file — must land on the visible card.
+    resetStore([])
+    const newJob = job({ id: 'fast', status: 'queued' })
+    useAppStore.getState().addJobs([newJob])
+    useAppStore.getState().applyUpdate({
+      id: 'fast',
+      status: 'done',
+      progress: 100,
+      outputSize: 200,
+      outputPath: '/tmp/ds-clip.mp4',
+    })
+    const current = useAppStore.getState().jobs[0]
+    expect(current.status).toBe('done')
+    expect(current.progress).toBe(100)
+    expect(current.outputSize).toBe(200)
+  })
+
+  it('canceling keeps the card active and is not finished', () => {
+    resetStore([job({ id: 'a', status: 'canceling' })])
+    const jobs = useAppStore.getState().jobs
+    expect(activeJobCount(jobs)).toBe(1)
+    expect(finishedJobCount(jobs)).toBe(0)
+  })
+
+  it('removeJobs drops several cards at once', () => {
+    resetStore([job({ id: 'a' }), job({ id: 'b' }), job({ id: 'c' })])
+    useAppStore.getState().removeJobs(['a', 'c'])
+    expect(useAppStore.getState().jobs.map((j) => j.id)).toEqual(['b'])
   })
 
   it('resetJob returns a finished job to the queued state', () => {

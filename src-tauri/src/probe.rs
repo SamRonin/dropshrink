@@ -1,5 +1,12 @@
 use serde_json::Value;
 use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use tokio::sync::Notify;
+
+use crate::runner::PROBE_CANCELED;
+use crate::state::AppState;
 
 /// Metadata extracted with ffprobe; drives scaling caps and progress math.
 #[derive(Debug, Clone)]
@@ -49,6 +56,103 @@ pub async fn probe(ffprobe_path: &str, input: &Path) -> Result<MediaInfo, String
     let json: Value =
         serde_json::from_slice(&output.stdout).map_err(|e| format!("probe_parse_failed: {e}"))?;
 
+    parse_media_info(json)
+}
+
+/// Cancellable probe: registers the job's kill switch while ffprobe runs, so
+/// `cancel_job` stops the process promptly — probing cancellation behaves
+/// exactly like cancelling a running encode. On cancellation the child is
+/// killed, waited for, and `Err(PROBE_CANCELED)` is returned.
+pub async fn probe_cancellable(
+    state: &AppState,
+    id: &str,
+    ffprobe_path: &str,
+    input: &Path,
+) -> Result<MediaInfo, String> {
+    let mut child = match tokio::process::Command::new(ffprobe_path)
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(input)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => return Err(format!("probe_spawn_failed: {err}")),
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    // Register the kill switch so cancel_job can stop this probe promptly.
+    let kill_switch = Arc::new(Notify::new());
+    {
+        let mut jobs = state.jobs.lock().unwrap();
+        if let Some(control) = jobs.get_mut(id) {
+            let canceled = control.cancel.load(Ordering::SeqCst);
+            control.kill = Some(Arc::clone(&kill_switch));
+            if canceled {
+                // cancel_job ran before the switch existed — kill right away.
+                kill_switch.notify_one();
+            }
+        }
+    }
+
+    // Collect stdout (the JSON report) while the probe runs; stderr is drained
+    // (and ignored) so a chatty child can never deadlock on a full pipe.
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(stdout) = stdout {
+            use tokio::io::AsyncReadExt;
+            let mut reader = stdout;
+            let _ = reader.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    tokio::spawn(async move {
+        if let Some(mut stderr) = stderr {
+            use tokio::io::AsyncReadExt;
+            let mut sink = Vec::new();
+            let _ = stderr.read_to_end(&mut sink).await;
+        }
+    });
+
+    let result = tokio::select! {
+        status = child.wait() => {
+            let _ = status;
+            // Process exited on its own → finish reading the pipes.
+            let out = stdout_task.await.unwrap_or_default();
+            let json: Value = serde_json::from_slice(&out)
+                .map_err(|e| format!("probe_parse_failed: {e}"))?;
+            parse_media_info(json)
+        }
+        _ = kill_switch.notified() => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            Err(PROBE_CANCELED.to_string())
+        }
+    };
+
+    // Release the kill switch in the registry.
+    {
+        let mut jobs = state.jobs.lock().unwrap();
+        if let Some(control) = jobs.get_mut(id) {
+            control.kill = None;
+        }
+    }
+
+    result
+}
+
+fn parse_media_info(json: Value) -> Result<MediaInfo, String> {
     let mut info = MediaInfo {
         duration_secs: None,
         width: None,

@@ -45,11 +45,24 @@ export function DropZone() {
       api
         .enqueueFiles(validPaths, preset)
         .then((newJobs) => {
+          // Register the jobs in the store first — the workers only start
+          // after that, so even an instantly finished job cannot emit its
+          // final event before the card exists.
           addJobs(newJobs)
-          toast(
-            'success',
-            t('toast.enqueued', { count: formatNumber(newJobs.length, lang) }),
-          )
+          return api
+            .startJobs(newJobs.map((job) => job.id))
+            .then(() => {
+              toast(
+                'success',
+                t('toast.enqueued', { count: formatNumber(newJobs.length, lang) }),
+              )
+            })
+            .catch((err: unknown) => {
+              // A failed start must not leave dangling cards the backend will
+              // never update — drop them and report the error.
+              useAppStore.getState().removeJobs(newJobs.map((job) => job.id))
+              toast('error', translateBackendError(String(err), t))
+            })
         })
         .catch((err: unknown) => {
           const message = String(err)

@@ -86,13 +86,25 @@ pub fn load(app: &tauri::AppHandle) -> Settings {
         .unwrap_or_default()
 }
 
-pub fn save(path: &PathBuf, settings: &Settings) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(settings) {
-        let _ = std::fs::write(path, json);
-    }
+/// Persist settings atomically (write to a temp file next to the target, then
+/// rename over it) and report every filesystem error to the caller — a failed
+/// save must reach the UI as an error, never be swallowed.
+pub fn save(path: &PathBuf, settings: &Settings) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "settings_dir_failed: settings path has no parent".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("settings_dir_failed: {e}"))?;
+    let json = serde_json::to_string_pretty(settings)
+        .map_err(|e| format!("settings_serialize_failed: {e}"))?;
+    let tmp = parent.join(format!("settings.json.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, json).map_err(|e| format!("settings_write_failed: {e}"))?;
+    // The rename replaces the previous settings in one step; a crash halfway
+    // through the write can never corrupt the existing file.
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("settings_write_failed: {e}")
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -151,5 +163,80 @@ mod tests {
         assert!(serde_json::from_str::<Settings>(r#"{"theme": "blue"}"#).is_err());
         assert!(serde_json::from_str::<WebCodec>(r#""vp9""#).is_ok());
         assert!(serde_json::from_str::<ThemeMode>(r#""system""#).is_ok());
+    }
+
+    #[test]
+    fn save_persists_and_round_trips() {
+        let dir =
+            std::env::temp_dir().join(format!("dropshrink-settings-{}-ok", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nested").join("settings.json");
+
+        let settings = Settings {
+            max_concurrent: 4,
+            ..Default::default()
+        };
+        save(&path, &settings).expect("save into a creatable directory must succeed");
+        let loaded: Settings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(loaded.max_concurrent, 4);
+        // No temp leftovers next to the real file.
+        let parent = path.parent().unwrap();
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_reports_directory_creation_failures() {
+        // A *file* sits where the settings directory should be created, so
+        // create_dir_all cannot succeed — the error must surface, not vanish.
+        let dir =
+            std::env::temp_dir().join(format!("dropshrink-settings-{}-fail", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("nested");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let path = blocker.join("settings.json");
+
+        let err =
+            save(&path, &Settings::default()).expect_err("saving through a file path must fail");
+        assert!(
+            err.starts_with("settings_dir_failed") || err.starts_with("settings_write_failed"),
+            "got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_reports_write_failures() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("dropshrink-settings-{}-ro", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        // Read-only parent → the temp-file write fails.
+        let mut permissions = std::fs::metadata(&dir).unwrap().permissions();
+        permissions.set_mode(0o555);
+        std::fs::set_permissions(&dir, permissions).unwrap();
+
+        let result = save(&path, &Settings::default());
+        // Restore permissions first so the temp dir can be removed.
+        let mut permissions = std::fs::metadata(&dir).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&dir, permissions).unwrap();
+
+        let err = result.expect_err("saving into a read-only directory must fail");
+        assert!(
+            err.starts_with("settings_dir_failed") || err.starts_with("settings_write_failed"),
+            "got: {err}"
+        );
+        assert!(
+            !path.exists(),
+            "nothing may be written without verification"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
