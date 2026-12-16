@@ -55,8 +55,24 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    /// Clamp user-editable fields into their allowed ranges. Keeps settings
+    /// written by other versions readable: e.g. a stored `maxConcurrent: 16`
+    /// (accepted by old backend paths) is clamped to the UI/backend-wide
+    /// maximum instead of producing an out-of-range value.
+    pub fn sanitized(mut self) -> Self {
+        self.max_concurrent = self
+            .max_concurrent
+            .clamp(1, crate::state::MAX_CONCURRENT_SLOTS);
+        self
+    }
+}
+
 pub fn settings_path(app: &tauri::AppHandle) -> Option<PathBuf> {
-    app.path().app_config_dir().ok().map(|d| d.join("settings.json"))
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|d| d.join("settings.json"))
 }
 
 pub fn load(app: &tauri::AppHandle) -> Settings {
@@ -66,6 +82,7 @@ pub fn load(app: &tauri::AppHandle) -> Settings {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
+        .map(Settings::sanitized)
         .unwrap_or_default()
 }
 
@@ -75,5 +92,64 @@ pub fn save(path: &PathBuf, settings: &Settings) {
     }
     if let Ok(json) = serde_json::to_string_pretty(settings) {
         let _ = std::fs::write(path, json);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serde_uses_camel_case_keys() {
+        let settings = Settings::default();
+        let json = serde_json::to_value(&settings).unwrap();
+        let obj = json.as_object().unwrap();
+        for key in [
+            "maxConcurrent",
+            "webCodec",
+            "outputDir",
+            "stripMetadata",
+            "hwAccel",
+            "customFfmpegDir",
+            "theme",
+        ] {
+            assert!(obj.contains_key(key), "missing camelCase key: {key}");
+        }
+        let roundtrip: Settings = serde_json::from_value(json).unwrap();
+        assert_eq!(roundtrip.max_concurrent, settings.max_concurrent);
+        assert!(matches!(roundtrip.web_codec, WebCodec::H264));
+    }
+
+    #[test]
+    fn missing_fields_fall_back_to_defaults() {
+        // Settings files written by older versions may miss newer fields.
+        let legacy = r#"{"maxConcurrent": 3}"#;
+        let settings: Settings = serde_json::from_str(legacy).unwrap();
+        assert_eq!(settings.max_concurrent, 3);
+        assert!(settings.strip_metadata);
+        assert!(settings.hw_accel);
+        assert!(settings.output_dir.is_none());
+        assert!(matches!(settings.theme, ThemeMode::Dark));
+    }
+
+    #[test]
+    fn sanitized_clamps_out_of_range_concurrency() {
+        fn with_concurrent(n: u32) -> Settings {
+            Settings {
+                max_concurrent: n,
+                ..Default::default()
+            }
+        }
+        assert_eq!(with_concurrent(16).sanitized().max_concurrent, 8);
+        assert_eq!(with_concurrent(0).sanitized().max_concurrent, 1);
+        assert_eq!(with_concurrent(5).sanitized().max_concurrent, 5);
+    }
+
+    #[test]
+    fn serde_rejects_unknown_enum_values() {
+        assert!(serde_json::from_str::<Settings>(r#"{"webCodec": "av1"}"#).is_err());
+        assert!(serde_json::from_str::<Settings>(r#"{"theme": "blue"}"#).is_err());
+        assert!(serde_json::from_str::<WebCodec>(r#""vp9""#).is_ok());
+        assert!(serde_json::from_str::<ThemeMode>(r#""system""#).is_ok());
     }
 }

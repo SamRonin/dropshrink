@@ -58,16 +58,10 @@ pub fn pick_hw_encoder(codec: HwCodec, hw: &HwAccelStatus) -> Option<&'static st
 }
 
 fn base_args(input: &str, pre_input: &[&str]) -> Vec<String> {
-    let mut args: Vec<String> = [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-y",
-    ]
-    .iter()
-    .map(|s| (*s).to_string())
-    .collect();
+    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     for flag in pre_input {
         args.push((*flag).to_string());
     }
@@ -110,14 +104,24 @@ fn video_filter(cap_w: u32, cap_h: u32, info: &MediaInfo, vaapi: bool) -> String
 }
 
 fn audio_aac(args: &mut Vec<String>, kbps: u32, mono: bool) {
-    args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), format!("{kbps}k")]);
+    args.extend([
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        format!("{kbps}k"),
+    ]);
     if mono {
         args.extend(["-ac".into(), "1".into()]);
     }
 }
 
 fn audio_opus(args: &mut Vec<String>, kbps: u32) {
-    args.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), format!("{kbps}k")]);
+    args.extend([
+        "-c:a".into(),
+        "libopus".into(),
+        "-b:a".into(),
+        format!("{kbps}k"),
+    ]);
 }
 
 /// Encoder-specific quality flags. Values roughly mirror the CRF numbers of
@@ -172,7 +176,12 @@ fn hw_encoder_flags(args: &mut Vec<String>, encoder: &'static str) {
             "-tag:v".into(),
             "hvc1".into(),
         ]),
-        "h264_vaapi" => args.extend(["-c:v".into(), "h264_vaapi".into(), "-qp".into(), "26".into()]),
+        "h264_vaapi" => args.extend([
+            "-c:v".into(),
+            "h264_vaapi".into(),
+            "-qp".into(),
+            "26".into(),
+        ]),
         "hevc_vaapi" => args.extend([
             "-c:v".into(),
             "hevc_vaapi".into(),
@@ -251,7 +260,12 @@ pub fn plan_video(
             match hw_encoder {
                 Some(encoder) => {
                     hw_encoder_flags(&mut args, encoder);
-                    args.extend(["-maxrate".into(), "2400k".into(), "-bufsize".into(), "4800k".into()]);
+                    args.extend([
+                        "-maxrate".into(),
+                        "2400k".into(),
+                        "-bufsize".into(),
+                        "4800k".into(),
+                    ]);
                 }
                 None => args.extend([
                     "-c:v".into(),
@@ -353,7 +367,12 @@ pub fn plan_video(
 }
 
 /// Build the full ffmpeg argument list for an image job.
-pub fn build_image_args(preset: Preset, input: &str, output: &str, strip_metadata: bool) -> Vec<String> {
+pub fn build_image_args(
+    preset: Preset,
+    input: &str,
+    output: &str,
+    strip_metadata: bool,
+) -> Vec<String> {
     let mut args = base_args(input, &[]);
     if strip_metadata {
         strip_metadata_args(&mut args);
@@ -440,4 +459,289 @@ pub fn build_gif_args(
     args.extend(["-filter_complex".into(), filter]);
     args.push(output.into());
     args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(has_x265: bool, has_vp9: bool) -> FfmpegStatus {
+        FfmpegStatus {
+            ffmpeg_path: Some("/usr/bin/ffmpeg".into()),
+            ffprobe_path: Some("/usr/bin/ffprobe".into()),
+            version: Some("7.1".into()),
+            source: "system".into(),
+            has_x265,
+            has_vp9,
+            hw_accel: HwAccelStatus::default(),
+        }
+    }
+
+    fn media(w: u32, h: u32, fps: f32) -> MediaInfo {
+        MediaInfo {
+            duration_secs: Some(60.0),
+            width: Some(w),
+            height: Some(h),
+            fps: Some(fps),
+            has_audio: true,
+            video_codec: Some("h264".into()),
+        }
+    }
+
+    fn settings() -> Settings {
+        Settings::default()
+    }
+
+    fn arg<'a>(args: &'a [String], flag: &str) -> Option<&'a String> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+    }
+
+    #[test]
+    fn output_ext_follows_preset_and_codec_availability() {
+        assert_eq!(
+            output_ext(Preset::Telegram, JobKind::Video, WebCodec::H264, false),
+            "mp4"
+        );
+        assert_eq!(
+            output_ext(Preset::Telegram, JobKind::Image, WebCodec::H264, false),
+            "jpg"
+        );
+        assert_eq!(
+            output_ext(Preset::Web, JobKind::Image, WebCodec::Vp9, true),
+            "webp"
+        );
+        // Web video: VP9 only when the codec exists, else H.264 in mp4.
+        assert_eq!(
+            output_ext(Preset::Web, JobKind::Video, WebCodec::Vp9, true),
+            "webm"
+        );
+        assert_eq!(
+            output_ext(Preset::Web, JobKind::Video, WebCodec::Vp9, false),
+            "mp4"
+        );
+        assert_eq!(
+            output_ext(Preset::Web, JobKind::Video, WebCodec::H264, true),
+            "mp4"
+        );
+        assert_eq!(
+            output_ext(Preset::Extreme, JobKind::Video, WebCodec::H264, true),
+            "mp4"
+        );
+        assert_eq!(
+            output_ext(Preset::Extreme, JobKind::Image, WebCodec::H264, false),
+            "webp"
+        );
+    }
+
+    #[test]
+    fn telegram_plan_uses_cpu_h264_with_faststart() {
+        let args = plan_video(
+            Preset::Telegram,
+            &settings(),
+            &status(false, false),
+            "/in.mp4",
+            "/out.mp4",
+            &media(1920, 1080, 60.0),
+        )
+        .args;
+        assert_eq!(arg(&args, "-c:v").unwrap(), "libx264");
+        assert_eq!(arg(&args, "-crf").unwrap(), "24");
+        assert_eq!(arg(&args, "-movflags").unwrap(), "+faststart");
+        assert_eq!(arg(&args, "-preset").unwrap(), "medium");
+        // High-FPS input is capped at 30 and scaled to the 1280 cap.
+        let vf = arg(&args, "-vf").unwrap();
+        assert!(vf.contains("fps=30"));
+        assert!(vf.contains("1280"));
+        assert_eq!(args.last().unwrap(), "/out.mp4");
+    }
+
+    #[test]
+    fn metadata_handling_follows_strip_setting() {
+        let strip = plan_video(
+            Preset::Telegram,
+            &settings(),
+            &status(false, false),
+            "/in.mp4",
+            "/out.mp4",
+            &media(1280, 720, 24.0),
+        )
+        .args;
+        assert_eq!(arg(&strip, "-map_metadata").unwrap(), "-1");
+
+        let mut keep_settings = settings();
+        keep_settings.strip_metadata = false;
+        let keep = plan_video(
+            Preset::Telegram,
+            &keep_settings,
+            &status(false, false),
+            "/in.mp4",
+            "/out.mp4",
+            &media(1280, 720, 24.0),
+        )
+        .args;
+        assert_eq!(arg(&keep, "-map_metadata").unwrap(), "0");
+    }
+
+    #[test]
+    fn web_vp9_plan_uses_libvpx_with_opus() {
+        let mut web_settings = settings();
+        web_settings.web_codec = WebCodec::Vp9;
+        let args = plan_video(
+            Preset::Web,
+            &web_settings,
+            &status(false, true),
+            "/in.mkv",
+            "/out.webm",
+            &media(1920, 1080, 30.0),
+        )
+        .args;
+        assert_eq!(arg(&args, "-c:v").unwrap(), "libvpx-vp9");
+        assert_eq!(arg(&args, "-c:a").unwrap(), "libopus");
+        assert!(arg(&args, "-row-mt").is_some());
+    }
+
+    #[test]
+    fn extreme_plan_prefers_x265_over_x264() {
+        let args = plan_video(
+            Preset::Extreme,
+            &settings(),
+            &status(true, false),
+            "/in.mp4",
+            "/out.mp4",
+            &media(3840, 2160, 60.0),
+        )
+        .args;
+        assert_eq!(arg(&args, "-c:v").unwrap(), "libx265");
+        assert_eq!(arg(&args, "-tag:v").unwrap(), "hvc1");
+
+        let args = plan_video(
+            Preset::Extreme,
+            &settings(),
+            &status(false, false),
+            "/in.mp4",
+            "/out.mp4",
+            &media(3840, 2160, 60.0),
+        )
+        .args;
+        assert_eq!(arg(&args, "-c:v").unwrap(), "libx264");
+    }
+
+    #[test]
+    fn hw_encoder_is_picked_only_from_verified_list() {
+        let mut st = status(true, false);
+        st.hw_accel = HwAccelStatus {
+            available: true,
+            encoders: vec!["h264_nvenc".into()],
+            vendor: Some("nvidia".into()),
+        };
+        let mut hw_settings = settings();
+        hw_settings.hw_accel = true;
+        let plan = plan_video(
+            Preset::Telegram,
+            &hw_settings,
+            &st,
+            "/in.mp4",
+            "/out.mp4",
+            &media(1280, 720, 30.0),
+        );
+        assert_eq!(plan.hw_encoder, Some("h264_nvenc"));
+        let args = plan.args;
+        assert_eq!(arg(&args, "-c:v").unwrap(), "h264_nvenc");
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-hwaccel" && w[1] == "auto"));
+
+        // Disabled in settings → CPU path.
+        hw_settings.hw_accel = false;
+        let plan = plan_video(
+            Preset::Telegram,
+            &hw_settings,
+            &st,
+            "/in.mp4",
+            "/out.mp4",
+            &media(1280, 720, 30.0),
+        );
+        assert_eq!(plan.hw_encoder, None);
+        assert_eq!(arg(&plan.args, "-c:v").unwrap(), "libx264");
+    }
+
+    #[test]
+    fn pick_hw_encoder_respects_platform_and_availability() {
+        let hw = HwAccelStatus::default();
+        assert_eq!(pick_hw_encoder(HwCodec::H264, &hw), None);
+        let hw = HwAccelStatus {
+            available: true,
+            encoders: vec!["h264_nvenc".into(), "hevc_nvenc".into()],
+            vendor: None,
+        };
+        assert_eq!(pick_hw_encoder(HwCodec::H264, &hw), Some("h264_nvenc"));
+        assert_eq!(pick_hw_encoder(HwCodec::Hevc, &hw), Some("hevc_nvenc"));
+        // Listed encoder that the candidate set does not contain.
+        let hw = HwAccelStatus {
+            available: true,
+            encoders: vec!["av1_nvenc".into()],
+            vendor: None,
+        };
+        assert_eq!(pick_hw_encoder(HwCodec::H264, &hw), None);
+    }
+
+    #[test]
+    fn image_args_follow_preset_and_metadata_setting() {
+        let args = build_image_args(Preset::Web, "/in.png", "/out.webp", true);
+        assert_eq!(arg(&args, "-c:v").unwrap(), "libwebp");
+        assert_eq!(arg(&args, "-map_metadata").unwrap(), "-1");
+        assert_eq!(args.last().unwrap(), "/out.webp");
+
+        let args = build_image_args(Preset::Telegram, "/in.png", "/out.jpg", false);
+        assert!(
+            arg(&args, "-c:v").is_none(),
+            "Telegram images keep the default mjpeg encoder"
+        );
+        assert_eq!(arg(&args, "-map_metadata").unwrap(), "0");
+    }
+
+    #[test]
+    fn gif_args_keep_animation_with_palette() {
+        let args = build_gif_args(Preset::Telegram, "/in.gif", "/out.gif", true, Some(50.0));
+        let filter = arg(&args, "-filter_complex").unwrap();
+        assert!(
+            filter.starts_with("fps=25,"),
+            "fast source is frame-dropped"
+        );
+        assert!(filter.contains("palettegen"));
+        assert!(filter.contains("paletteuse"));
+        assert!(filter.contains("min(1280,iw)"), "never upscale");
+        assert_eq!(args.last().unwrap(), "/out.gif");
+
+        // Slower sources are not frame-duplicated.
+        let args = build_gif_args(Preset::Telegram, "/in.gif", "/out.gif", true, Some(12.0));
+        let filter = arg(&args, "-filter_complex").unwrap();
+        assert!(!filter.starts_with("fps="));
+    }
+
+    #[test]
+    fn progress_stream_flags_are_always_present() {
+        let args = plan_video(
+            Preset::Web,
+            &settings(),
+            &status(false, false),
+            "/in.mp4",
+            "/out.mp4",
+            &media(1280, 720, 30.0),
+        )
+        .args;
+        assert_eq!(arg(&args, "-progress").unwrap(), "pipe:1");
+        assert!(args.iter().any(|a| a == "-nostats"));
+        assert!(args.iter().any(|a| a == "-nostdin"));
+    }
+
+    #[test]
+    fn is_gif_matches_case_insensitively() {
+        assert!(is_gif("/a/b.gif"));
+        assert!(is_gif("/a/b.GIF"));
+        assert!(!is_gif("/a/b.mp4"));
+        assert!(!is_gif("/a/b.gifx"));
+    }
 }

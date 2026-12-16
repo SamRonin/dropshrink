@@ -39,6 +39,8 @@ interface AppState {
   jobs: Job[]
   addJobs: (jobs: Job[]) => void
   applyUpdate: (update: JobUpdate) => void
+  /** Reset a finished job to the queued state (retry initiated by the user). */
+  resetJob: (id: string) => void
   removeJob: (id: string) => void
   clearFinished: () => void
 
@@ -82,26 +84,63 @@ export const useAppStore = create<AppState>((set) => ({
       return { jobs: [...state.jobs, ...fresh] }
     }),
   applyUpdate: (update) =>
+    set((state) => {
+      const target = state.jobs.find((job) => job.id === update.id)
+      // Events for jobs the UI no longer knows about (removed or cleared on
+      // either side) must never re-create or mutate phantom state.
+      if (!target) return {}
+      // A late non-terminal event (e.g. a progress tick racing with the kill
+      // of the ffmpeg process) must not un-finish a finished job.
+      if (
+        isFinished(target.status) &&
+        update.status !== undefined &&
+        !isFinished(update.status)
+      ) {
+        return {}
+      }
+      return {
+        jobs: state.jobs.map((job) =>
+          job.id === update.id
+            ? {
+                ...job,
+                status: update.status ?? job.status,
+                progress:
+                  update.progress === undefined ? job.progress : update.progress,
+                etaSecs:
+                  update.etaSecs === undefined ? job.etaSecs : update.etaSecs,
+                fps: update.fps === undefined ? job.fps : update.fps,
+                kbps: update.kbps === undefined ? job.kbps : update.kbps,
+                outputPath:
+                  update.outputPath === undefined
+                    ? job.outputPath
+                    : update.outputPath,
+                outputSize:
+                  update.outputSize === undefined
+                    ? job.outputSize
+                    : update.outputSize,
+                warning:
+                  update.warning === undefined ? job.warning : update.warning,
+                error: update.error === undefined ? job.error : update.error,
+              }
+            : job,
+        ),
+      }
+    }),
+  resetJob: (id) =>
     set((state) => ({
       jobs: state.jobs.map((job) =>
-        job.id === update.id
+        job.id === id
           ? {
               ...job,
-              status: update.status ?? job.status,
-              progress:
-                update.progress === undefined ? job.progress : update.progress,
-              etaSecs: update.etaSecs === undefined ? job.etaSecs : update.etaSecs,
-              fps: update.fps === undefined ? job.fps : update.fps,
-              kbps: update.kbps === undefined ? job.kbps : update.kbps,
-              outputPath:
-                update.outputPath === undefined
-                  ? job.outputPath
-                  : update.outputPath,
-              outputSize:
-                update.outputSize === undefined ? job.outputSize : update.outputSize,
-              warning:
-                update.warning === undefined ? job.warning : update.warning,
-              error: update.error === undefined ? job.error : update.error,
+              status: 'queued',
+              progress: null,
+              etaSecs: null,
+              fps: null,
+              kbps: null,
+              outputPath: null,
+              outputSize: null,
+              warning: null,
+              error: null,
             }
           : job,
       ),

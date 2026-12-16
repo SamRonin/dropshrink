@@ -38,6 +38,8 @@ pub fn run() {
             commands::take_pending_open,
             commands::cancel_job,
             commands::retry_job,
+            commands::remove_job,
+            commands::clear_finished_jobs,
             commands::get_settings,
             commands::update_settings,
             commands::reveal_path,

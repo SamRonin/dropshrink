@@ -129,3 +129,112 @@ fn parse_bitrate_kbps(value: &str) -> Option<u64> {
     let num = value.split("kbits").next()?;
     num.trim().parse::<f64>().ok().map(|v| v as u64)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Backdate the throttle window so the next data line emits immediately.
+    fn unthrottle(parser: &mut ProgressParser) {
+        parser.last_emit = Instant::now() - Duration::from_millis(500);
+    }
+
+    #[test]
+    fn percent_and_eta_from_out_time_us() {
+        // ffmpeg reports microseconds in out_time_ms/out_time_us.
+        let mut parser = ProgressParser::new(Some(100.0));
+        // A fresh parser emits once immediately; consume that initial tick so
+        // data lines inside the throttle window stay silent.
+        assert!(parser.feed("warmup=1").is_some());
+        assert!(parser.feed("out_time_us=50000000").is_none());
+        let tick = parser.feed("progress=continue").unwrap();
+        assert!((tick.percent.unwrap() - 50.0).abs() < 0.01);
+        assert!(tick.eta_secs.is_none(), "no speed yet → no eta");
+        assert!(!tick.finished);
+    }
+
+    #[test]
+    fn eta_uses_speed() {
+        let mut parser = ProgressParser::new(Some(100.0));
+        assert!(parser.feed("warmup=1").is_some());
+        assert!(parser.feed("out_time_us=25000000").is_none());
+        assert!(parser.feed("speed=2.0x").is_none());
+        let tick = parser.feed("progress=continue").unwrap();
+        assert_eq!(tick.eta_secs, Some(37)); // (100-25)/2 = 37.5 → 37
+    }
+
+    #[test]
+    fn clock_string_and_fps_and_bitrate_parse() {
+        let mut parser = ProgressParser::new(Some(60.0));
+        assert!(parser.feed("warmup=1").is_some());
+        assert!(parser.feed("out_time=00:00:30.000000").is_none());
+        assert!(parser.feed("fps=24.5").is_none());
+        assert!(parser.feed("bitrate=1234.5kbits/s").is_none());
+        let tick = parser.feed("progress=continue").unwrap();
+        assert!((tick.percent.unwrap() - 50.0).abs() < 0.01);
+        assert_eq!(tick.fps, Some(24.5));
+        assert_eq!(tick.kbps, Some(1234));
+    }
+
+    #[test]
+    fn progress_end_reports_finished_and_eta_zero() {
+        let mut parser = ProgressParser::new(Some(60.0));
+        parser.feed("warmup=1");
+        parser.feed("out_time_us=60000000");
+        let tick = parser.feed("progress=end").unwrap();
+        assert!(tick.finished);
+        assert_eq!(tick.eta_secs, Some(0));
+    }
+
+    #[test]
+    fn percent_is_capped_at_99_until_exit() {
+        let mut parser = ProgressParser::new(Some(10.0));
+        parser.feed("warmup=1");
+        parser.feed("out_time_us=99999999");
+        let tick = parser.feed("progress=continue").unwrap();
+        assert_eq!(tick.percent, Some(99.0));
+    }
+
+    #[test]
+    fn na_values_and_garbage_are_tolerated() {
+        let mut parser = ProgressParser::new(None);
+        // Consume the constructor's initial emit, then check the garbage lines.
+        assert!(parser.feed("warmup=1").is_some());
+        assert!(parser.feed("out_time=N/A").is_none());
+        assert!(parser.feed("bitrate=N/A").is_none());
+        assert!(parser.feed("speed=NA").is_none());
+        assert!(parser.feed("fps=0").is_none()); // non-positive fps ignored
+        assert!(parser.feed("not-a-pair").is_none());
+        // No total duration → percent/eta stay None, no panic.
+        let tick = parser.feed("progress=continue").unwrap();
+        assert!(tick.percent.is_none());
+        assert!(tick.eta_secs.is_none());
+    }
+
+    #[test]
+    fn throttle_limits_emit_rate() {
+        let mut parser = ProgressParser::new(Some(60.0));
+        // The constructor back-dates last_emit → the very first feed emits.
+        assert!(parser.feed("out_time_us=1000000").is_some());
+        // Follow-up data inside the 250ms window must not emit again.
+        assert!(parser.feed("out_time_us=2000000").is_none());
+        unthrottle(&mut parser);
+        assert!(parser.feed("out_time_us=3000000").is_some());
+    }
+
+    #[test]
+    fn parse_clock_handles_hours_and_na() {
+        assert!((parse_clock("01:02:03").unwrap() - 3723.0).abs() < 0.001);
+        assert!((parse_clock("00:00:10.5").unwrap() - 10.5).abs() < 0.001);
+        assert!(parse_clock("N/A").is_none());
+        assert!(parse_clock("bad").is_none());
+    }
+
+    #[test]
+    fn parse_bitrate_variants() {
+        assert_eq!(parse_bitrate_kbps("8192kbits/s"), Some(8192));
+        assert_eq!(parse_bitrate_kbps("  512 kbits/s"), Some(512));
+        assert_eq!(parse_bitrate_kbps("N/A"), None);
+        assert_eq!(parse_bitrate_kbps("junk"), None);
+    }
+}

@@ -27,6 +27,17 @@ pub enum JobStatus {
     Canceled,
 }
 
+impl JobStatus {
+    /// Terminal states end a job's lifecycle; non-terminal updates arriving
+    /// afterwards are ignored so late events cannot un-finish a job.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            JobStatus::Done | JobStatus::Error | JobStatus::Canceled
+        )
+    }
+}
+
 /// A queue item as seen by the frontend. Mirrors `Job` in `src/types.ts`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

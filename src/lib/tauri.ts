@@ -30,6 +30,16 @@ export const api = {
 
   retryJob: (id: string) => invoke<Job | null>('retry_job', { id }),
 
+  /**
+   * Remove a finished (done/error/canceled) job from the backend registry so
+   * its memory is freed as well — the frontend list and the Rust-side map
+   * stay in sync. Refused for jobs that are still queued/probing/processing.
+   */
+  removeJob: (id: string) => invoke<void>('remove_job', { id }),
+
+  /** Remove every finished job from the backend registry. Returns the count. */
+  clearFinishedJobs: () => invoke<number>('clear_finished_jobs'),
+
   getSettings: () => invoke<AppSettings>('get_settings'),
 
   updateSettings: (settings: AppSettings) =>

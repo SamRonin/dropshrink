@@ -10,6 +10,7 @@ import { FolderOpen, UploadCloud } from 'lucide-react'
 
 import { PICK_FILES_EVENT } from '../hooks/useHotkeys'
 import { ALL_SUPPORTED_EXTENSIONS, api, fileExtension } from '../lib/tauri'
+import { translateBackendError } from '../lib/jobActions'
 import { formatNumber } from '../lib/format'
 import { useI18n } from '../i18n'
 import { useAppStore } from '../store/useAppStore'
@@ -52,10 +53,11 @@ export function DropZone() {
         })
         .catch((err: unknown) => {
           const message = String(err)
-          toast(
-            'error',
-            message.includes('ffmpeg_missing') ? t('error.ffmpeg_missing') : message,
-          )
+          if (message.includes('ffmpeg_missing')) {
+            toast('error', t('error.ffmpeg_missing'))
+          } else {
+            toast('error', translateBackendError(message, t))
+          }
         })
     },
     [addJobs, lang, preset, t, toast],
