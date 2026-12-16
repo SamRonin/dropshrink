@@ -54,11 +54,12 @@ jobs:
             target: x86_64-pc-windows-msvc
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
-          - os: macos-15
+          - os: macos-26
             target: aarch64-apple-darwin
-          # macos-13 runners were retired by GitHub (jobs queue forever);
-          # build the Intel bundle by cross-compiling from an arm64 runner.
-          - os: macos-15
+          # macos-13 runners were retired by GitHub and macos-15 can starve
+          # under heavy demand; macos-26 is the current arm64 image. Build the
+          # Intel bundle by cross-compiling from the same arm64 runner.
+          - os: macos-26
             target: x86_64-apple-darwin
 
     steps:
