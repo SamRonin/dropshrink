@@ -1,0 +1,88 @@
+name: Release retry
+
+# GitHub's macOS arm64 hosted runner pool is periodically saturated
+# (actions/runner-images #11881, #15291): queued jobs get cancelled after
+# ~15 minutes without a runner being assigned. This companion workflow keeps
+# the Release pipeline alive:
+#
+#   * When a Release run fails because macOS build jobs were cancelled in the
+#     runner queue (no steps executed), re-run exactly those jobs — up to
+#     MAX_ATTEMPTS per push — so a temporary capacity shortage never breaks a
+#     release permanently.
+#   * When a Release run fully succeeds, publish the draft release with the
+#     version's bilingual release notes.
+#
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: write
+
+concurrency:
+  group: release-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+env:
+  MAX_ATTEMPTS: 10
+
+jobs:
+  rerun-starved-macos:
+    name: Re-run starved macOS builds
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-run cancelled macOS build jobs (bounded by attempt count)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          echo "Release run $RUN_ID failed (attempt $ATTEMPT of max $MAX_ATTEMPTS)."
+          if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+            echo "::warning::Auto-retry limit ($MAX_ATTEMPTS attempts) reached — manual intervention required."
+            echo "Re-run the failed macOS jobs at: ${{ github.event.workflow_run.html_url }}"
+            exit 1
+          fi
+
+          # A "starved" job never ran a single step: it was cancelled while
+          # waiting for a hosted runner. Genuine build failures ran steps and
+          # must NOT be retried automatically.
+          STALE=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs" \
+            --jq '[.jobs[] | select(.name | test("macos")) | select(.conclusion == "cancelled" and (.steps | length == 0))] | length')
+          echo "Starved (cancelled with 0 steps) macOS jobs: $STALE"
+          if [ "$STALE" -eq 0 ]; then
+            echo "No starved macOS jobs — this failure is real, not a runner shortage."
+            exit 1
+          fi
+
+          sleep 120   # small backoff before re-entering the provisioning queue
+          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/rerun-failed-jobs"
+          echo "Re-run requested (next attempt: $((ATTEMPT + 1)))."
+
+  publish-release:
+    name: Publish draft release when complete
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Publish the draft release with bilingual notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          echo "Release run ${{ github.event.workflow_run.id }} succeeded for $TAG — publishing."
+          NOTES_FILE=".github/release-notes/${TAG}.md"
+          if [ ! -f "$NOTES_FILE" ]; then
+            echo "::warning::No notes file at $NOTES_FILE — publishing without custom notes."
+            gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
+          else
+            gh release edit "$TAG" --draft=false --notes-file "$NOTES_FILE" --repo "$GITHUB_REPOSITORY"
+          fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,isDraft --jq '"published: " + .url + " (draft=" + (.isDraft|tostring) + ")"'
