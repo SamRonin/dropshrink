@@ -27,7 +27,14 @@ fn parse_rational(raw: &str) -> Option<f32> {
 
 pub async fn probe(ffprobe_path: &str, input: &Path) -> Result<MediaInfo, String> {
     let output = tokio::process::Command::new(ffprobe_path)
-        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
         .arg(input)
         .output()
         .await
@@ -64,9 +71,18 @@ pub async fn probe(ffprobe_path: &str, input: &Path) -> Result<MediaInfo, String
             match stream.get("codec_type").and_then(|v| v.as_str()) {
                 Some("video") => {
                     if info.video_codec.is_none() {
-                        info.video_codec = stream.get("codec_name").and_then(|v| v.as_str()).map(String::from);
-                        info.width = stream.get("width").and_then(|v| v.as_u64()).map(|v| v as u32);
-                        info.height = stream.get("height").and_then(|v| v.as_u64()).map(|v| v as u32);
+                        info.video_codec = stream
+                            .get("codec_name")
+                            .and_then(|v| v.as_str())
+                            .map(String::from);
+                        info.width = stream
+                            .get("width")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as u32);
+                        info.height = stream
+                            .get("height")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as u32);
                         info.fps = stream
                             .get("avg_frame_rate")
                             .and_then(|v| v.as_str())

@@ -1,44 +1,47 @@
-name: Build & Release
+name: Release
 
+# Releases are built ONLY from a version tag (v*). Plain pushes to main and
+# pull requests never touch releases — CI (ci.yml) runs their quality gates.
+#
+# Flow: verify tag ↔ project versions → build per-platform artifacts with the
+# pinned, checksum-verified FFmpeg sidecars → keep everything in a **draft**
+# release until a maintainer publishes it.
 on:
   push:
-    branches: [main]
     tags: ['v*']
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
 
-# Superseded runs of the same branch are pointless — the macos-13 runner was
-# retired by GitHub and used to pile up "queued forever" jobs here.
+permissions:
+  contents: write
+
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  # Never run two release builds for the same tag; never cancel an in-flight
+  # release either (a cancelled draft upload is worse than a queued one).
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  lint:
-    name: Type-check & frontend build
+  verify:
+    name: Verify tag matches project versions
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build frontend (tsc + vite)
-        run: npm run build
+      - name: Tag must equal tauri.conf.json, package.json and Cargo.toml versions
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          TAURI=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          NPM=$(node -p "require('./package.json').version")
+          CARGO=$(grep -m1 '^version' src-tauri/Cargo.toml | sed 's/^version = "\(.*\)"$/\1/')
+          echo "tag=v$TAG  tauri.conf.json=$TAURI  package.json=$NPM  Cargo.toml=$CARGO"
+          if [ "$TAG" != "$TAURI" ] || [ "$TAG" != "$NPM" ] || [ "$TAG" != "$CARGO" ]; then
+            echo "::error::Tag v$TAG does not match the project versions (tauri=$TAURI npm=$NPM cargo=$CARGO). Bump all files and re-tag."
+            exit 1
+          fi
 
   build:
     name: Build (${{ matrix.os }} / ${{ matrix.target }})
-    needs: lint
-    permissions:
-      contents: write
+    needs: verify
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -60,12 +63,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Setup Rust toolchain
@@ -85,7 +88,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
 
-      # FFmpeg/FFprobe sidecars (Tauri externalBin) must exist before tauri build.
+      # FFmpeg/FFprobe sidecars (Tauri externalBin) must exist before tauri
+      # build. The scripts pin exact versions and verify SHA256 checksums,
+      # with retry + backoff for transient upstream failures (e.g. HTTP 429).
       - name: Fetch FFmpeg sidecar binaries (unix)
         if: "!startsWith(matrix.os, 'windows')"
         run: bash scripts/fetch-binaries.sh ${{ matrix.target }}
@@ -115,7 +120,7 @@ jobs:
       # The .zsync file is written next to the working directory, not into the bundle folder,
       # so find it, move it beside the AppImage and attach it to the release.
       - name: Upload AppImage update info (.zsync)
-        if: matrix.os == 'ubuntu-22.04' && startsWith(github.ref, 'refs/tags/v')
+        if: matrix.os == 'ubuntu-22.04'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

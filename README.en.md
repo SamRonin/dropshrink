@@ -208,6 +208,18 @@ npm run tauri build  # build installers
 
 The installers land in `src-tauri/target/release/bundle/`.
 
+FFmpeg sidecars are version-pinned and verified with SHA256 — the pin table
+and the bump guide live in [`docs/ffmpeg-binaries.md`](docs/ffmpeg-binaries.md).
+
+## 🧪 Tests
+
+```bash
+npm test                              # frontend tests (Vitest)
+cd src-tauri && cargo test --locked   # Rust tests
+```
+
+See [`docs/testing.md`](docs/testing.md) for coverage details.
+
 ## 🏗 Architecture
 
 ```
@@ -217,7 +229,7 @@ dropshrink/
 │   ├── src/              # Rust: ffmpeg detection/probing/presets/progress + queue scheduler
 │   ├── capabilities/     # Tauri v2 capability permissions
 │   └── icons/
-├── .github/workflows/    # CI: multi-platform builds & releases
+├── .github/workflows/    # ci.yml (PR quality gates) and release.yml (tag-based releases)
 └── ...
 ```
 

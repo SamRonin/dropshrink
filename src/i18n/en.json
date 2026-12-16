@@ -97,6 +97,8 @@
   "toast.retried": "File re-added to the queue",
   "toast.copyOk": "Output path copied",
   "error.unsupported_file": "This file type is not supported",
+  "error.file_not_found": "File not found or inaccessible",
+  "error.job_active": "This job is still running and cannot be removed or retried yet",
   "error.ffmpeg_missing": "FFmpeg not found; reinstall FFmpeg or restart the app",
   "error.canceled": "The job was canceled",
   "error.encode_failed": "Encoding failed",

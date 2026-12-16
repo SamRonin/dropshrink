@@ -71,7 +71,8 @@ npm run tauri build  # نصب‌گرها در src-tauri/target/release/bundle/
 پیش از ارسال، این چک‌لیست را مرور کنید:
 
 - [ ] `npm run build` پاس می‌شود
-- [ ] هر دو فایل زبان (`fa.json` و `en.json`) به‌روز شده‌اند
+- [ ] `npm test` و `cargo test --locked` پاس می‌شوند (جزئیات در `docs/testing.md`)
+- [ ] هر دو فایل زبان (`fa.json` و `en.json`) به‌روز شده‌اند (برابری کلیدها با تست بررسی می‌شود)
 - [ ] تغییرات روی سیستم‌عامل خودم تست شده‌اند
 - [ ] مستندات (README ها) در صورت نیاز به‌روز شده‌اند
 - [ ] تغییرات با RTL و LTR هر دو سازگارند
@@ -140,7 +141,8 @@ npm run tauri build  # installers in src-tauri/target/release/bundle/
 Checklist before submitting:
 
 - [ ] `npm run build` passes
-- [ ] Both locale files (`fa.json` and `en.json`) are updated
+- [ ] `npm test` and `cargo test --locked` pass (see `docs/testing.md`)
+- [ ] Both locale files (`fa.json` and `en.json`) are updated (key parity is enforced by a test)
 - [ ] Changes tested on my platform
 - [ ] Docs (READMEs) updated when needed
 - [ ] Works in both RTL and LTR

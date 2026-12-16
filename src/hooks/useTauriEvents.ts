@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 
 import { api, listenJobUpdate, listenOpenFilesPending } from '../lib/tauri'
+import { translateBackendError } from '../lib/jobActions'
 import { formatNumber } from '../lib/format'
 import { useAppStore } from '../store/useAppStore'
 import { useI18n } from '../i18n'
@@ -66,12 +67,11 @@ export function useTauriEvents(): void {
             })
             .catch((err: unknown) => {
               const message = String(err)
-              store.toast(
-                'error',
-                message.includes('ffmpeg_missing')
-                  ? tRef.current('error.ffmpeg_missing')
-                  : message,
-              )
+              if (message.includes('ffmpeg_missing')) {
+                store.toast('error', tRef.current('error.ffmpeg_missing'))
+              } else {
+                store.toast('error', translateBackendError(message, tRef.current))
+              }
             })
         })
         .catch((err: unknown) => {

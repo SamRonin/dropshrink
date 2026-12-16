@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
@@ -10,12 +9,14 @@ use crate::jobs::{Job, JobKind, JobStatus, JobUpdate, Preset};
 use crate::probe;
 use crate::runner;
 use crate::settings::{self, Settings};
-use crate::state::{AppState, JobControl, JobSpec};
+use crate::state::{AppState, JobControl, JobSpec, MAX_CONCURRENT_SLOTS};
 
 const VIDEO_EXTS: &[&str] = &[
     "mp4", "mkv", "mov", "webm", "m4v", "avi", "wmv", "flv", "ts", "mpg", "mpeg", "3gp",
 ];
-const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "gif", "avif"];
+const IMAGE_EXTS: &[&str] = &[
+    "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "gif", "avif",
+];
 
 pub(crate) fn extension_kind(path: &str) -> Option<JobKind> {
     let ext = Path::new(path)
@@ -81,6 +82,20 @@ pub async fn redetect_ffmpeg(
     Ok(status)
 }
 
+/// Enqueue a batch of files. The batch is all-or-nothing:
+///
+/// 1. **Validation** — every path is checked (supported extension, the file
+///    really exists and is readable) *before* any shared state is touched.
+///    The first invalid input aborts with an error that names the file; no
+///    job is registered and no worker is started.
+/// 2. **Registration** — only when all inputs are valid are the jobs inserted
+///    into the registry, in a single locked step (no partially registered
+///    batch can leak on error).
+/// 3. **Execution** — only after registration are the worker tasks spawned,
+///    so no worker can ever run a job the frontend has not received yet.
+///
+/// Duplicate paths intentionally enqueue as separate jobs — each gets its own
+/// id and its own uniquely reserved output path.
 #[tauri::command]
 pub async fn enqueue_files(
     app: AppHandle,
@@ -95,43 +110,50 @@ pub async fn enqueue_files(
         *state.ffmpeg.write().unwrap() = Some(status);
     }
 
-    let mut created: Vec<Job> = Vec::new();
-    for path in paths {
-        let Some(kind) = extension_kind(&path) else {
-            return Err("error.unsupported_file".into());
+    // Phase 1: validate everything up front (all-or-nothing).
+    let mut specs: Vec<JobSpec> = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let Some(kind) = extension_kind(path) else {
+            return Err(format!("unsupported_file: {path}"));
         };
-        let file = Path::new(&path);
-        if !file.is_file() {
+        let Ok(metadata) = std::fs::metadata(Path::new(path)) else {
+            return Err(format!("file_not_found: {path}"));
+        };
+        if !metadata.is_file() {
             return Err(format!("file_not_found: {path}"));
         }
-        let input_size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
-        let file_name = file
+        let file_name = Path::new(path)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| path.clone());
-        let id = Uuid::new_v4().to_string();
-        let spec = JobSpec {
-            id: id.clone(),
-            input_path: path,
+        specs.push(JobSpec {
+            id: Uuid::new_v4().to_string(),
+            input_path: path.clone(),
             file_name,
             kind,
             preset,
-            input_size,
-        };
-        let job = job_from_spec(&spec);
-        state.jobs.lock().unwrap().insert(
-            id,
-            JobControl {
-                spec,
-                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                child: None,
-            },
-        );
-        created.push(job);
+            input_size: metadata.len(),
+        });
     }
 
-    for job in &created {
-        runner::spawn(app.clone(), job.id.clone());
+    // Phase 2: register the whole batch in one locked step.
+    let created: Vec<Job> = {
+        let mut jobs = state.jobs.lock().unwrap();
+        specs
+            .iter()
+            .map(|spec| {
+                jobs.insert(spec.id.clone(), JobControl::new(spec.clone()));
+                job_from_spec(spec)
+            })
+            .collect()
+    };
+
+    // Phase 3: every job is now visible to the frontend → start the workers.
+    {
+        let state_ref = state.inner();
+        for job in &created {
+            runner::spawn_job(app.clone(), state_ref, &job.id);
+        }
     }
     Ok(created)
 }
@@ -142,30 +164,41 @@ pub async fn cancel_job(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    let control = {
-        let jobs = state.jobs.lock().unwrap();
-        jobs.get(&id)
-            .map(|c| (Arc::clone(&c.cancel), c.child.clone()))
+    let kill = {
+        let mut jobs = state.jobs.lock().unwrap();
+        let Some(control) = jobs.get_mut(&id) else {
+            // Unknown (already removed) job: nothing to cancel, stay idempotent.
+            return Ok(());
+        };
+        if control.is_finished() {
+            // done/error/canceled: nothing left to cancel.
+            return Ok(());
+        }
+        control.cancel.store(true, Ordering::SeqCst);
+        // The status flips now so the registry cannot hand a canceled job to
+        // retry/remove in the window before the worker acknowledges it.
+        control.status = JobStatus::Canceled;
+        control.kill.clone()
     };
-    if let Some((cancel, child)) = control {
-        cancel.store(true, Ordering::SeqCst);
-        match child {
-            Some(child) => {
-                // Running: kill the ffmpeg process; the runner reports "canceled".
-                let mut child_lock = child.lock().await;
-                let _ = child_lock.start_kill();
-            }
-            None => {
-                // Still queued: reflect the new state immediately for a snappy UI.
-                runner::emit(
-                    &app,
-                    JobUpdate {
-                        status: Some(JobStatus::Canceled),
-                        error: Some(Some("error.canceled".into())),
-                        ..JobUpdate::new(&id)
-                    },
-                );
-            }
+
+    match kill {
+        Some(kill) => {
+            // Running: signal the encode's kill switch — the waiter owns the
+            // ffmpeg child and stops it immediately, then reports "canceled".
+            kill.notify_one();
+        }
+        None => {
+            // Still queued or probing: reflect the new state immediately for a
+            // snappy UI. The worker re-checks the flag at every stage and will
+            // never start an encode for a canceled job.
+            runner::emit(
+                &app,
+                JobUpdate {
+                    status: Some(JobStatus::Canceled),
+                    error: Some(Some("error.canceled".into())),
+                    ..JobUpdate::new(&id)
+                },
+            );
         }
     }
     Ok(())
@@ -179,17 +212,25 @@ pub async fn retry_job(
 ) -> Result<Option<Job>, String> {
     let job = {
         let mut jobs = state.jobs.lock().unwrap();
-        match jobs.get_mut(&id) {
-            Some(control) => {
-                control.cancel.store(false, Ordering::SeqCst);
-                control.child = None;
-                Some(job_from_spec(&control.spec))
-            }
-            None => None,
+        let Some(control) = jobs.get_mut(&id) else {
+            return Ok(None);
+        };
+        if control.is_active() {
+            // Retry is only meaningful for finished attempts. Refusing active
+            // jobs also protects the cancel-flag reset below: no worker can be
+            // alive that might observe the reset and run twice.
+            return Err("error.job_active".into());
         }
+        // The previous attempt is fully stopped → it is now safe to reset the
+        // cancel flag and bump the generation, retiring any stale worker that
+        // was still parked (e.g. waiting for a slot) from the canceled run.
+        control.cancel.store(false, Ordering::SeqCst);
+        control.generation += 1;
+        control.status = JobStatus::Queued;
+        Some(job_from_spec(&control.spec))
     };
 
-    if let Some(job) = &job {
+    if job.is_some() {
         runner::emit(
             &app,
             JobUpdate {
@@ -204,9 +245,28 @@ pub async fn retry_job(
                 ..JobUpdate::new(&id)
             },
         );
-        runner::spawn(app.clone(), job.id.clone());
+        runner::spawn_job(app.clone(), state.inner(), &id);
     }
     Ok(job)
+}
+
+/// Remove one finished (done/error/canceled) job from the backend registry so
+/// its memory is actually freed — the frontend-only removal used to leave the
+/// Rust-side entry behind forever. Active jobs are refused. Output files are
+/// never touched.
+#[tauri::command]
+pub fn remove_job(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state
+        .remove_finished_job(&id)
+        .map(|_| ())
+        .map_err(|()| "error.job_active".to_string())
+}
+
+/// Remove every finished (done/error/canceled) job from the backend registry.
+/// Returns the number of removed entries.
+#[tauri::command]
+pub fn clear_finished_jobs(state: State<'_, AppState>) -> Result<usize, String> {
+    Ok(state.clear_finished_jobs())
 }
 
 #[tauri::command]
@@ -215,18 +275,17 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String
 }
 
 #[tauri::command]
-pub async fn update_settings(
-    state: State<'_, AppState>,
-    settings: Settings,
-) -> Result<(), String> {
+pub async fn update_settings(state: State<'_, AppState>, settings: Settings) -> Result<(), String> {
+    let settings = settings.sanitized();
     {
         let mut current = state.settings.lock().unwrap();
         *current = settings.clone();
         let mut slot = state.slot.lock().unwrap();
-        slot.max = settings.max_concurrent.clamp(1, 16);
+        slot.max = settings.max_concurrent.clamp(1, MAX_CONCURRENT_SLOTS);
     }
-    // Wake waiting jobs so a raised limit applies immediately.
-    state.slot_notify.notify_one();
+    // Wake as many waiters as there is free capacity — notify_one() would only
+    // wake a single waiter, leaving a raised limit unused.
+    state.slots_capacity_changed();
 
     if let Some(path) = &state.settings_path {
         settings::save(path, &settings);
@@ -281,12 +340,7 @@ fn fnv1a_hash(text: &str) -> u64 {
     hash
 }
 
-async fn extract_frame(
-    ffmpeg: &str,
-    input: &str,
-    at_secs: f64,
-    out: &Path,
-) -> Result<(), String> {
+async fn extract_frame(ffmpeg: &str, input: &str, at_secs: f64, out: &Path) -> Result<(), String> {
     let output = tokio::process::Command::new(ffmpeg)
         .args(["-hide_banner", "-v", "error", "-nostdin", "-y"])
         .arg("-ss")
@@ -372,4 +426,33 @@ pub async fn video_preview(
         width: media.width,
         height: media.height,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extension_kind_maps_video_extensions() {
+        assert!(matches!(extension_kind("/a/b.MP4"), Some(JobKind::Video)));
+        assert!(matches!(extension_kind("/a/b.mkv"), Some(JobKind::Video)));
+        assert!(matches!(extension_kind("/a/b.Mov"), Some(JobKind::Video)));
+        assert!(matches!(extension_kind("/a/b.3gp"), Some(JobKind::Video)));
+    }
+
+    #[test]
+    fn extension_kind_maps_image_extensions() {
+        assert!(matches!(extension_kind("/a/b.jpg"), Some(JobKind::Image)));
+        assert!(matches!(extension_kind("/a/b.JPEG"), Some(JobKind::Image)));
+        assert!(matches!(extension_kind("/a/b.avif"), Some(JobKind::Image)));
+        assert!(matches!(extension_kind("/a/b.gif"), Some(JobKind::Image)));
+    }
+
+    #[test]
+    fn extension_kind_rejects_other_files() {
+        assert!(extension_kind("/a/b.exe").is_none());
+        assert!(extension_kind("/a/b.txt").is_none());
+        assert!(extension_kind("/a/b").is_none());
+        assert!(extension_kind("/a/b.").is_none());
+    }
 }

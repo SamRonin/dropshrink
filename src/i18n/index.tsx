@@ -29,6 +29,26 @@ interface I18nContextValue {
 
 const I18nContext = createContext<I18nContextValue | null>(null)
 
+/**
+ * Pure lookup used by the context's `t` callback and by the unit tests:
+ * resolves from the active language, falls back to English, then to the key
+ * itself, and finally interpolates `{placeholder}` params.
+ */
+export function translate(
+  dict: Record<string, string>,
+  fallback: Record<string, string>,
+  key: string,
+  params?: Record<string, string | number>,
+): string {
+  let str = dict[key] ?? fallback[key] ?? key
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      str = str.replaceAll(`{${k}}`, String(v))
+    }
+  }
+  return str
+}
+
 function detectInitialLang(): Lang {
   try {
     const saved = localStorage.getItem(LS_KEY)
@@ -56,15 +76,8 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   const setLang = useCallback((l: Lang) => setLangState(l), [])
 
   const t = useCallback(
-    (key: string, params?: Record<string, string | number>) => {
-      let str = dictionaries[lang][key] ?? dictionaries.en[key] ?? key
-      if (params) {
-        for (const [k, v] of Object.entries(params)) {
-          str = str.replaceAll(`{${k}}`, String(v))
-        }
-      }
-      return str
-    },
+    (key: string, params?: Record<string, string | number>) =>
+      translate(dictionaries[lang], dictionaries.en, key, params),
     [lang],
   )
 

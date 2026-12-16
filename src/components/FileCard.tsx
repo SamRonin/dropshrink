@@ -18,6 +18,7 @@ import type { LucideIcon } from 'lucide-react'
 
 import type { Job, JobStatus } from '../types'
 import { api } from '../lib/tauri'
+import { STATUS_LABEL_KEYS, jobActions, translateBackendError } from '../lib/jobActions'
 import {
   formatBytes,
   formatEta,
@@ -47,20 +48,20 @@ const PILL_CLASSES: Record<JobStatus, string> = {
   canceled: 'bg-overlay/5 text-zinc-400',
 }
 
-function statusVisual(status: JobStatus, t: (key: string) => string): StatusVisual {
+function statusVisual(status: Job['status'], t: (key: string) => string): StatusVisual {
   switch (status) {
     case 'queued':
-      return { icon: Clock, label: t('status.queued'), spin: false }
+      return { icon: Clock, label: t(STATUS_LABEL_KEYS.queued), spin: false }
     case 'probing':
-      return { icon: Loader2, label: t('status.probing'), spin: true }
+      return { icon: Loader2, label: t(STATUS_LABEL_KEYS.probing), spin: true }
     case 'processing':
-      return { icon: Loader2, label: t('status.processing'), spin: true }
+      return { icon: Loader2, label: t(STATUS_LABEL_KEYS.processing), spin: true }
     case 'done':
-      return { icon: Check, label: t('status.done'), spin: false }
+      return { icon: Check, label: t(STATUS_LABEL_KEYS.done), spin: false }
     case 'error':
-      return { icon: AlertTriangle, label: t('status.error'), spin: false }
+      return { icon: AlertTriangle, label: t(STATUS_LABEL_KEYS.error), spin: false }
     case 'canceled':
-      return { icon: Ban, label: t('status.canceled'), spin: false }
+      return { icon: Ban, label: t(STATUS_LABEL_KEYS.canceled), spin: false }
   }
 }
 
@@ -71,7 +72,7 @@ export const FileCard = forwardRef<HTMLLIElement, FileCardProps>(function FileCa
   ref,
 ) {
   const { t, lang } = useI18n()
-  const applyUpdate = useAppStore((s) => s.applyUpdate)
+  const resetJob = useAppStore((s) => s.resetJob)
   const removeJob = useAppStore((s) => s.removeJob)
   const setPreviewJobId = useAppStore((s) => s.setPreviewJobId)
   const toast = useAppStore((s) => s.toast)
@@ -80,17 +81,14 @@ export const FileCard = forwardRef<HTMLLIElement, FileCardProps>(function FileCa
   const StatusIcon = visual.icon
   const percentSuffix = lang === 'fa' ? '٪' : '%'
 
-  const canCancel = job.status === 'queued' || job.status === 'processing'
-  // A "done" job without outputSize had its oversized output removed.
-  const hasOutput = job.status === 'done' && job.outputSize != null
-  const canReveal = hasOutput && job.outputPath != null
-  const canCompare = hasOutput && job.outputPath != null
-  const canRetry = job.status === 'error' || job.status === 'canceled'
-  const canRemove =
-    job.status === 'done' || job.status === 'error' || job.status === 'canceled'
+  const { canCancel, canReveal, canCompare, canRetry, canRemove } = jobActions(job)
+
+  const showError = (err: unknown) => {
+    toast('error', translateBackendError(String(err), t))
+  }
 
   const onCancel = () => {
-    api.cancelJob(job.id).catch((err: unknown) => toast('error', String(err)))
+    api.cancelJob(job.id).catch(showError)
   }
 
   const onReveal = () => {
@@ -105,10 +103,21 @@ export const FileCard = forwardRef<HTMLLIElement, FileCardProps>(function FileCa
     api
       .retryJob(job.id)
       .then(() => {
-        applyUpdate({ id: job.id, status: 'queued', progress: null, error: null })
+        // The backend's own `queued` event is ignored for finished jobs by the
+        // store guard, so the user-initiated reset happens here.
+        resetJob(job.id)
         toast('success', t('toast.retried'))
       })
-      .catch((err: unknown) => toast('error', String(err)))
+      .catch(showError)
+  }
+
+  const onRemove = () => {
+    // Sync the backend registry first — a successful removal frees the
+    // Rust-side entry; only then does the card disappear from the UI.
+    api
+      .removeJob(job.id)
+      .then(() => removeJob(job.id))
+      .catch(showError)
   }
 
   return (
@@ -295,7 +304,7 @@ export const FileCard = forwardRef<HTMLLIElement, FileCardProps>(function FileCa
               type="button"
               className="icon-btn"
               aria-label={t('card.remove')}
-              onClick={() => removeJob(job.id)}
+              onClick={onRemove}
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </button>

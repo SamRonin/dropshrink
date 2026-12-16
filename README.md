@@ -207,7 +207,16 @@ npm run tauri dev    # اجرا در حالت توسعه
 npm run tauri build  # ساخت نصب‌گرها
 ```
 
-نصب‌گرهای خروجی در مسیر `src-tauri/target/release/bundle/` قرار می‌گیرند.
+باینری‌های FFmpeg با نسخه مشخص پین شده و با SHA256 اعتبارسنجی می‌شوند؛ جدول نسخه‌ها و راهنمای بروزرسانی در [`docs/ffmpeg-binaries.md`](docs/ffmpeg-binaries.md) است.
+
+## 🧪 تست‌ها
+
+```bash
+npm test                  # تست‌های فرانت‌اند (Vitest)
+cd src-tauri && cargo test --locked   # تست‌های Rust
+```
+
+جزئیات پوشش تست‌ها در [`docs/testing.md`](docs/testing.md) آمده است.
 
 ## 🏗 معماری
 
@@ -218,7 +227,7 @@ dropshrink/
 │   ├── src/              # Rust: ffmpeg detection/probing/presets/progress + queue scheduler
 │   ├── capabilities/     # Tauri v2 capability permissions
 │   └── icons/
-├── .github/workflows/    # CI: multi-platform builds & releases
+├── .github/workflows/    # ci.yml (بررسی کیفیت PR) و release.yml (انتشار از روی تگ)
 └── ...
 ```
 

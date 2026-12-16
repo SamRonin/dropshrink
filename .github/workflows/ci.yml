@@ -1,0 +1,86 @@
+name: CI
+
+# Quality gates for every pull request and every push to main.
+# This workflow never publishes anything — releases only happen in
+# release.yml, and only from a valid version tag.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend — type check, tests, build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Frontend tests (vitest)
+        run: npm test
+
+      - name: Build frontend (tsc + vite)
+        run: npm run build
+
+  rust:
+    name: Rust — fmt, clippy, tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      # Needed to compile the crate (Tauri links GTK/WebKit on Linux).
+      # No FFmpeg is downloaded here: the unit tests never touch it.
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+
+      # tauri-build requires the externalBin resources to exist at metadata
+      # time. CI tests never execute the sidecars, so empty placeholders are
+      # enough; the release workflow fetches the real, checksum-verified
+      # binaries instead.
+      - name: Create sidecar placeholders
+        run: |
+          mkdir -p binaries
+          touch binaries/ffmpeg-x86_64-unknown-linux-gnu binaries/ffprobe-x86_64-unknown-linux-gnu
+
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+
+      - name: clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: tests
+        run: cargo test --locked
+
+      - name: check
+        run: cargo check --locked

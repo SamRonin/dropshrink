@@ -97,6 +97,8 @@
   "toast.retried": "فایل دوباره به صف اضافه شد",
   "toast.copyOk": "مسیر خروجی کپی شد",
   "error.unsupported_file": "این نوع فایل پشتیبانی نمی‌شود",
+  "error.file_not_found": "فایل پیدا نشد یا قابل دسترسی نیست",
+  "error.job_active": "این فایل هنوز در حال پردازش است و قابل حذف یا تلاش مجدد نیست",
   "error.ffmpeg_missing": "FFmpeg پیدا نشد؛ برنامه را دوباره باز کنید یا FFmpeg را نصب کنید",
   "error.canceled": "پردازش لغو شد",
   "error.encode_failed": "انکود با خطا متوقف شد",

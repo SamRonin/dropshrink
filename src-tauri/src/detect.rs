@@ -114,7 +114,12 @@ fn common_locations(name: &str) -> Vec<PathBuf> {
     if cfg!(windows) {
         dirs.push(PathBuf::from(r"C:\ffmpeg\bin"));
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            dirs.push(PathBuf::from(local).join("Programs").join("ffmpeg").join("bin"));
+            dirs.push(
+                PathBuf::from(local)
+                    .join("Programs")
+                    .join("ffmpeg")
+                    .join("bin"),
+            );
         }
         if let Some(pf) = std::env::var_os("ProgramFiles") {
             dirs.push(PathBuf::from(pf).join("ffmpeg").join("bin"));

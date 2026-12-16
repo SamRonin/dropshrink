@@ -2,6 +2,7 @@ import { AnimatePresence, motion } from 'framer-motion'
 import { Trash2 } from 'lucide-react'
 
 import { FileCard } from './FileCard'
+import { api } from '../lib/tauri'
 import { formatNumber } from '../lib/format'
 import { useI18n } from '../i18n'
 import { finishedJobCount, useAppStore } from '../store/useAppStore'
@@ -10,7 +11,17 @@ export function QueueList() {
   const { t, lang } = useI18n()
   const jobs = useAppStore((s) => s.jobs)
   const clearFinished = useAppStore((s) => s.clearFinished)
+  const toast = useAppStore((s) => s.toast)
   const finished = finishedJobCount(jobs)
+
+  const onClearFinished = () => {
+    // Purge the backend registry first, then drop the cards. Keeps the
+    // frontend list and the Rust-side job map in sync.
+    api
+      .clearFinishedJobs()
+      .then(() => clearFinished())
+      .catch((err: unknown) => toast('error', String(err)))
+  }
 
   // The hero DropZone already covers the empty state.
   if (jobs.length === 0) return null
@@ -27,7 +38,7 @@ export function QueueList() {
         {finished > 0 && (
           <button
             type="button"
-            onClick={clearFinished}
+            onClick={onClearFinished}
             className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2 text-xs text-zinc-400 transition-colors hover:text-rose-300"
           >
             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
