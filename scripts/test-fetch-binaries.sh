@@ -168,6 +168,21 @@ run_main
 assert "re-download happened" "[[ \$(calls) == '1' ]]"
 assert "manifest clean again (2 entries)" "[[ \$(grep -vc '^#' '$BIN/manifest-x86_64-unknown-linux-gnu.sha256') == '2' ]]"
 
+echo "8. duplicate-entry manifest (missing ffprobe entry) → replaced"
+new_case t8
+run_main
+FF_HASH="$(sha_of "$BIN/ffmpeg-x86_64-unknown-linux-gnu")"
+{
+  echo "# dropshrink-sidecar-manifest v1"
+  echo "# triple=x86_64-unknown-linux-gnu"
+  echo "# pin=$(pin_id)"
+  echo "$FF_HASH  ffmpeg-x86_64-unknown-linux-gnu"
+  echo "$FF_HASH  ffmpeg-x86_64-unknown-linux-gnu"
+} > "$BIN/manifest-x86_64-unknown-linux-gnu.sha256"
+reset_calls
+run_main
+assert "re-download happened when ffprobe entry was missing" "[[ \$(calls) == '1' ]]"
+
 echo
 echo "fetch-binaries logic tests: $PASS passed, $FAIL failed"
 if [[ "$FAIL" -ne 0 ]]; then

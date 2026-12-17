@@ -21,6 +21,7 @@ const ERROR_ENCODE_FAILED: &str = "error.encode_failed";
 
 const WARNING_HW_FALLBACK: &str = "warning.hw_fallback";
 const WARNING_OUTPUT_REMOVED: &str = "warning.output_removed";
+const WARNING_ASSET_SCOPE: &str = "warning.asset_scope";
 
 /// Sentinel returned by the cancellable probe when the attempt was stopped.
 pub const PROBE_CANCELED: &str = "probe_canceled";
@@ -64,7 +65,7 @@ async fn wait_cancel(cancel: &Arc<std::sync::atomic::AtomicBool>, notify: &Arc<N
 }
 
 /// The terminal update of a canceled attempt (process stopped, files cleaned).
-fn canceled_update(id: &str) -> JobUpdate {
+pub(crate) fn canceled_update(id: &str) -> JobUpdate {
     JobUpdate {
         status: Some(JobStatus::Canceled),
         error: Some(Some(ERROR_CANCELED.into())),
@@ -99,9 +100,9 @@ pub fn spawn_job<R: Runtime>(app: AppHandle<R>, state: &AppState, id: &str) {
         let Some(control) = jobs.get_mut(id) else {
             return; // job vanished between registration and spawn
         };
-        if control.started {
-            // A worker was already spawned for this attempt — a duplicated
-            // start request must not create a second one.
+        if control.started || control.is_finished() {
+            // A worker was already spawned (or the attempt already settled) —
+            // a duplicated start request must not create a second worker.
             return;
         }
         control.started = true;
@@ -511,8 +512,9 @@ async fn run_attempt<R: Runtime>(
         }
     };
     // The preview/diff UI reads the compressed output through the asset
-    // protocol once the job is done — allow exactly this file.
-    crate::commands::allow_asset_file(app, &output);
+    // protocol once the job is done — allow exactly this file and record any
+    // scope error so it is never silently swallowed.
+    let mut scope_warning = crate::commands::allow_asset_file(app, &output).err();
     let output_str = output.to_string_lossy().to_string();
 
     apply_emit(
@@ -690,6 +692,15 @@ async fn run_attempt<R: Runtime>(
     if let Err(err) = std::fs::rename(&temp_output, &output) {
         cleanup_output_files(&output, &temp_output);
         return Some(error_update(id, &format!("output_rename_failed: {err}")));
+    }
+    if let Err(err) = crate::commands::allow_asset_file(app, &output) {
+        scope_warning = Some(err);
+    }
+    if scope_warning.is_some() {
+        warning = Some(match warning {
+            Some(existing) => format!("{existing}\n{WARNING_ASSET_SCOPE}"),
+            None => WARNING_ASSET_SCOPE.to_string(),
+        });
     }
 
     let update = JobUpdate {
@@ -1281,8 +1292,10 @@ mod tests {
             wait_for_kill(&app, id, 10).expect("encode must start and register its kill switch");
 
         // Cancel exactly like the command does: request + notify.
-        let (cancel_kill, _generation) = crate::commands::cancel_core(&app.state::<AppState>(), id)
-            .expect("a processing job must be cancelable");
+        let (cancel_kill, _generation, cancel_status) =
+            crate::commands::cancel_core(&app.state::<AppState>(), id)
+                .expect("a processing job must be cancelable");
+        assert!(matches!(cancel_status, JobStatus::Canceling));
         assert!(cancel_kill.is_some());
         cancel_kill.expect("checked above").notify_one();
         drop(encode_kill);
@@ -1360,6 +1373,97 @@ mod tests {
             state.jobs.lock().unwrap()["job-probe"].kill.is_none(),
             "probe kill switch must be released"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Real `enqueue_core → start_jobs_with_app → spawn_job → settle_worker`
+    /// integration test: verifies `start_jobs` actually spawns the worker (and
+    /// does not block `spawn_job` by pre-setting `started = true`).
+    #[tokio::test]
+    async fn enqueue_then_start_jobs_actually_spawns_worker_and_settles() {
+        let dir = temp_base("start-jobs-e2e");
+        let input = dir.join("clip.mp4");
+        std::fs::write(&input, b"video bytes").unwrap();
+
+        let app = mock_app(2, None, None);
+        let created = crate::commands::enqueue_core(
+            &app.state::<AppState>(),
+            &[input.to_string_lossy().to_string()],
+            Preset::Telegram,
+        )
+        .expect("enqueue_core must register the valid file");
+        let id = created[0].id.clone();
+
+        crate::commands::start_jobs_with_app(
+            app.handle(),
+            &app.state::<AppState>(),
+            std::slice::from_ref(&id),
+        )
+        .expect("start_jobs_with_app must succeed");
+        // Duplicate start call must be a safe no-op.
+        crate::commands::start_jobs_with_app(
+            app.handle(),
+            &app.state::<AppState>(),
+            std::slice::from_ref(&id),
+        )
+        .expect("duplicate start_jobs_with_app must be idempotent");
+
+        assert!(
+            wait_for_settle(&app, &id, 5),
+            "worker spawned via start_jobs_with_app must run and settle"
+        );
+        let state = app.state::<AppState>();
+        let control = &state.jobs.lock().unwrap()[&id];
+        assert!(control.started);
+        assert!(control.worker_done);
+        assert!(matches!(control.status, JobStatus::Error));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Full Unix end-to-end test driving `enqueue_core → start_jobs_with_app`
+    /// through fake ffprobe + ffmpeg all the way to `JobStatus::Done`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn enqueue_then_start_jobs_encodes_to_done_with_fake_ffmpeg() {
+        let dir = temp_base("start-jobs-encode-e2e");
+        let ffmpeg = write_fake_ffmpeg(
+            &dir,
+            "#!/bin/bash\nfor arg in \"$@\"; do out=\"$arg\"; done\nprintf 'OUT' > \"$out\"\nexit 0\n",
+        );
+        let ffprobe = write_fake_ffprobe(&dir);
+        let out_dir = dir.join("out");
+        let input = dir.join("clip.mp4");
+        std::fs::write(&input, b"input bytes that are longer than OUT").unwrap();
+
+        let app = mock_app(
+            2,
+            Some(fake_status(Some(ffmpeg), Some(ffprobe))),
+            Some(out_dir.clone()),
+        );
+        let created = crate::commands::enqueue_core(
+            &app.state::<AppState>(),
+            &[input.to_string_lossy().to_string()],
+            Preset::Web,
+        )
+        .expect("enqueue_core must succeed");
+        let id = created[0].id.clone();
+
+        crate::commands::start_jobs_with_app(
+            app.handle(),
+            &app.state::<AppState>(),
+            std::slice::from_ref(&id),
+        )
+        .expect("start_jobs_with_app must start worker");
+
+        assert!(
+            wait_for_settle(&app, &id, 10),
+            "job started through start_jobs_with_app must finish encoding"
+        );
+        let state = app.state::<AppState>();
+        let control = &state.jobs.lock().unwrap()[&id];
+        assert!(matches!(control.status, JobStatus::Done));
+        assert!(control.worker_done);
+        assert!(out_dir.join("ds-clip.mp4").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

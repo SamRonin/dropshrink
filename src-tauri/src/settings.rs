@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use tauri::Manager;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -33,6 +36,7 @@ pub struct Settings {
     pub hw_accel: bool,
     /// Optional user-provided directory that contains `ffmpeg`/`ffprobe`.
     /// Lowest lookup priority (sidecar → PATH → common → custom).
+    #[serde(rename = "ffmpegDir", alias = "customFfmpegDir")]
     pub custom_ffmpeg_dir: Option<String>,
     /// Interface colour theme. Missing in older settings files → `Dark`.
     pub theme: ThemeMode,
@@ -86,40 +90,68 @@ pub fn load(app: &tauri::AppHandle) -> Settings {
         .unwrap_or_default()
 }
 
-/// Persist settings atomically (write to a temp file next to the target, then
-/// rename over it) and report every filesystem error to the caller — a failed
-/// save must reach the UI as an error, never be swallowed.
-pub fn save(path: &PathBuf, settings: &Settings) -> Result<(), String> {
+/// Replace `dest` with `tmp` atomically where supported, with a safe backup-swap
+/// fallback on Windows when `std::fs::rename` refuses to overwrite an existing
+/// destination file.
+fn replace_settings_file(tmp: &Path, dest: &Path, parent: &Path, seq: u64) -> std::io::Result<()> {
+    match std::fs::rename(tmp, dest) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(_first_err) if dest.exists() => {
+            let bak = parent.join(format!(
+                "settings.json.bak-{}-{seq}-{}",
+                std::process::id(),
+                Uuid::new_v4().simple()
+            ));
+            std::fs::rename(dest, &bak)?;
+            match std::fs::rename(tmp, dest) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&bak);
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = std::fs::rename(&bak, dest);
+                    Err(err)
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        Err(err) => {
+            let _ = (parent, seq);
+            Err(err)
+        }
+        #[cfg(windows)]
+        Err(err) => Err(err),
+    }
+}
+
+/// Persist settings atomically (write to a unique temp file next to the target,
+/// then replace it under a process-wide lock) and report every filesystem error
+/// to the caller — a failed save must reach the UI as an error, never be
+/// swallowed.
+pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
+    static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+    static REPLACE_LOCK: Mutex<()> = Mutex::new(());
+
     let parent = path
         .parent()
         .ok_or_else(|| "settings_dir_failed: settings path has no parent".to_string())?;
     std::fs::create_dir_all(parent).map_err(|e| format!("settings_dir_failed: {e}"))?;
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("settings_serialize_failed: {e}"))?;
-    static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = parent.join(format!("settings.json.tmp-{}-{seq}", std::process::id()));
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        "settings.json.tmp-{}-{seq}-{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
     std::fs::write(&tmp, json).map_err(|e| format!("settings_write_failed: {e}"))?;
-    // The rename replaces the previous settings in one step; a crash halfway
-    // through the write can never corrupt the existing file. On Windows,
-    // `rename` can fail if the destination already exists, so remove it on
-    // retry if needed.
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        #[cfg(windows)]
-        let retry = if path.exists() {
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp, path)
-        } else {
-            Err(e)
-        };
-        #[cfg(not(windows))]
-        let retry: std::io::Result<()> = Err(e);
 
-        retry.map_err(|err| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("settings_write_failed: {err}")
-        })?;
-    }
+    let _guard = REPLACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    replace_settings_file(&tmp, path, parent, seq).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("settings_write_failed: {err}")
+    })?;
     Ok(())
 }
 
@@ -138,7 +170,7 @@ mod tests {
             "outputDir",
             "stripMetadata",
             "hwAccel",
-            "customFfmpegDir",
+            "ffmpegDir",
             "theme",
         ] {
             assert!(obj.contains_key(key), "missing camelCase key: {key}");
@@ -146,6 +178,11 @@ mod tests {
         let roundtrip: Settings = serde_json::from_value(json).unwrap();
         assert_eq!(roundtrip.max_concurrent, settings.max_concurrent);
         assert!(matches!(roundtrip.web_codec, WebCodec::H264));
+
+        // Legacy `customFfmpegDir` key remains readable via serde alias.
+        let legacy: Settings =
+            serde_json::from_str(r#"{"customFfmpegDir": "/opt/ffmpeg"}"#).unwrap();
+        assert_eq!(legacy.custom_ffmpeg_dir.as_deref(), Some("/opt/ffmpeg"));
     }
 
     #[test]
@@ -197,7 +234,23 @@ mod tests {
         let loaded: Settings =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(loaded.max_concurrent, 4);
-        // No temp leftovers next to the real file.
+        // Overwriting an existing file and saving concurrently from multiple
+        // threads must never collide on temp files or corrupt the target.
+        std::thread::scope(|scope| {
+            for idx in 1..=8u32 {
+                let p = path.clone();
+                scope.spawn(move || {
+                    let s = Settings {
+                        max_concurrent: idx,
+                        ..Default::default()
+                    };
+                    save(&p, &s).expect("concurrent save must succeed");
+                });
+            }
+        });
+        let final_loaded: Settings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!((1..=8).contains(&final_loaded.max_concurrent));
         let parent = path.parent().unwrap();
         assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);

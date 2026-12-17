@@ -107,12 +107,15 @@ describe('translateBackendError', () => {
     )
   })
 
-  it('adds the offending path to validation errors', () => {
+  it('adds the offending path to validation and asset protocol errors', () => {
     expect(translateBackendError('unsupported_file: /movies/e.exe', t)).toBe(
       '«error.unsupported_file» — /movies/e.exe',
     )
     expect(translateBackendError('file_not_found: C:\\missing.mp4', t)).toBe(
       '«error.file_not_found» — C:\\missing.mp4',
+    )
+    expect(translateBackendError('asset_scope_failed: /tmp/out.mp4 (denied)', t)).toBe(
+      '«error.asset_scope» — /tmp/out.mp4 (denied)',
     )
   })
 

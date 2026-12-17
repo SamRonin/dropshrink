@@ -106,16 +106,25 @@ verify_existing_binaries() {
   grep -qx "# triple=$TRIPLE" "$MANIFEST" || return 1
   grep -qx "# pin=$(pin_id)" "$MANIFEST" || return 1
   # Exactly the two binary entries, and both must match their recorded hash.
-  local entries expected file
+  local entries expected file ff_base fp_base seen_ff=0 seen_fp=0
+  ff_base="$(basename "$FF_OUT")"
+  fp_base="$(basename "$FP_OUT")"
   entries="$(grep -v '^#' "$MANIFEST" | grep -c .)" || return 1
   [[ "$entries" == "2" ]] || return 1
   while IFS= read -r line; do
     expected="${line%%  *}"
     file="${line#*  }"
-    [[ "$file" == "$(basename "$FF_OUT")" || "$file" == "$(basename "$FP_OUT")" ]] || return 1
+    if [[ "$file" == "$ff_base" ]]; then
+      seen_ff=$((seen_ff + 1))
+    elif [[ "$file" == "$fp_base" ]]; then
+      seen_fp=$((seen_fp + 1))
+    else
+      return 1
+    fi
     [[ -f "$BIN_DIR/$file" ]] || return 1
     [[ "$(sha_of "$BIN_DIR/$file")" == "$expected" ]] || return 1
   done < <(grep -v '^#' "$MANIFEST" | grep .)
+  [[ "$seen_ff" == "1" && "$seen_fp" == "1" ]] || return 1
   return 0
 }
 

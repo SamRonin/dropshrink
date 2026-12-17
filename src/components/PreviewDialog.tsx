@@ -22,6 +22,7 @@ import {
 
 import type { Job } from '../types'
 import { api } from '../lib/tauri'
+import { translateBackendError } from '../lib/jobActions'
 import {
   formatBytes,
   formatDuration,
@@ -61,6 +62,7 @@ interface CompareViewProps {
   afterAlt: string
   onBeforeLoad?: (event: SyntheticEvent<HTMLImageElement>) => void
   onAfterLoad?: (event: SyntheticEvent<HTMLImageElement>) => void
+  onMediaError?: () => void
 }
 
 /**
@@ -77,6 +79,7 @@ function CompareView({
   afterAlt,
   onBeforeLoad,
   onAfterLoad,
+  onMediaError,
 }: CompareViewProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [position, setPosition] = useState(50)
@@ -114,6 +117,7 @@ function CompareView({
             alt={beforeAlt}
             draggable={false}
             onLoad={onBeforeLoad}
+            onError={onMediaError}
             className="mx-auto max-h-[42vh] w-full object-contain"
           />
         </div>
@@ -125,6 +129,7 @@ function CompareView({
               alt={afterAlt}
               draggable={false}
               onLoad={onAfterLoad}
+              onError={onMediaError}
               className="mx-auto max-h-[42vh] w-full object-contain"
             />
           </div>
@@ -160,6 +165,7 @@ function CompareView({
         alt={beforeAlt}
         draggable={false}
         onLoad={onBeforeLoad}
+        onError={onMediaError}
         className="mx-auto block max-h-[42vh] w-full object-contain"
       />
       {/* "after" layer — clipped from the right edge, sized to the full box */}
@@ -172,6 +178,7 @@ function CompareView({
           alt={afterAlt}
           draggable={false}
           onLoad={onAfterLoad}
+          onError={onMediaError}
           className="absolute inset-0 h-full w-full object-contain"
         />
       </div>
@@ -390,6 +397,7 @@ export function PreviewDialog() {
   const [frameTab, setFrameTab] = useState<FrameTab>('first')
   const [loading, setLoading] = useState(false)
   const [failed, setFailed] = useState(false)
+  const [failureReason, setFailureReason] = useState<string | null>(null)
   const [durationSecs, setDurationSecs] = useState<number | null>(null)
   const [videoUrls, setVideoUrls] = useState<{
     inputFirst: string
@@ -411,6 +419,7 @@ export function PreviewDialog() {
     setFrameTab('first')
     setVideoUrls(null)
     setFailed(false)
+    setFailureReason(null)
     setDurationSecs(null)
     setDims({ original: null, output: null })
   }, [jobId])
@@ -422,6 +431,7 @@ export function PreviewDialog() {
     let active = true
     setLoading(true)
     setFailed(false)
+    setFailureReason(null)
     api
       .videoPreview(inputPath, outputPath)
       .then((preview) => {
@@ -444,8 +454,11 @@ export function PreviewDialog() {
           }))
         }
       })
-      .catch(() => {
-        if (active) setFailed(true)
+      .catch((err: unknown) => {
+        if (active) {
+          setFailed(true)
+          setFailureReason(String(err))
+        }
       })
       .finally(() => {
         if (active) setLoading(false)
@@ -512,6 +525,10 @@ export function PreviewDialog() {
                 beforeAlt={t('preview.original')}
                 afterAlt={t('preview.compressed')}
                 onAfterLoad={captureDims('output')}
+                onMediaError={() => {
+                  setFailed(true)
+                  setFailureReason((prev) => prev ?? 'error.asset_scope')
+                }}
               />
               {!afterUrl && (
                 <p className="text-center text-xs text-zinc-500">
@@ -521,8 +538,13 @@ export function PreviewDialog() {
             </>
           )}
           {!loading && failed && (
-            <div className="flex h-24 items-center justify-center text-sm text-rose-300">
-              {t('preview.failed')}
+            <div className="flex min-h-24 flex-col items-center justify-center gap-1 px-4 text-center text-sm text-rose-300">
+              <span>{t('preview.failed')}</span>
+              {failureReason && (
+                <span className="font-mono text-xs text-rose-300/80" dir="auto">
+                  {translateBackendError(failureReason, t)}
+                </span>
+              )}
             </div>
           )}
 
@@ -560,7 +582,16 @@ export function PreviewDialog() {
         </div>
       )
     } else if (inputPath) {
-      body = (
+      body = failed ? (
+        <div className="flex min-h-24 flex-col items-center justify-center gap-1 px-4 text-center text-sm text-rose-300">
+          <span>{t('preview.failed')}</span>
+          {failureReason && (
+            <span className="font-mono text-xs text-rose-300/80" dir="auto">
+              {translateBackendError(failureReason, t)}
+            </span>
+          )}
+        </div>
+      ) : (
         <CompareView
           key={jobId ?? 'image'}
           beforeUrl={convertFileSrc(inputPath)}
@@ -572,6 +603,10 @@ export function PreviewDialog() {
           afterAlt={t('preview.compressed')}
           onBeforeLoad={captureDims('original')}
           onAfterLoad={captureDims('output')}
+          onMediaError={() => {
+            setFailed(true)
+            setFailureReason((prev) => prev ?? 'error.asset_scope')
+          }}
         />
       )
     }

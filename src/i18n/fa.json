@@ -55,6 +55,7 @@
   "footer.hwChip": "سخت‌افزار",
   "warning.hw_fallback": "انکودر سخت‌افزاری شکست خورد — انکود به‌صورت خودکار روی CPU ادامه پیدا کرد.",
   "warning.output_removed": "فایل فشرده کوچک‌تر از نسخهٔ اصلی نبود — فایل خروجی برای صرفه‌جویی در فضا حذف شد.",
+  "warning.asset_scope": "مجوز دسترسی پیش‌نمایش برای فایل خروجی صادر نشد.",
   "settings.title": "تنظیمات",
   "settings.maxConcurrent": "پردازش‌های همزمان",
   "settings.maxConcurrentHint": "تعداد فایل‌هایی که همزمان انکود می‌شوند؛ عدد کمتر یعنی فن‌آرام‌تر",
@@ -107,6 +108,7 @@
   "error.ffmpeg_missing": "FFmpeg پیدا نشد؛ برنامه را دوباره باز کنید یا FFmpeg را نصب کنید",
   "error.canceled": "پردازش لغو شد",
   "error.encode_failed": "انکود با خطا متوقف شد",
+  "error.asset_scope": "دسترسی پیش‌نمایش به فایل در Asset Protocol رد شد",
   "common.close": "بستن",
   "common.onlineDocs": "مستندات"
 }
