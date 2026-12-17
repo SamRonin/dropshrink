@@ -371,7 +371,10 @@ mod tests {
         let recovered = load_from_path(&dest);
         assert_eq!(recovered.max_concurrent, 7);
         assert!(!recovered.strip_metadata);
-        assert!(dest.is_file(), "backup must be promoted back to settings.json");
+        assert!(
+            dest.is_file(),
+            "backup must be promoted back to settings.json"
+        );
         assert!(!bak.exists(), "backup file must not remain behind");
         assert!(!orphan_tmp.exists(), "stale temp files must be cleaned up");
         let _ = std::fs::remove_dir_all(&dir);
