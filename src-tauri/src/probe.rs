@@ -127,12 +127,23 @@ pub async fn probe_cancellable(
 
     let result = tokio::select! {
         status = child.wait() => {
-            let _ = status;
-            // Process exited on its own → finish reading the pipes.
-            let out = stdout_task.await.unwrap_or_default();
-            let json: Value = serde_json::from_slice(&out)
-                .map_err(|e| format!("probe_parse_failed: {e}"))?;
-            parse_media_info(json)
+            match status {
+                Ok(s) if s.success() => {
+                    // Process exited cleanly → finish reading the pipes.
+                    let out = stdout_task.await.unwrap_or_default();
+                    let json: Value = serde_json::from_slice(&out)
+                        .map_err(|e| format!("probe_parse_failed: {e}"))?;
+                    parse_media_info(json)
+                }
+                Ok(s) => {
+                    let _ = stdout_task.await;
+                    let code = s
+                        .code()
+                        .map_or_else(|| "unknown".to_string(), |c| c.to_string());
+                    Err(format!("probe_failed: exit code {code}"))
+                }
+                Err(e) => Err(format!("probe_wait_failed: {e}")),
+            }
         }
         _ = kill_switch.notified() => {
             let _ = child.start_kill();

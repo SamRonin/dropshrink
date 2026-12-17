@@ -1,4 +1,4 @@
-# fetch-binaries.ps1 — download **pinned** FFmpeg/FFprobe builds for Windows
+﻿# fetch-binaries.ps1 — download **pinned** FFmpeg/FFprobe builds for Windows
 # and place them where Tauri's `externalBin` (sidecar) expects them:
 #
 #   src-tauri/binaries/ffmpeg-<triple>.exe
@@ -68,14 +68,24 @@ function Test-ExistingBinaries {
     if (-not ($lines -contains "# pin=$PinId")) { return $false }
     $entries = @($lines | Where-Object { $_ -notmatch '^#' })
     if ($entries.Count -ne 2) { return $false }
+    $expectedFiles = @(
+        (Split-Path $FfOut -Leaf),
+        (Split-Path $FpOut -Leaf)
+    )
+    $seenFiles = @()
     foreach ($line in $entries) {
         $parts = $line -split '  ', 2
         if ($parts.Count -ne 2) { return $false }
         $expected = $parts[0].ToLower()
         $file = $parts[1]
+        if ($expectedFiles -notcontains $file) { return $false }
+        $seenFiles += $file
         $path = Join-Path $BinDir $file
         if (-not (Test-Path $path)) { return $false }
         if ((Get-Sha256 $path) -ne $expected) { return $false }
+    }
+    foreach ($req in $expectedFiles) {
+        if ($seenFiles -notcontains $req) { return $false }
     }
     return $true
 }
