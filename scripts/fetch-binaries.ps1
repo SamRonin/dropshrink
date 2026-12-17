@@ -66,7 +66,7 @@ function Test-ExistingBinaries {
     $lines = @(Get-Content $Manifest)
     if (-not ($lines -contains "# triple=$Triple")) { return $false }
     if (-not ($lines -contains "# pin=$PinId")) { return $false }
-    $entries = @($lines | Where-Object { $_ -notmatch '^#' })
+    $entries = @($lines | Where-Object { $_ -notmatch '^#' -and $_ -match '\S' })
     if ($entries.Count -ne 2) { return $false }
     $expectedFiles = @(
         (Split-Path $FfOut -Leaf),
@@ -78,14 +78,15 @@ function Test-ExistingBinaries {
         if ($parts.Count -ne 2) { return $false }
         $expected = $parts[0].ToLower()
         $file = $parts[1]
-        if ($expectedFiles -notcontains $file) { return $false }
+        if ($expectedFiles -cnotcontains $file) { return $false }
+        if ($seenFiles -ccontains $file) { return $false }
         $seenFiles += $file
         $path = Join-Path $BinDir $file
         if (-not (Test-Path $path)) { return $false }
         if ((Get-Sha256 $path) -ne $expected) { return $false }
     }
     foreach ($req in $expectedFiles) {
-        if ($seenFiles -notcontains $req) { return $false }
+        if ($seenFiles -cnotcontains $req) { return $false }
     }
     return $true
 }

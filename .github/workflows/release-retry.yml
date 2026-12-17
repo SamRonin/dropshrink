@@ -30,7 +30,10 @@ env:
 jobs:
   rerun-starved-macos:
     name: Re-run starved macOS build jobs
-    if: github.event.workflow_run.conclusion == 'failure'
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' ||
+      github.event.workflow_run.conclusion == 'timed_out' ||
+      github.event.workflow_run.conclusion == 'startup_failure'
     runs-on: ubuntu-latest
     permissions:
       # Least privilege: re-running individual jobs is all this job needs.
@@ -70,8 +73,10 @@ jobs:
             select(
               .conclusion == "failure" or .conclusion == "startup_failure" or
               .conclusion == "timed_out" or .conclusion == "action_required" or
-              (.conclusion == "cancelled" and ((.name | test("macos") | not) or .steps > 0))
-            ) | .name' | sort -u)"
+              .conclusion == "stale" or
+              (.conclusion == "cancelled" and ((.name | test("macos") | not) or .steps > 0)) or
+              (.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral" and .conclusion != "cancelled")
+            ) | "\(.name) (\(.conclusion // "unknown"))"' | sort -u)"
 
           STARVED_COUNT="$(echo -n "$STARVED_IDS" | grep -c '^' || true)"
           echo "Starved (cancelled with 0 steps) macOS jobs: $STARVED_COUNT" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -60,13 +60,15 @@ fn job_from_spec(spec: &JobSpec, generation: u64) -> Job {
 /// scope is limited to the app cache (`$APPCACHE/**` — preview frames); every
 /// user file (input/output) is allowed individually, so the rest of the file
 /// system — including the whole home directory — stays out of reach.
-pub(crate) fn allow_asset_file<R: Runtime>(app: &AppHandle<R>, path: &Path) {
-    if let Err(err) = app.asset_protocol_scope().allow_file(path) {
-        eprintln!(
-            "dropshrink: failed to allow asset file {}: {err}",
-            path.display()
-        );
-    }
+pub(crate) fn allow_asset_file<R: Runtime>(
+    app: &AppHandle<R>,
+    path: &Path,
+) -> Result<(), String> {
+    app.asset_protocol_scope().allow_file(path).map_err(|err| {
+        let msg = format!("asset_scope_failed: {} ({err})", path.display());
+        eprintln!("dropshrink: {msg}");
+        msg
+    })
 }
 
 #[tauri::command]
@@ -193,9 +195,16 @@ pub async fn enqueue_files(
     let created = enqueue_core(state.inner(), &paths, preset)?;
 
     // The preview/diff UI reads these files through the asset protocol —
-    // allow exactly these inputs, nothing beyond them.
+    // allow exactly these inputs, nothing beyond them. Roll back the batch if
+    // granting scope fails so no broken-preview job enters the queue silently.
     for path in &paths {
-        allow_asset_file(&app, Path::new(path));
+        if let Err(err) = allow_asset_file(&app, Path::new(path)) {
+            let mut jobs = state.jobs.lock().unwrap();
+            for job in &created {
+                jobs.remove(&job.id);
+            }
+            return Err(err);
+        }
     }
     Ok(created)
 }
@@ -224,12 +233,12 @@ pub(crate) fn start_jobs_core(state: &AppState, ids: &[String]) -> Result<Vec<St
     }
     let mut to_start = Vec::with_capacity(ids.len());
     for id in ids {
-        if let Some(control) = jobs.get_mut(id) {
+        if let Some(control) = jobs.get(id) {
             // Already started for this generation (e.g. a duplicated request)
             // → skip instead of spawning a second worker.
             // Note: `spawn_job` claims `control.started = true` under the lock
             // when it actually spawns the worker.
-            if control.started {
+            if control.started || to_start.contains(id) {
                 continue;
             }
             to_start.push(id.clone());
@@ -238,26 +247,38 @@ pub(crate) fn start_jobs_core(state: &AppState, ids: &[String]) -> Result<Vec<St
     Ok(to_start)
 }
 
+pub(crate) fn start_jobs_with_app<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    ids: &[String],
+) -> Result<(), String> {
+    let to_start = start_jobs_core(state, ids)?;
+    for id in &to_start {
+        // `spawn_job` claims `started` under the lock, so this stays
+        // idempotent even if a duplicate request or retry raced in between.
+        runner::spawn_job(app.clone(), state, id);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn start_jobs(
     app: AppHandle,
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<(), String> {
-    let to_start = start_jobs_core(state.inner(), &ids)?;
-    let state_ref = state.inner();
-    for id in &to_start {
-        // `spawn_job` re-checks `started` under the lock, so this stays
-        // idempotent even if a retry raced in between.
-        runner::spawn_job(app.clone(), state_ref, id);
-    }
-    Ok(())
+    start_jobs_with_app(&app, state.inner(), &ids)
 }
 
 /// Core of `cancel_job` — pure registry logic, shared with tests. Returns the
-/// kill switch (when a probe/encode process is currently running) and the
-/// generation, or `None` for unknown / already finished jobs.
-pub(crate) fn cancel_core(state: &AppState, id: &str) -> Option<(Option<Arc<Notify>>, u64)> {
+/// kill switch (when a probe/encode process is currently running), the
+/// generation, and the status the job moved into (`Canceled` immediately when
+/// no worker had started yet; `Canceling` when a worker owns final settlement),
+/// or `None` for unknown / already finished jobs.
+pub(crate) fn cancel_core(
+    state: &AppState,
+    id: &str,
+) -> Option<(Option<Arc<Notify>>, u64, JobStatus)> {
     let mut jobs = state.jobs.lock().unwrap();
     let control = jobs.get_mut(id)?;
     if control.status.is_terminal() {
@@ -265,12 +286,14 @@ pub(crate) fn cancel_core(state: &AppState, id: &str) -> Option<(Option<Arc<Noti
         return None;
     }
     control.cancel.store(true, Ordering::SeqCst);
-    // If no worker was ever spawned for this attempt, settle immediately as
-    // `Canceled` so it can never get stuck in `Canceling`.
+    // If no worker was ever spawned for this attempt, claim `started` so any
+    // late `start_jobs` / `spawn_job` for this generation is a no-op, and
+    // settle immediately as `Canceled` so it can never get stuck in `Canceling`.
     if !control.started {
+        control.started = true;
         control.status = JobStatus::Canceled;
         control.worker_done = true;
-        return Some((None, control.generation));
+        return Some((None, control.generation, JobStatus::Canceled));
     }
     // Switch to the display-only `Canceling` state. The attempt is NOT
     // finished yet: a probe/encode may still be running and cleanup pending.
@@ -280,7 +303,7 @@ pub(crate) fn cancel_core(state: &AppState, id: &str) -> Option<(Option<Arc<Noti
     // Wake a worker parked while waiting for a free slot: it re-checks the
     // flag and exits promptly instead of waiting for a slot it will never use.
     control.cancel_notify.notify_one();
-    Some((control.kill.clone(), control.generation))
+    Some((control.kill.clone(), control.generation, JobStatus::Canceling))
 }
 
 #[tauri::command]
@@ -289,31 +312,22 @@ pub async fn cancel_job(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    let Some((kill, generation)) = cancel_core(state.inner(), &id) else {
+    let Some((kill, generation, next_status)) = cancel_core(state.inner(), &id) else {
         return Ok(());
     };
 
-    let status = if kill.is_none()
-        && state
-            .jobs
-            .lock()
-            .unwrap()
-            .get(&id)
-            .is_some_and(|c| c.status == JobStatus::Canceled)
-    {
-        JobStatus::Canceled
+    let update = if next_status == JobStatus::Canceled {
+        let mut u = runner::canceled_update(&id);
+        u.generation = Some(generation);
+        u
     } else {
-        JobStatus::Canceling
-    };
-
-    runner::emit(
-        &app,
         JobUpdate {
-            status: Some(status),
+            status: Some(JobStatus::Canceling),
             generation: Some(generation),
             ..JobUpdate::new(&id)
-        },
-    );
+        }
+    };
+    runner::emit(&app, update);
     if let Some(kill) = kill {
         // Running: signal the probe/encode kill switch — the waiter owns the
         // child process, stops it immediately, waits for its exit, cleans up
@@ -412,8 +426,7 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String
     Ok(state.settings.lock().unwrap().clone())
 }
 
-#[tauri::command]
-pub async fn update_settings(state: State<'_, AppState>, settings: Settings) -> Result<(), String> {
+pub(crate) fn update_settings_core(state: &AppState, settings: Settings) -> Result<(), String> {
     let settings = settings.sanitized();
     // Persist to disk first so a failing write never leaves backend memory
     // out of sync with disk or the frontend.
@@ -430,6 +443,14 @@ pub async fn update_settings(state: State<'_, AppState>, settings: Settings) -> 
     // wake a single waiter, leaving a raised limit unused.
     state.slots_capacity_changed();
     Ok(())
+}
+
+#[tauri::command]
+pub async fn update_settings(
+    state: State<'_, AppState>,
+    settings: Settings,
+) -> Result<(), String> {
+    update_settings_core(state.inner(), settings)
 }
 
 #[tauri::command]
@@ -532,22 +553,33 @@ pub async fn video_preview(
     let input_first = cache_dir.join(format!("{key}-in-first.jpg"));
     let input_middle = cache_dir.join(format!("{key}-in-mid.jpg"));
 
+    allow_asset_file(&app, Path::new(&input))?;
     extract_frame(&ffmpeg, &input, 0.0, &input_first).await?;
     let middle_at = if duration > 0.1 { duration / 2.0 } else { 0.0 };
     extract_frame(&ffmpeg, &input, middle_at, &input_middle).await?;
+    allow_asset_file(&app, &input_first)?;
+    allow_asset_file(&app, &input_middle)?;
 
     // Same frames from the compressed output, when it exists on disk.
     let output_path = output.map(PathBuf::from).filter(|p| p.is_file());
     let (output_first, output_middle) = match &output_path {
         Some(out) => {
+            allow_asset_file(&app, out)?;
             let out_first = cache_dir.join(format!("{key}-out-first.jpg"));
             let out_middle = cache_dir.join(format!("{key}-out-mid.jpg"));
             let out_str = out.to_string_lossy().to_string();
             match extract_frame(&ffmpeg, &out_str, 0.0, &out_first).await {
                 Ok(()) => {
+                    allow_asset_file(&app, &out_first)?;
                     let mid = extract_frame(&ffmpeg, &out_str, middle_at, &out_middle).await;
                     let first = Some(out_first.to_string_lossy().to_string());
-                    let middle = mid.ok().map(|_| out_middle.to_string_lossy().to_string());
+                    let middle = match mid {
+                        Ok(()) => {
+                            allow_asset_file(&app, &out_middle)?;
+                            Some(out_middle.to_string_lossy().to_string())
+                        }
+                        Err(_) => None,
+                    };
                     (first, middle)
                 }
                 Err(_) => (None, None),
@@ -761,7 +793,43 @@ mod tests {
     // --- Cancel / retry core ----------------------------------------------------
 
     #[test]
-    fn cancel_core_requests_cancel_and_marks_canceling() {
+    fn cancel_core_settles_unstarted_job_immediately_for_retry_and_remove() {
+        let state = test_state();
+        let dir = tempfile_dir("cancel-unstarted");
+        let good = dir.join("a.mp4");
+        std::fs::write(&good, b"v").unwrap();
+        let jobs =
+            enqueue_core(&state, &[good.to_string_lossy().to_string()], Preset::Web).unwrap();
+        let id = jobs[0].id.clone();
+
+        let (kill, generation, status) =
+            cancel_core(&state, &id).expect("unstarted job must be cancelable");
+        assert!(kill.is_none());
+        assert_eq!(generation, 0);
+        assert!(matches!(status, JobStatus::Canceled));
+        {
+            let registry = state.jobs.lock().unwrap();
+            let control = registry.get(&id).unwrap();
+            assert!(matches!(control.status, JobStatus::Canceled));
+            assert!(control.started);
+            assert!(control.worker_done);
+            assert!(control.is_fully_finished());
+        }
+        // A late `start_jobs_core` for the same generation must not start it.
+        let late = start_jobs_core(&state, std::slice::from_ref(&id)).unwrap();
+        assert!(late.is_empty());
+        // Retry and removal are both available immediately (never stuck in `Canceling`).
+        let retried = retry_core(&state, &id)
+            .expect("settled unstarted job must be retryable")
+            .expect("job exists");
+        assert_eq!(retried.generation, 1);
+        cancel_core(&state, &id).expect("new unstarted generation must cancel cleanly");
+        assert!(state.remove_finished_job(&id).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_core_requests_cancel_and_marks_canceling_when_started() {
         let state = test_state();
         let dir = tempfile_dir("cancel-core");
         let good = dir.join("a.mp4");
@@ -769,10 +837,14 @@ mod tests {
         let jobs =
             enqueue_core(&state, &[good.to_string_lossy().to_string()], Preset::Web).unwrap();
         let id = jobs[0].id.clone();
+        // Simulate a worker having been spawned (`started = true`).
+        state.jobs.lock().unwrap().get_mut(&id).unwrap().started = true;
 
-        let (kill, generation) = cancel_core(&state, &id).expect("queued job must be cancelable");
+        let (kill, generation, status) =
+            cancel_core(&state, &id).expect("started job must be cancelable");
         assert!(kill.is_none(), "no process is running while queued");
         assert_eq!(generation, 0);
+        assert!(matches!(status, JobStatus::Canceling));
         {
             let registry = state.jobs.lock().unwrap();
             let control = registry.get(&id).unwrap();
@@ -802,6 +874,8 @@ mod tests {
         let jobs =
             enqueue_core(&state, &[good.to_string_lossy().to_string()], Preset::Web).unwrap();
         let id = jobs[0].id.clone();
+        // Simulate a started attempt whose worker has not settled yet.
+        state.jobs.lock().unwrap().get_mut(&id).unwrap().started = true;
 
         // Still queued → not retryable.
         assert_eq!(retry_core(&state, &id).unwrap_err(), "error.job_active");
@@ -872,5 +946,37 @@ mod tests {
             .worker_done = true;
         assert!(state.remove_finished_job("finished").is_ok());
         assert_eq!(state.clear_finished_jobs(), 1);
+    }
+
+    #[test]
+    fn update_settings_core_leaves_memory_untouched_when_save_fails() {
+        let dir = tempfile_dir("settings-atomic");
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"file").unwrap();
+
+        let initial = Settings {
+            max_concurrent: 2,
+            ..Default::default()
+        };
+        let mut state = AppState::new(initial);
+        state.settings_path = Some(blocker.join("settings.json"));
+
+        let attempted = Settings {
+            max_concurrent: 6,
+            strip_metadata: false,
+            ..Default::default()
+        };
+        let err = update_settings_core(&state, attempted)
+            .expect_err("failing disk persistence must abort update_settings_core");
+        assert!(
+            err.starts_with("settings_dir_failed") || err.starts_with("settings_write_failed"),
+            "got: {err}"
+        );
+        // Backend memory and slot capacity must still match the original settings.
+        let current = state.settings.lock().unwrap().clone();
+        assert_eq!(current.max_concurrent, 2);
+        assert!(current.strip_metadata);
+        assert_eq!(state.slot.lock().unwrap().max, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -83,5 +83,9 @@ export function translateBackendError(
   if (settingsFailed) {
     return `${t('error.settings_save')} — ${settingsFailed[2]}`
   }
+  const assetScopeFailed = message.match(/^asset_scope_failed: (.+)$/)
+  if (assetScopeFailed) {
+    return `${t('error.asset_scope')} — ${assetScopeFailed[1]}`
+  }
   return message
 }

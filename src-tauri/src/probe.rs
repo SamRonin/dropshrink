@@ -106,8 +106,9 @@ pub async fn probe_cancellable(
         }
     }
 
-    // Collect stdout (the JSON report) while the probe runs; stderr is drained
-    // (and ignored) so a chatty child can never deadlock on a full pipe.
+    // Collect stdout (the JSON report) and stderr while the probe runs so a
+    // chatty child can never deadlock on a full pipe and error diagnostics are
+    // preserved when ffprobe exits with a non-zero code.
     let stdout_task = tokio::spawn(async move {
         let mut buf = Vec::new();
         if let Some(stdout) = stdout {
@@ -117,12 +118,13 @@ pub async fn probe_cancellable(
         }
         buf
     });
-    tokio::spawn(async move {
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
         if let Some(mut stderr) = stderr {
             use tokio::io::AsyncReadExt;
-            let mut sink = Vec::new();
-            let _ = stderr.read_to_end(&mut sink).await;
+            let _ = stderr.read_to_end(&mut buf).await;
         }
+        buf
     });
 
     let result = tokio::select! {
@@ -131,23 +133,37 @@ pub async fn probe_cancellable(
                 Ok(s) if s.success() => {
                     // Process exited cleanly → finish reading the pipes.
                     let out = stdout_task.await.unwrap_or_default();
+                    let _ = stderr_task.await;
                     let json: Value = serde_json::from_slice(&out)
                         .map_err(|e| format!("probe_parse_failed: {e}"))?;
                     parse_media_info(json)
                 }
                 Ok(s) => {
                     let _ = stdout_task.await;
+                    let err_bytes = stderr_task.await.unwrap_or_default();
+                    let stderr_text = String::from_utf8_lossy(&err_bytes);
+                    let detail = stderr_text.lines().last().unwrap_or("").trim();
                     let code = s
                         .code()
                         .map_or_else(|| "unknown".to_string(), |c| c.to_string());
-                    Err(format!("probe_failed: exit code {code}"))
+                    if detail.is_empty() {
+                        Err(format!("probe_failed: exit code {code}"))
+                    } else {
+                        Err(format!("probe_failed (exit {code}): {detail}"))
+                    }
                 }
-                Err(e) => Err(format!("probe_wait_failed: {e}")),
+                Err(e) => {
+                    let _ = stdout_task.await;
+                    let _ = stderr_task.await;
+                    Err(format!("probe_wait_failed: {e}"))
+                }
             }
         }
         _ = kill_switch.notified() => {
             let _ = child.start_kill();
             let _ = child.wait().await;
+            let _ = stdout_task.await;
+            let _ = stderr_task.await;
             Err(PROBE_CANCELED.to_string())
         }
     };
@@ -217,4 +233,69 @@ fn parse_media_info(json: Value) -> Result<MediaInfo, String> {
     }
 
     Ok(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rational_handles_valid_and_invalid_inputs() {
+        assert_eq!(parse_rational("30/1"), Some(30.0));
+        assert_eq!(parse_rational("25"), Some(25.0));
+        assert!(parse_rational("0/0").is_none());
+        assert!(parse_rational("30/0").is_none());
+        assert!(parse_rational("-10/1").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_cancellable_rejects_nonzero_exit_even_with_valid_json() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::jobs::{JobKind, Preset};
+        use crate::settings::Settings;
+        use crate::state::{JobControl, JobSpec};
+
+        let dir =
+            std::env::temp_dir().join(format!("dropshrink-probe-{}-nonzero", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fake = dir.join("fake-ffprobe-fail.sh");
+        std::fs::write(
+            &fake,
+            "#!/bin/bash\nprintf '%s' '{\"format\":{\"duration\":\"5.0\"},\"streams\":[]}'\nprintf 'corrupt container\\n' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake, perms).unwrap();
+
+        let input = dir.join("bad.mp4");
+        std::fs::write(&input, b"bad").unwrap();
+
+        let state = AppState::new(Settings::default());
+        state.jobs.lock().unwrap().insert(
+            "job-probe-fail".to_string(),
+            JobControl::new(JobSpec {
+                id: "job-probe-fail".to_string(),
+                input_path: input.to_string_lossy().to_string(),
+                file_name: "bad.mp4".to_string(),
+                kind: JobKind::Video,
+                preset: Preset::Telegram,
+                input_size: 3,
+            }),
+        );
+
+        let err = probe_cancellable(&state, "job-probe-fail", fake.to_str().unwrap(), &input)
+            .await
+            .expect_err("non-zero ffprobe exit must fail even when stdout is JSON");
+        assert!(
+            err.contains("probe_failed") && err.contains("corrupt container"),
+            "got: {err}"
+        );
+        assert!(state.jobs.lock().unwrap()["job-probe-fail"].kill.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

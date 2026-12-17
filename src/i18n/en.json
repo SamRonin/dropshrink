@@ -62,6 +62,7 @@
   "footer.hwChip": "HW",
   "warning.hw_fallback": "Hardware encoder failed — the file was automatically re-encoded on the CPU.",
   "warning.output_removed": "The compressed file was not smaller than the original — the output was removed to save space.",
+  "warning.asset_scope": "Preview access could not be granted for the output file.",
   "settings.title": "Settings",
   "settings.maxConcurrent": "Parallel jobs",
   "settings.maxConcurrentHint": "How many files encode at the same time; lower means a cooler, quieter machine",
@@ -107,6 +108,7 @@
   "error.ffmpeg_missing": "FFmpeg not found; reinstall FFmpeg or restart the app",
   "error.canceled": "The job was canceled",
   "error.encode_failed": "Encoding failed",
+  "error.asset_scope": "Preview file access was rejected by the asset protocol",
   "common.close": "Close",
   "common.onlineDocs": "Documentation"
 }
