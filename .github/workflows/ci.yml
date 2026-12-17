@@ -10,6 +10,12 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Least privilege: CI only reads the repository (tests, builds, lint). It
+# never publishes anything, so nothing beyond `contents: read` is granted —
+# neither here nor per job.
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -33,6 +39,12 @@ jobs:
 
       - name: Frontend tests (vitest)
         run: npm test
+
+      # Offline logic tests for scripts/fetch-binaries.sh (manifest
+      # revalidation, tamper → refetch, abort-on-failure) with a stubbed
+      # downloader — no network access needed.
+      - name: Fetch-script logic tests (bash)
+        run: bash scripts/test-fetch-binaries.sh
 
       - name: Build frontend (tsc + vite)
         run: npm run build

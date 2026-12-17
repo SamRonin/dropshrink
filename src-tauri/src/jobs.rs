@@ -22,6 +22,11 @@ pub enum JobStatus {
     Queued,
     Probing,
     Processing,
+    /// A cancel was requested but the attempt has not fully stopped yet: a
+    /// probe/encode process may still be running and cleanup is pending.
+    /// Display-only state — the attempt ends with `Canceled` once the worker
+    /// really stopped and cleaned up.
+    Canceling,
     Done,
     Error,
     Canceled,
@@ -59,6 +64,9 @@ pub struct Job {
     /// Non-fatal note for the UI (e.g. "fell back to CPU", "output removed").
     /// An i18n `warning.*` key.
     pub warning: Option<String>,
+    /// Attempt counter of the job; bumped on every retry. The frontend drops
+    /// events whose generation is older than the one it knows.
+    pub generation: u64,
 }
 
 /// Live update emitted on the `job-update` channel. `None` fields are skipped
@@ -67,6 +75,10 @@ pub struct Job {
 #[serde(rename_all = "camelCase")]
 pub struct JobUpdate {
     pub id: String,
+    /// Generation this update belongs to. Always stamped by the backend's
+    /// central update gate; the frontend rejects older generations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<JobStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -93,6 +105,7 @@ impl JobUpdate {
     pub fn new(id: &str) -> Self {
         Self {
             id: id.to_string(),
+            generation: None,
             status: None,
             progress: None,
             eta_secs: None,

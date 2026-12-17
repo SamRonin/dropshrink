@@ -5,6 +5,7 @@ import { FolderOpen, Zap } from 'lucide-react'
 
 import type { AppSettings, ThemeMode, WebCodec } from '../types'
 import { api } from '../lib/tauri'
+import { translateBackendError } from '../lib/jobActions'
 import { formatNumber } from '../lib/format'
 import { useI18n } from '../i18n'
 import { useAppStore } from '../store/useAppStore'
@@ -115,7 +116,9 @@ export function SettingsDialog() {
       toast('success', t('toast.settingsSaved'))
       setSettingsOpen(false)
     } catch (err) {
-      toast('error', String(err))
+      // A failed persistence is a real error (the backend surfaces filesystem
+      // failures) — show it translated instead of a raw string.
+      toast('error', translateBackendError(String(err), t))
     }
   }
 

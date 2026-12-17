@@ -23,6 +23,13 @@ export const api = {
   enqueueFiles: (paths: string[], preset: Preset) =>
     invoke<Job[]>('enqueue_files', { paths, preset }),
 
+  /**
+   * Start the workers of freshly enqueued jobs. Must be called after the
+   * returned jobs of `enqueueFiles` were added to the store, so no job event
+   * can ever outrun the UI (the backend only starts what is registered).
+   */
+  startJobs: (ids: string[]) => invoke<void>('start_jobs', { ids }),
+
   /** Files the OS handed to the app ("Open with") that are not queued yet. */
   takePendingOpen: () => invoke<string[]>('take_pending_open'),
 

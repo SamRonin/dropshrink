@@ -54,6 +54,7 @@ function job(overrides: Partial<Job> = {}): Job {
     outputSize: null,
     error: null,
     warning: null,
+    generation: 0,
     ...overrides,
   }
 }

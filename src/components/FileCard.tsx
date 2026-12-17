@@ -43,6 +43,7 @@ const PILL_CLASSES: Record<JobStatus, string> = {
   queued: 'bg-overlay/5 text-zinc-400',
   probing: 'bg-overlay/5 text-zinc-400',
   processing: 'bg-accent-400/10 text-accent-300',
+  canceling: 'bg-amber-400/10 text-amber-300',
   done: 'bg-emerald-400/10 text-emerald-300',
   error: 'bg-rose-400/10 text-rose-300',
   canceled: 'bg-overlay/5 text-zinc-400',
@@ -56,6 +57,8 @@ function statusVisual(status: Job['status'], t: (key: string) => string): Status
       return { icon: Loader2, label: t(STATUS_LABEL_KEYS.probing), spin: true }
     case 'processing':
       return { icon: Loader2, label: t(STATUS_LABEL_KEYS.processing), spin: true }
+    case 'canceling':
+      return { icon: Ban, label: t(STATUS_LABEL_KEYS.canceling), spin: true }
     case 'done':
       return { icon: Check, label: t(STATUS_LABEL_KEYS.done), spin: false }
     case 'error':

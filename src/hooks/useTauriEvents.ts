@@ -57,13 +57,29 @@ export function useTauriEvents(): void {
           return api
             .enqueueFiles(paths, store.preset)
             .then((newJobs) => {
+              // Same two-phase start as the dropzone: the jobs are known to
+              // the store before their workers exist, so no final event can
+              // be lost for a fast-finished file.
               store.addJobs(newJobs)
-              store.toast(
-                'success',
-                tRef.current('toast.enqueued', {
-                  count: formatNumber(newJobs.length, store.lang),
-                }),
-              )
+              return api
+                .startJobs(newJobs.map((job) => job.id))
+                .then(() => {
+                  store.toast(
+                    'success',
+                    tRef.current('toast.enqueued', {
+                      count: formatNumber(newJobs.length, store.lang),
+                    }),
+                  )
+                })
+                .catch((err: unknown) => {
+                  store.removeJobs(newJobs.map((job) => job.id))
+                  const message = String(err)
+                  if (message.includes('ffmpeg_missing')) {
+                    store.toast('error', tRef.current('error.ffmpeg_missing'))
+                  } else {
+                    store.toast('error', translateBackendError(message, tRef.current))
+                  }
+                })
             })
             .catch((err: unknown) => {
               const message = String(err)

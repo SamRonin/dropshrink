@@ -1,7 +1,10 @@
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, Runtime, State};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::detect::{self, FfmpegStatus};
@@ -32,7 +35,7 @@ pub(crate) fn extension_kind(path: &str) -> Option<JobKind> {
     }
 }
 
-fn job_from_spec(spec: &JobSpec) -> Job {
+fn job_from_spec(spec: &JobSpec, generation: u64) -> Job {
     Job {
         id: spec.id.clone(),
         input_path: spec.input_path.clone(),
@@ -49,7 +52,16 @@ fn job_from_spec(spec: &JobSpec) -> Job {
         output_size: None,
         error: None,
         warning: None,
+        generation,
     }
+}
+
+/// Grant the WebView's asset protocol access to exactly this file. The static
+/// scope is limited to the app cache (`$APPCACHE/**` — preview frames); every
+/// user file (input/output) is allowed individually, so the rest of the file
+/// system — including the whole home directory — stays out of reach.
+pub(crate) fn allow_asset_file<R: Runtime>(app: &AppHandle<R>, path: &Path) {
+    let _ = app.asset_protocol_scope().allow_file(path);
 }
 
 #[tauri::command]
@@ -82,20 +94,83 @@ pub async fn redetect_ffmpeg(
     Ok(status)
 }
 
+/// Validate one input file completely before any shared state is touched:
+/// supported extension → really a file → actually openable for reading. The
+/// open check surfaces permission errors with a dedicated message without
+/// reading (or even stat-walking) the file contents.
+pub(crate) fn validate_input(path: &str) -> Result<JobKind, String> {
+    let Some(kind) = extension_kind(path) else {
+        return Err(format!("unsupported_file: {path}"));
+    };
+    let metadata =
+        std::fs::metadata(Path::new(path)).map_err(|_| format!("file_not_found: {path}"))?;
+    if !metadata.is_file() {
+        return Err(format!("file_not_found: {path}"));
+    }
+    // Existence is not readability: a successful open proves the app can read
+    // the file (permissions, locks, broken symlinks) — enough for validation
+    // without reading large files.
+    std::fs::File::open(path).map_err(|err| match err.kind() {
+        io::ErrorKind::PermissionDenied => format!("file_permission_denied: {path}"),
+        _ => format!("file_not_readable: {path}"),
+    })?;
+    Ok(kind)
+}
+
 /// Enqueue a batch of files. The batch is all-or-nothing:
 ///
-/// 1. **Validation** — every path is checked (supported extension, the file
-///    really exists and is readable) *before* any shared state is touched.
-///    The first invalid input aborts with an error that names the file; no
-///    job is registered and no worker is started.
+/// 1. **Validation** — every path is checked (`validate_input`) *before* any
+///    shared state is touched. The first invalid input aborts with an error
+///    that names the file; no job is registered.
 /// 2. **Registration** — only when all inputs are valid are the jobs inserted
 ///    into the registry, in a single locked step (no partially registered
 ///    batch can leak on error).
-/// 3. **Execution** — only after registration are the worker tasks spawned,
-///    so no worker can ever run a job the frontend has not received yet.
+/// 3. **Start** — deliberately *not* here. Workers are started by the
+///    separate `start_jobs` command after the frontend has added the returned
+///    jobs to its store, so a fast-finished job can never emit its final
+///    event before the UI knows the job (the old enqueue-to-spawn race).
 ///
 /// Duplicate paths intentionally enqueue as separate jobs — each gets its own
 /// id and its own uniquely reserved output path.
+pub(crate) fn enqueue_core(
+    state: &AppState,
+    paths: &[String],
+    preset: Preset,
+) -> Result<Vec<Job>, String> {
+    // Phase 1: validate everything up front (all-or-nothing).
+    let mut specs: Vec<JobSpec> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let kind = validate_input(path)?;
+        let file_name = Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.clone());
+        specs.push(JobSpec {
+            id: Uuid::new_v4().to_string(),
+            input_path: path.clone(),
+            file_name,
+            kind,
+            preset,
+            input_size: std::fs::metadata(Path::new(path))
+                .map(|m| m.len())
+                .unwrap_or(0),
+        });
+    }
+
+    // Phase 2: register the whole batch in one locked step (no workers yet).
+    let created: Vec<Job> = {
+        let mut jobs = state.jobs.lock().unwrap();
+        specs
+            .iter()
+            .map(|spec| {
+                jobs.insert(spec.id.clone(), JobControl::new(spec.clone()));
+                job_from_spec(spec, 0)
+            })
+            .collect()
+    };
+    Ok(created)
+}
+
 #[tauri::command]
 pub async fn enqueue_files(
     app: AppHandle,
@@ -110,52 +185,89 @@ pub async fn enqueue_files(
         *state.ffmpeg.write().unwrap() = Some(status);
     }
 
-    // Phase 1: validate everything up front (all-or-nothing).
-    let mut specs: Vec<JobSpec> = Vec::with_capacity(paths.len());
+    let created = enqueue_core(state.inner(), &paths, preset)?;
+
+    // The preview/diff UI reads these files through the asset protocol —
+    // allow exactly these inputs, nothing beyond them.
     for path in &paths {
-        let Some(kind) = extension_kind(path) else {
-            return Err(format!("unsupported_file: {path}"));
-        };
-        let Ok(metadata) = std::fs::metadata(Path::new(path)) else {
-            return Err(format!("file_not_found: {path}"));
-        };
-        if !metadata.is_file() {
-            return Err(format!("file_not_found: {path}"));
-        }
-        let file_name = Path::new(path)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| path.clone());
-        specs.push(JobSpec {
-            id: Uuid::new_v4().to_string(),
-            input_path: path.clone(),
-            file_name,
-            kind,
-            preset,
-            input_size: metadata.len(),
-        });
-    }
-
-    // Phase 2: register the whole batch in one locked step.
-    let created: Vec<Job> = {
-        let mut jobs = state.jobs.lock().unwrap();
-        specs
-            .iter()
-            .map(|spec| {
-                jobs.insert(spec.id.clone(), JobControl::new(spec.clone()));
-                job_from_spec(spec)
-            })
-            .collect()
-    };
-
-    // Phase 3: every job is now visible to the frontend → start the workers.
-    {
-        let state_ref = state.inner();
-        for job in &created {
-            runner::spawn_job(app.clone(), state_ref, &job.id);
-        }
+        allow_asset_file(&app, Path::new(path));
     }
     Ok(created)
+}
+
+/// Start the workers of previously enqueued jobs. Called by the frontend right
+/// after it registered the jobs returned by `enqueue_files`, so every job
+/// update can only arrive after the UI knows the job.
+///
+/// All-or-nothing: if any id is unknown, nothing is started and the other
+/// unstarted jobs of the batch are removed again — a failed start never leaves
+/// dangling jobs that could never run.
+pub(crate) fn start_jobs_core(state: &AppState, ids: &[String]) -> Result<Vec<String>, String> {
+    let mut jobs = state.jobs.lock().unwrap();
+    for id in ids {
+        if !jobs.contains_key(id) {
+            let unstarted: Vec<String> = ids
+                .iter()
+                .filter(|id| jobs.get(*id).is_some_and(|c| !c.started))
+                .cloned()
+                .collect();
+            for id in &unstarted {
+                jobs.remove(id);
+            }
+            return Err(format!("start_job_missing: {id}"));
+        }
+    }
+    let mut to_start = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(control) = jobs.get_mut(id) {
+            // Already started for this generation (e.g. a duplicated request)
+            // → skip instead of spawning a second worker.
+            if control.started {
+                continue;
+            }
+            control.started = true;
+            to_start.push(id.clone());
+        }
+    }
+    Ok(to_start)
+}
+
+#[tauri::command]
+pub fn start_jobs(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<(), String> {
+    let to_start = start_jobs_core(state.inner(), &ids)?;
+    let state_ref = state.inner();
+    for id in &to_start {
+        // `spawn_job` re-checks `started` under the lock, so this stays
+        // idempotent even if a retry raced in between.
+        runner::spawn_job(app.clone(), state_ref, id);
+    }
+    Ok(())
+}
+
+/// Core of `cancel_job` — pure registry logic, shared with tests. Returns the
+/// kill switch (when a probe/encode process is currently running) and the
+/// generation, or `None` for unknown / already finished jobs.
+pub(crate) fn cancel_core(state: &AppState, id: &str) -> Option<(Option<Arc<Notify>>, u64)> {
+    let mut jobs = state.jobs.lock().unwrap();
+    let control = jobs.get_mut(id)?;
+    if control.status.is_terminal() {
+        // done/error/canceled: nothing left to cancel.
+        return None;
+    }
+    control.cancel.store(true, Ordering::SeqCst);
+    // Switch to the display-only `Canceling` state. The attempt is NOT
+    // finished yet: a probe/encode may still be running and cleanup pending.
+    // The worker writes the final `Canceled` — only after the process really
+    // stopped and its output files were removed.
+    control.status = JobStatus::Canceling;
+    // Wake a worker parked while waiting for a free slot: it re-checks the
+    // flag and exits promptly instead of waiting for a slot it will never use.
+    control.cancel_notify.notify_one();
+    Some((control.kill.clone(), control.generation))
 }
 
 #[tauri::command]
@@ -164,44 +276,60 @@ pub async fn cancel_job(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    let kill = {
-        let mut jobs = state.jobs.lock().unwrap();
-        let Some(control) = jobs.get_mut(&id) else {
-            // Unknown (already removed) job: nothing to cancel, stay idempotent.
-            return Ok(());
-        };
-        if control.is_finished() {
-            // done/error/canceled: nothing left to cancel.
-            return Ok(());
-        }
-        control.cancel.store(true, Ordering::SeqCst);
-        // The status flips now so the registry cannot hand a canceled job to
-        // retry/remove in the window before the worker acknowledges it.
-        control.status = JobStatus::Canceled;
-        control.kill.clone()
+    let Some((kill, generation)) = cancel_core(state.inner(), &id) else {
+        return Ok(());
     };
 
-    match kill {
-        Some(kill) => {
-            // Running: signal the encode's kill switch — the waiter owns the
-            // ffmpeg child and stops it immediately, then reports "canceled".
-            kill.notify_one();
-        }
-        None => {
-            // Still queued or probing: reflect the new state immediately for a
-            // snappy UI. The worker re-checks the flag at every stage and will
-            // never start an encode for a canceled job.
-            runner::emit(
-                &app,
-                JobUpdate {
-                    status: Some(JobStatus::Canceled),
-                    error: Some(Some("error.canceled".into())),
-                    ..JobUpdate::new(&id)
-                },
-            );
-        }
+    runner::emit(
+        &app,
+        JobUpdate {
+            status: Some(JobStatus::Canceling),
+            generation: Some(generation),
+            ..JobUpdate::new(&id)
+        },
+    );
+    if let Some(kill) = kill {
+        // Running: signal the probe/encode kill switch — the waiter owns the
+        // child process, stops it immediately, waits for its exit, cleans up
+        // and then reports the final "canceled".
+        kill.notify_one();
     }
+    // No kill switch → the attempt has no process yet (queued, or parked for
+    // a slot). The worker aborts at its next checkpoint (it is woken on the
+    // cancel notification too, so a parked waiter exits promptly) and reports
+    // the final "canceled" itself.
     Ok(())
+}
+
+/// Core of `retry_job` — pure registry logic, shared with tests.
+pub(crate) fn retry_core(state: &AppState, id: &str) -> Result<Option<Job>, String> {
+    let mut jobs = state.jobs.lock().unwrap();
+    let Some(control) = jobs.get_mut(id) else {
+        return Ok(None);
+    };
+    if control.status == JobStatus::Canceling
+        || (control.status.is_terminal() && !control.worker_done)
+    {
+        // The previous attempt is still stopping: the process is being killed,
+        // cleanup is pending or the worker has not exited yet. Retrying now
+        // could run two attempts of one job in parallel — refuse with a
+        // controlled, retryable error until the worker has really settled.
+        return Err("error.job_stopping".into());
+    }
+    if !control.status.is_terminal() {
+        // Retry is only meaningful for finished attempts.
+        return Err("error.job_active".into());
+    }
+    // The previous attempt is fully stopped → it is now safe to reset the
+    // cancel flag and bump the generation, retiring any stale worker from the
+    // canceled run.
+    control.cancel.store(false, Ordering::SeqCst);
+    control.generation += 1;
+    control.status = JobStatus::Queued;
+    control.worker_done = false;
+    control.started = false;
+    let generation = control.generation;
+    Ok(Some(job_from_spec(&control.spec, generation)))
 }
 
 #[tauri::command]
@@ -210,60 +338,44 @@ pub async fn retry_job(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Option<Job>, String> {
-    let job = {
-        let mut jobs = state.jobs.lock().unwrap();
-        let Some(control) = jobs.get_mut(&id) else {
-            return Ok(None);
-        };
-        if control.is_active() {
-            // Retry is only meaningful for finished attempts. Refusing active
-            // jobs also protects the cancel-flag reset below: no worker can be
-            // alive that might observe the reset and run twice.
-            return Err("error.job_active".into());
-        }
-        // The previous attempt is fully stopped → it is now safe to reset the
-        // cancel flag and bump the generation, retiring any stale worker that
-        // was still parked (e.g. waiting for a slot) from the canceled run.
-        control.cancel.store(false, Ordering::SeqCst);
-        control.generation += 1;
-        control.status = JobStatus::Queued;
-        Some(job_from_spec(&control.spec))
+    let Some(job) = retry_core(state.inner(), &id)? else {
+        return Ok(None);
     };
 
-    if job.is_some() {
-        runner::emit(
-            &app,
-            JobUpdate {
-                status: Some(JobStatus::Queued),
-                progress: Some(None),
-                eta_secs: Some(None),
-                fps: Some(None),
-                kbps: Some(None),
-                output_size: Some(None),
-                warning: Some(None),
-                error: Some(None),
-                ..JobUpdate::new(&id)
-            },
-        );
-        runner::spawn_job(app.clone(), state.inner(), &id);
-    }
-    Ok(job)
+    runner::emit(
+        &app,
+        JobUpdate {
+            status: Some(JobStatus::Queued),
+            generation: Some(job.generation),
+            progress: Some(None),
+            eta_secs: Some(None),
+            fps: Some(None),
+            kbps: Some(None),
+            output_size: Some(None),
+            warning: Some(None),
+            error: Some(None),
+            ..JobUpdate::new(&id)
+        },
+    );
+    runner::spawn_job(app.clone(), state.inner(), &id);
+    Ok(Some(job))
 }
 
-/// Remove one finished (done/error/canceled) job from the backend registry so
-/// its memory is actually freed — the frontend-only removal used to leave the
-/// Rust-side entry behind forever. Active jobs are refused. Output files are
-/// never touched.
+/// Remove one fully finished (terminal status + worker exited) job from the
+/// backend registry so its memory is actually freed — the frontend-only
+/// removal used to leave the Rust-side entry behind forever. Anything whose
+/// attempt is still running, stopping or cleaning up is refused. Output files
+/// are never touched.
 #[tauri::command]
 pub fn remove_job(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state
         .remove_finished_job(&id)
         .map(|_| ())
-        .map_err(|()| "error.job_active".to_string())
+        .map_err(|()| "error.job_stopping".to_string())
 }
 
-/// Remove every finished (done/error/canceled) job from the backend registry.
-/// Returns the number of removed entries.
+/// Remove every fully finished job from the backend registry. Returns the
+/// number of removed entries.
 #[tauri::command]
 pub fn clear_finished_jobs(state: State<'_, AppState>) -> Result<usize, String> {
     Ok(state.clear_finished_jobs())
@@ -287,8 +399,10 @@ pub async fn update_settings(state: State<'_, AppState>, settings: Settings) -> 
     // wake a single waiter, leaving a raised limit unused.
     state.slots_capacity_changed();
 
+    // A failing write is a real error: surface it to the frontend (the
+    // settings dialog shows a toast) instead of silently dropping it.
     if let Some(path) = &state.settings_path {
-        settings::save(path, &settings);
+        settings::save(path, &settings)?;
     }
     Ok(())
 }
@@ -454,5 +568,280 @@ mod tests {
         assert!(extension_kind("/a/b.txt").is_none());
         assert!(extension_kind("/a/b").is_none());
         assert!(extension_kind("/a/b.").is_none());
+    }
+
+    // --- Input validation -----------------------------------------------------
+
+    #[test]
+    fn validate_input_rejects_unsupported_extension() {
+        let dir = tempfile_dir("validate-ext");
+        let path = dir.join("movie.txt");
+        std::fs::write(&path, b"nope").unwrap();
+        let err = validate_input(path.to_str().unwrap()).unwrap_err();
+        assert!(err.starts_with("unsupported_file: "), "got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_input_rejects_missing_and_directory() {
+        let dir = tempfile_dir("validate-missing");
+        let missing = dir.join("gone.mp4");
+        assert!(validate_input(missing.to_str().unwrap()).is_err());
+        // A directory passes metadata() but must not pass is_file().
+        assert!(validate_input(dir.to_str().unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_input_accepts_a_readable_media_file() {
+        let dir = tempfile_dir("validate-ok");
+        let path = dir.join("clip.mp4");
+        std::fs::write(&path, b"fake video bytes").unwrap();
+        assert!(matches!(
+            validate_input(path.to_str().unwrap()),
+            Ok(JobKind::Video)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_input_reports_permission_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile_dir("validate-perm");
+        let path = dir.join("locked.mp4");
+        std::fs::write(&path, b"unreadable").unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o000);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let err = validate_input(path.to_str().unwrap()).unwrap_err();
+        // Running as root would still open the file — accept both outcomes so
+        // the test is correct in every environment.
+        if err.starts_with("file_not_readable") || err.starts_with("file_permission_denied") {
+            // one of the two readability errors — but never "not found"
+        } else {
+            panic!("expected a readability error, got: {err}");
+        }
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o644);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Enqueue core: all-or-nothing -----------------------------------------
+
+    use std::sync::Arc as StdArc;
+
+    fn tempfile_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("dropshrink-cmd-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn test_state() -> StdArc<AppState> {
+        StdArc::new(AppState::new(Settings::default()))
+    }
+
+    #[test]
+    fn enqueue_core_is_all_or_nothing() {
+        let dir = tempfile_dir("enqueue-atomic");
+        let good = dir.join("good.mp4");
+        std::fs::write(&good, b"v").unwrap();
+        let bad = dir.join("bad.exe");
+        std::fs::write(&bad, b"x").unwrap();
+
+        let state = test_state();
+        let err = enqueue_core(
+            &state,
+            &[
+                good.to_string_lossy().to_string(),
+                bad.to_string_lossy().to_string(),
+            ],
+            Preset::Telegram,
+        )
+        .unwrap_err();
+        assert!(err.starts_with("unsupported_file:"), "got: {err}");
+        // Nothing was registered — the whole batch was rejected.
+        assert_eq!(state.jobs.lock().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enqueue_core_registers_without_starting_workers() {
+        let dir = tempfile_dir("enqueue-nospawn");
+        let good = dir.join("a.mp4");
+        std::fs::write(&good, b"v").unwrap();
+
+        let state = test_state();
+        let jobs = enqueue_core(&state, &[good.to_string_lossy().to_string()], Preset::Web)
+            .expect("valid batch must enqueue");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].generation, 0);
+        assert!(matches!(jobs[0].status, JobStatus::Queued));
+        {
+            let registry = state.jobs.lock().unwrap();
+            let control = registry.get(&jobs[0].id).unwrap();
+            assert!(!control.started, "enqueue must not start any worker");
+            assert!(!control.worker_done);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- start_jobs: all-or-nothing start --------------------------------------
+
+    #[test]
+    fn start_jobs_refuses_unknown_ids_and_cleans_the_batch() {
+        let dir = tempfile_dir("start-missing");
+        let good = dir.join("a.mp4");
+        std::fs::write(&good, b"v").unwrap();
+
+        let state = test_state();
+        let jobs =
+            enqueue_core(&state, &[good.to_string_lossy().to_string()], Preset::Web).unwrap();
+        let id = jobs[0].id.clone();
+
+        let err = start_jobs_core(&state, &[id.clone(), "no-such-id".to_string()]).unwrap_err();
+        assert!(err.contains("start_job_missing"), "got: {err}");
+        // The unstarted job of the failed batch was removed again — no dangling
+        // entry that could never run.
+        assert_eq!(state.jobs.lock().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_jobs_marks_batch_started_exactly_once() {
+        let dir = tempfile_dir("start-once");
+        let good = dir.join("a.mp4");
+        std::fs::write(&good, b"v").unwrap();
+
+        let state = test_state();
+        let jobs =
+            enqueue_core(&state, &[good.to_string_lossy().to_string()], Preset::Web).unwrap();
+        let id = jobs[0].id.clone();
+
+        let started = start_jobs_core(&state, std::slice::from_ref(&id)).unwrap();
+        assert_eq!(started, vec![id.clone()]);
+        // A duplicated start request must not spawn a second worker.
+        let again = start_jobs_core(&state, std::slice::from_ref(&id)).unwrap();
+        assert!(again.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Cancel / retry core ----------------------------------------------------
+
+    #[test]
+    fn cancel_core_requests_cancel_and_marks_canceling() {
+        let state = test_state();
+        let dir = tempfile_dir("cancel-core");
+        let good = dir.join("a.mp4");
+        std::fs::write(&good, b"v").unwrap();
+        let jobs =
+            enqueue_core(&state, &[good.to_string_lossy().to_string()], Preset::Web).unwrap();
+        let id = jobs[0].id.clone();
+
+        let (kill, generation) = cancel_core(&state, &id).expect("queued job must be cancelable");
+        assert!(kill.is_none(), "no process is running while queued");
+        assert_eq!(generation, 0);
+        {
+            let registry = state.jobs.lock().unwrap();
+            let control = registry.get(&id).unwrap();
+            assert!(matches!(control.status, JobStatus::Canceling));
+            assert!(control.cancel.load(Ordering::SeqCst));
+            assert!(!control.is_fully_finished(), "canceling is not finished");
+        }
+        // Cancelling an already-canceling job stays idempotent.
+        assert!(cancel_core(&state, &id).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_core_is_idempotent_for_finished_jobs() {
+        let state = test_state();
+        state.set_job_status("gone", JobStatus::Done);
+        assert!(cancel_core(&state, "gone").is_none());
+        assert!(cancel_core(&state, "never-registered").is_none());
+    }
+
+    #[test]
+    fn retry_core_refuses_until_the_attempt_really_settled() {
+        let state = test_state();
+        let dir = tempfile_dir("retry-core");
+        let good = dir.join("a.mp4");
+        std::fs::write(&good, b"v").unwrap();
+        let jobs =
+            enqueue_core(&state, &[good.to_string_lossy().to_string()], Preset::Web).unwrap();
+        let id = jobs[0].id.clone();
+
+        // Still queued → not retryable.
+        assert_eq!(retry_core(&state, &id).unwrap_err(), "error.job_active");
+
+        // Cancel requested, worker not yet exited → controlled refusal.
+        cancel_core(&state, &id).unwrap();
+        assert_eq!(retry_core(&state, &id).unwrap_err(), "error.job_stopping");
+
+        // Terminal status but the worker has not settled yet → still refused.
+        state.set_job_status(&id, JobStatus::Canceled);
+        assert_eq!(retry_core(&state, &id).unwrap_err(), "error.job_stopping");
+
+        // Worker settled → retry opens a new generation and resets everything.
+        state.jobs.lock().unwrap().get_mut(&id).unwrap().worker_done = true;
+        let job = retry_core(&state, &id).expect("settled attempt must be retryable");
+        let job = job.expect("job exists");
+        assert_eq!(job.generation, 1);
+        {
+            let registry = state.jobs.lock().unwrap();
+            let control = registry.get(&id).unwrap();
+            assert!(matches!(control.status, JobStatus::Queued));
+            assert!(!control.cancel.load(Ordering::SeqCst));
+            assert!(!control.worker_done);
+            assert!(!control.started);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_and_clear_require_the_worker_to_settle() {
+        let state = test_state();
+        // Register both jobs first — status changes on unknown ids do nothing.
+        for id in ["finished", "stopping"] {
+            let job_spec = JobSpec {
+                id: id.to_string(),
+                input_path: format!("/tmp/{id}.mp4"),
+                file_name: format!("{id}.mp4"),
+                kind: JobKind::Video,
+                preset: Preset::Telegram,
+                input_size: 100,
+            };
+            state
+                .jobs
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), JobControl::new(job_spec));
+        }
+        state.set_job_status("finished", JobStatus::Done);
+        state.set_job_status("stopping", JobStatus::Canceled);
+
+        // Terminal status without worker_done → removal refused.
+        assert!(state.remove_finished_job("finished").is_err());
+        assert_eq!(state.clear_finished_jobs(), 0);
+
+        state
+            .jobs
+            .lock()
+            .unwrap()
+            .get_mut("finished")
+            .unwrap()
+            .worker_done = true;
+        state
+            .jobs
+            .lock()
+            .unwrap()
+            .get_mut("stopping")
+            .unwrap()
+            .worker_done = true;
+        assert!(state.remove_finished_job("finished").is_ok());
+        assert_eq!(state.clear_finished_jobs(), 1);
     }
 }

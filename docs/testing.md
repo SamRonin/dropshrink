@@ -11,10 +11,15 @@ Coverage highlights:
 
 - Zustand store: job add/update/remove/clear, late-event guards (events for
   unknown jobs and progress ticks racing with a cancel are ignored),
-  retry reset, toasts.
+  **generation filtering** (events from a superseded retry attempt are
+  dropped; a newer generation is adopted), the fast-finished-job regression
+  (final state of an instantly finished file is never lost), `canceling`
+  status handling, retry reset, toasts.
 - Queue action matrix (`src/lib/jobActions.ts`): which buttons a FileCard
-  shows per status — including **cancel during `probing`**.
-- Backend error translation (`unsupported_file: <path>`, `error.*` codes).
+  shows per status — including **cancel during `probing`** — and the full
+  status-label key map (incl. `canceling`).
+- Backend error translation (`unsupported_file: <path>`, `file_not_readable`,
+  `file_permission_denied`, `settings_*_failed`, `error.*` codes).
 - i18n: fa/en key **parity**, non-empty values, identical `{placeholder}`
   sets per key, lookup + fallback behaviour.
 - `fileExtension` validation and the supported-extension list.
@@ -22,6 +27,19 @@ Coverage highlights:
   cancel/retry/remove wiring against mocked Tauri commands.
 
 The suite is self-contained: no network, no Tauri runtime, no user files.
+
+## Fetch scripts (bash, offline)
+
+```bash
+bash scripts/test-fetch-binaries.sh
+```
+
+Exercises the real `fetch-binaries.sh` logic with a stubbed downloader (no
+network): fresh install + manifest write, **no re-download for verified
+leftovers**, replacement on tampered/corrupt binaries or a missing/corrupt
+manifest, replacement when the recorded pin no longer matches the script's
+pin, and abort-without-install on download failure. Runs in CI (frontend
+job).
 
 ## Rust
 
@@ -33,14 +51,31 @@ cargo test --locked
 Unit tests live next to the code (`#[cfg(test)] mod tests`):
 
 - **state.rs** — slot scheduler (capacity respected, FIFO order, live
-  capacity increase wakes every waiter), job registry rules
-  (`set_job_status` never un-finishes, `remove_finished_job` refuses active
-  jobs, `clear_finished_jobs` keeps active ones).
+  capacity increase wakes every waiter), the **central atomic update gate**
+  (`apply_update`: generation stamping, stale-generation drops, work-state
+  drops after a cancel request, no resurrection of finished attempts), job
+  registry rules (`remove_finished_job`/`clear_finished_jobs` require a
+  terminal status **and** an exited worker).
+- **commands.rs** — file extension → `JobKind` mapping, input validation
+  (unsupported extension, missing file, directory, **unreadable file**),
+  **enqueue all-or-nothing** (an invalid path rejects the whole batch and
+  registers nothing; enqueue never starts workers), `start_jobs` all-or-
+  nothing + single-spawn guard, cancel core (`Canceling` + flag + prompt
+  wake), retry core (refuses until the attempt really settled, then bumps
+  the generation).
 - **runner.rs** — atomic output reservation (unique under repetition and
   multi-threaded contention, skips pre-existing files, temp names keep the
   muxer extension) and **fake-ffmpeg integration tests**: a shell script
   standing in for the ffmpeg executable is spawned through the real
-  `run_encode` path to verify progress piping and cancel/kill handling.
+  `run_encode` path to verify progress piping and cancel/kill handling
+  (Unix; a powershell twin covers the Windows kill path), plus **mock-app
+  lifecycle tests** (`tauri::test`): cancel before start / while queued,
+  retry gating across generations with stale-event rejection, fast job
+  publishing its final state, cancel during encode (process killed, files
+  cleaned, worker settled) and cancellable probing.
+- **probe.rs**-covered cancellable probe paths are exercised through the
+  runner mock-app tests (probe registers a kill switch, a cancel stops
+  ffprobe and releases it).
 - **progress.rs** — the ffmpeg `-progress` stream parser (microsecond
   timestamps, clock strings, speed→ETA math, 99% cap, throttling, `N/A`
   tolerance).
@@ -49,8 +84,8 @@ Unit tests live next to the code (`#[cfg(test)] mod tests`):
   `output_ext` matrix.
 - **settings.rs** — serde round-trip, camelCase contract with the frontend,
   forward-compatible loading of older settings files, `maxConcurrent`
-  clamping (1..=8) so legacy settings stay readable.
-- **commands.rs** — file extension → `JobKind` mapping.
+  clamping (1..=8), atomic save round-trip and **explicit failure reporting**
+  (uncreatable directory / read-only parent).
 
 ### Fake FFmpeg vs. real FFmpeg
 

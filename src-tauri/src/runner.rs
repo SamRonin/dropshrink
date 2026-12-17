@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -22,22 +22,136 @@ const ERROR_ENCODE_FAILED: &str = "error.encode_failed";
 const WARNING_HW_FALLBACK: &str = "warning.hw_fallback";
 const WARNING_OUTPUT_REMOVED: &str = "warning.output_removed";
 
-pub fn emit(app: &AppHandle, update: JobUpdate) {
+/// Sentinel returned by the cancellable probe when the attempt was stopped.
+pub const PROBE_CANCELED: &str = "probe_canceled";
+
+pub fn emit<R: Runtime>(app: &AppHandle<R>, update: JobUpdate) {
     let _ = app.emit("job-update", update);
+}
+
+/// Central worker-update path: validate the update against the job's current
+/// generation **atomically** (`AppState::apply_update`) and only emit when it
+/// was accepted. Every status/progress change and every event a worker
+/// produces goes through here, so a superseded worker can never touch — or
+/// even observe — the attempt that replaced it.
+pub fn apply_emit<R: Runtime>(
+    app: &AppHandle<R>,
+    id: &str,
+    generation: u64,
+    update: JobUpdate,
+) -> bool {
+    let state = app.state::<AppState>();
+    match state.apply_update(id, generation, update) {
+        Some(stamped) => {
+            emit(app, stamped);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Resolve to `Ok` only while the cancel flag is clear; wakes on the job's
+/// cancel notification (or notices the flag directly when the notification
+/// raced ahead of this await). Used to abort waits that would otherwise keep
+/// a canceled attempt alive (slot waiting, probe/encode running).
+async fn wait_cancel(cancel: &Arc<std::sync::atomic::AtomicBool>, notify: &Arc<Notify>) {
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        notify.notified().await;
+    }
+}
+
+/// The terminal update of a canceled attempt (process stopped, files cleaned).
+fn canceled_update(id: &str) -> JobUpdate {
+    JobUpdate {
+        status: Some(JobStatus::Canceled),
+        error: Some(Some(ERROR_CANCELED.into())),
+        eta_secs: Some(None),
+        fps: Some(None),
+        kbps: Some(None),
+        ..JobUpdate::new(id)
+    }
+}
+
+/// The terminal update of a failed attempt.
+fn error_update(id: &str, message: &str) -> JobUpdate {
+    JobUpdate {
+        status: Some(JobStatus::Error),
+        error: Some(Some(message.to_string())),
+        eta_secs: Some(None),
+        fps: Some(None),
+        kbps: Some(None),
+        ..JobUpdate::new(id)
+    }
 }
 
 /// Schedule a job on the async runtime (the queue picks it up via slots).
 /// The worker captures the job's current generation so a stale worker (one
 /// that was still queued when the job got canceled and retried) exits instead
-/// of running alongside its replacement.
-pub fn spawn_job(app: AppHandle, state: &AppState, id: &str) {
-    let Some(generation) = state.job_generation(id) else {
-        return; // job vanished between registration and spawn
+/// of running alongside its replacement. The `started` marker is claimed
+/// under the same lock that reads the generation, so a double `start_jobs`
+/// can never spawn two workers for one attempt.
+pub fn spawn_job<R: Runtime>(app: AppHandle<R>, state: &AppState, id: &str) {
+    let generation = {
+        let mut jobs = state.jobs.lock().unwrap();
+        let Some(control) = jobs.get_mut(id) else {
+            return; // job vanished between registration and spawn
+        };
+        if control.started {
+            // A worker was already spawned for this attempt — a duplicated
+            // start request must not create a second one.
+            return;
+        }
+        control.started = true;
+        control.generation
     };
     let id = id.to_string();
     tauri::async_runtime::spawn(async move {
         run_job(app, id, generation).await;
     });
+}
+
+/// Exit bookkeeping every worker runs as its very last step: mark the attempt
+/// as really settled (worker exited, process stopped, cleanup done). Only the
+/// worker of the **current** generation may mark the job settled, so a zombie
+/// worker can never unlock retry or removal for the attempt that replaced it.
+/// Together with the terminal status written just before, this is what allows
+/// retry/removal — a bare terminal status alone never does.
+fn settle_worker<R: Runtime>(app: &AppHandle<R>, id: &str, generation: u64) {
+    let state = app.state::<AppState>();
+    let mut fallback = false;
+    {
+        let mut jobs = state.jobs.lock().unwrap();
+        if let Some(control) = jobs.get_mut(id) {
+            if control.generation == generation {
+                if !control.status.is_terminal() {
+                    // Safety net for paths that could otherwise leave a
+                    // non-terminal status behind forever.
+                    control.status = JobStatus::Canceled;
+                    fallback = true;
+                }
+                control.worker_done = true;
+            }
+        }
+    }
+    if fallback {
+        let mut update = canceled_update(id);
+        update.generation = Some(generation);
+        emit(app, update);
+    }
+}
+
+async fn run_job<R: Runtime>(app: AppHandle<R>, id: String, generation: u64) {
+    // The attempt computes its outcome (and cleans up its files) without
+    // emitting a terminal event; the terminal update goes through the same
+    // atomic generation gate as everything else, right before the worker
+    // marks the attempt settled.
+    if let Some(update) = run_attempt(&app, &id, generation).await {
+        apply_emit(&app, &id, generation, update);
+    }
+    settle_worker(&app, &id, generation);
 }
 
 /// Atomically claim an unused output name in `dir` and derive the temp file
@@ -238,17 +352,26 @@ async fn run_encode(
     }
 }
 
-async fn run_job(app: AppHandle, id: String, generation: u64) {
+/// One full encode attempt: probe → reserve output → encode → publish.
+async fn run_attempt<R: Runtime>(
+    app: &AppHandle<R>,
+    id: &str,
+    generation: u64,
+) -> Option<JobUpdate> {
     // Clone before borrowing state so the handle can move into sub-tasks.
     let task_app = app.clone();
     let state = app.state::<AppState>();
 
     // Snapshot the job spec + cancel flag without holding the lock across awaits.
-    let (spec, cancel) = {
+    let (spec, cancel, cancel_notify) = {
         let jobs = state.jobs.lock().unwrap();
-        match jobs.get(&id) {
-            Some(control) => (control.spec.clone(), std::sync::Arc::clone(&control.cancel)),
-            None => return, // job was removed before its worker started
+        match jobs.get(id) {
+            Some(control) => (
+                control.spec.clone(),
+                std::sync::Arc::clone(&control.cancel),
+                std::sync::Arc::clone(&control.cancel_notify),
+            ),
+            None => return None, // job was removed before its worker started
         }
     };
 
@@ -257,17 +380,30 @@ async fn run_job(app: AppHandle, id: String, generation: u64) {
     // actually starting; only retry_job resets the flag, and only once the
     // previous attempt is fully stopped.
     if cancel.load(Ordering::SeqCst) {
-        // cancel_job already set the status and notified the frontend.
-        return;
+        // cancel_job already switched the UI to `Canceling`; this worker only
+        // reports the real end of the attempt (nothing ran, nothing to clean).
+        return Some(canceled_update(id));
     }
 
-    state.acquire_slot().await;
-    let _slot_guard = SlotGuard(&state);
+    // Acquire a slot, but abort instantly when a cancel arrives while parked —
+    // a canceled job must not keep waiting for a slot it will never use. The
+    // select is race-free: dropping the unfinished acquire future never takes
+    // a slot, and a completed acquire always wins the select.
+    let _slot_guard = tokio::select! {
+        _ = state.acquire_slot() => Some(SlotGuard(&state)),
+        _ = wait_cancel(&cancel, &cancel_notify) => None,
+    };
+    if _slot_guard.is_none() {
+        return Some(canceled_update(id));
+    }
 
-    // A retry that superseded this worker (generation moved on) or a cancel
-    // that arrived while waiting for a slot both stop the job right here.
-    if !state.is_current_generation(&id, generation) || cancel.load(Ordering::SeqCst) {
-        return;
+    // A retry that superseded this worker (generation moved on) stops the job
+    // right here — silently; the replacement attempt owns the job now.
+    if !state.is_current_generation(id, generation) {
+        return None;
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Some(canceled_update(id));
     }
 
     // --- FFmpeg availability -------------------------------------------------
@@ -276,31 +412,22 @@ async fn run_job(app: AppHandle, id: String, generation: u64) {
         guard.clone()
     };
     let Some(ffmpeg_status) = ffmpeg_status.filter(|s| s.ffmpeg_path.is_some()) else {
-        state.set_job_status(&id, JobStatus::Error);
-        emit(
-            &app,
-            JobUpdate {
-                status: Some(JobStatus::Error),
-                error: Some(Some(ERROR_FFMPEG_MISSING.into())),
-                ..JobUpdate::new(&id)
-            },
-        );
-        return;
+        return Some(error_update(id, ERROR_FFMPEG_MISSING));
     };
 
     let settings = state.settings.lock().unwrap().clone();
 
-    state.set_job_status(&id, JobStatus::Probing);
-    // Reset any stale error/progress/warning from a previous attempt.
-    emit(
-        &app,
+    apply_emit(
+        app,
+        id,
+        generation,
         JobUpdate {
             status: Some(JobStatus::Probing),
             progress: Some(Some(0.0)),
             error: Some(None),
             warning: Some(None),
             output_size: Some(None),
-            ..JobUpdate::new(&id)
+            ..JobUpdate::new(id)
         },
     );
 
@@ -308,38 +435,26 @@ async fn run_job(app: AppHandle, id: String, generation: u64) {
     let is_gif = presets::is_gif(&spec.input_path);
 
     // --- Probe (videos, and GIFs for their frame rate) -----------------------
+    // The probe registers the job's kill switch, so a cancel during probing
+    // stops ffprobe exactly like a running encode — cancellation behaves the
+    // same in queued, probing and processing.
     let mut media = None;
     if spec.kind == JobKind::Video {
         let Some(ffprobe) = ffmpeg_status.ffprobe_path.clone() else {
-            state.set_job_status(&id, JobStatus::Error);
-            emit(
-                &app,
-                JobUpdate {
-                    status: Some(JobStatus::Error),
-                    error: Some(Some(ERROR_FFMPEG_MISSING.into())),
-                    ..JobUpdate::new(&id)
-                },
-            );
-            return;
+            return Some(error_update(id, ERROR_FFMPEG_MISSING));
         };
-        match probe::probe(&ffprobe, Path::new(&spec.input_path)).await {
+        match probe::probe_cancellable(&state, id, &ffprobe, Path::new(&spec.input_path)).await {
             Ok(info) => media = Some(info),
             Err(err) => {
+                if err == PROBE_CANCELED {
+                    return Some(canceled_update(id));
+                }
                 let message = if err.contains("unsupported") {
                     ERROR_UNSUPPORTED.to_string()
                 } else {
                     format!("{ERROR_ENCODE_FAILED}: {err}")
                 };
-                state.set_job_status(&id, JobStatus::Error);
-                emit(
-                    &app,
-                    JobUpdate {
-                        status: Some(JobStatus::Error),
-                        error: Some(Some(message)),
-                        ..JobUpdate::new(&id)
-                    },
-                );
-                return;
+                return Some(error_update(id, &message));
             }
         }
     }
@@ -348,16 +463,21 @@ async fn run_job(app: AppHandle, id: String, generation: u64) {
     // and the encode itself still reports any real problem.
     if is_gif {
         if let Some(ffprobe) = ffmpeg_status.ffprobe_path.clone() {
-            if let Ok(info) = probe::probe(&ffprobe, Path::new(&spec.input_path)).await {
+            if let Ok(info) =
+                probe::probe_cancellable(&state, id, &ffprobe, Path::new(&spec.input_path)).await
+            {
                 media = Some(info);
             }
         }
     }
 
     // A cancel recorded while probing stops the job here — before any encoder
-    // process is spawned. (cancel_job already reported the cancellation.)
-    if !state.is_current_generation(&id, generation) || cancel.load(Ordering::SeqCst) {
-        return;
+    // process is spawned.
+    if !state.is_current_generation(id, generation) {
+        return None;
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Some(canceled_update(id));
     }
 
     // --- Compute the output path --------------------------------------------
@@ -387,27 +507,22 @@ async fn run_job(app: AppHandle, id: String, generation: u64) {
     let (output, temp_output) = match reserve_output_path(&dir, &stem, ext) {
         Ok(paths) => paths,
         Err(err) => {
-            state.set_job_status(&id, JobStatus::Error);
-            emit(
-                &app,
-                JobUpdate {
-                    status: Some(JobStatus::Error),
-                    error: Some(Some(format!("output_reserve_failed: {err}"))),
-                    ..JobUpdate::new(&id)
-                },
-            );
-            return;
+            return Some(error_update(id, &format!("output_reserve_failed: {err}")));
         }
     };
+    // The preview/diff UI reads the compressed output through the asset
+    // protocol once the job is done — allow exactly this file.
+    crate::commands::allow_asset_file(app, &output);
     let output_str = output.to_string_lossy().to_string();
 
-    state.set_job_status(&id, JobStatus::Processing);
-    emit(
-        &app,
+    apply_emit(
+        app,
+        id,
+        generation,
         JobUpdate {
             status: Some(JobStatus::Processing),
             output_path: Some(output_str.clone()),
-            ..JobUpdate::new(&id)
+            ..JobUpdate::new(id)
         },
     );
 
@@ -419,12 +534,15 @@ async fn run_job(app: AppHandle, id: String, generation: u64) {
 
     let on_update: Arc<dyn Fn(JobUpdate) + Send + Sync> = {
         let emit_app = task_app.clone();
-        Arc::new(move |update: JobUpdate| emit(&emit_app, update))
+        let id = id.to_string();
+        Arc::new(move |update: JobUpdate| {
+            apply_emit(&emit_app, &id, generation, update);
+        })
     };
 
     let outcome = loop {
         // A cancel that arrives between attempts must not spawn another encode.
-        if cancel.load(Ordering::SeqCst) || !state.is_current_generation(&id, generation) {
+        if cancel.load(Ordering::SeqCst) || !state.is_current_generation(id, generation) {
             break EncodeOutcome {
                 exit_code: None,
                 stderr_tail: Vec::new(),
@@ -464,7 +582,7 @@ async fn run_job(app: AppHandle, id: String, generation: u64) {
 
         let outcome = run_encode(
             &state,
-            &id,
+            id,
             &ffmpeg_path,
             &plan.args,
             total_secs,
@@ -484,14 +602,16 @@ async fn run_job(app: AppHandle, id: String, generation: u64) {
         if plan.hw_encoder.is_some() && settings_eff.hw_accel {
             settings_eff.hw_accel = false;
             warning = Some(WARNING_HW_FALLBACK.to_string());
-            emit(
+            apply_emit(
                 &task_app,
+                id,
+                generation,
                 JobUpdate {
                     status: Some(JobStatus::Processing),
                     progress: Some(Some(0.0)),
                     error: Some(None),
                     warning: Some(warning.clone()),
-                    ..JobUpdate::new(&id)
+                    ..JobUpdate::new(id)
                 },
             );
             continue;
@@ -503,28 +623,18 @@ async fn run_job(app: AppHandle, id: String, generation: u64) {
     drop(_slot_guard);
 
     // --- Final status ---------------------------------------------------------
-    if !state.is_current_generation(&id, generation) {
+    if !state.is_current_generation(id, generation) {
         // Superseded by a retry: the replacement worker owns this job now.
         // Nothing is emitted — the retry already announced the fresh attempt.
         cleanup_output_files(&output, &temp_output);
-        return;
+        return None;
     }
 
     if cancel.load(Ordering::SeqCst) {
         cleanup_output_files(&output, &temp_output);
-        emit(
-            &app,
-            JobUpdate {
-                status: Some(JobStatus::Canceled),
-                error: Some(Some(ERROR_CANCELED.into())),
-                warning: Some(warning),
-                eta_secs: Some(None),
-                fps: Some(None),
-                kbps: Some(None),
-                ..JobUpdate::new(&id)
-            },
-        );
-        return;
+        let mut update = canceled_update(id);
+        update.warning = Some(warning);
+        return Some(update);
     }
 
     if !outcome.success() {
@@ -542,20 +652,9 @@ async fn run_job(app: AppHandle, id: String, generation: u64) {
         } else {
             format!("{ERROR_ENCODE_FAILED}: {}", tail.join("\n"))
         };
-        state.set_job_status(&id, JobStatus::Error);
-        emit(
-            &app,
-            JobUpdate {
-                status: Some(JobStatus::Error),
-                error: Some(Some(message)),
-                warning: Some(warning),
-                eta_secs: Some(None),
-                fps: Some(None),
-                kbps: Some(None),
-                ..JobUpdate::new(&id)
-            },
-        );
-        return;
+        let mut update = error_update(id, &message);
+        update.warning = Some(warning);
+        return Some(update);
     }
 
     // --- Size guard: never keep an output that got *bigger* ------------------
@@ -563,37 +662,26 @@ async fn run_job(app: AppHandle, id: String, generation: u64) {
     let Some(output_size) = std::fs::metadata(&temp_output).ok().map(|m| m.len()) else {
         // ffmpeg exited 0 but produced no file — never report success.
         cleanup_output_files(&output, &temp_output);
-        state.set_job_status(&id, JobStatus::Error);
-        emit(
-            &app,
-            JobUpdate {
-                status: Some(JobStatus::Error),
-                error: Some(Some(format!("{ERROR_ENCODE_FAILED} (no output file)"))),
-                ..JobUpdate::new(&id)
-            },
-        );
-        return;
+        return Some(error_update(
+            id,
+            &format!("{ERROR_ENCODE_FAILED} (no output file)"),
+        ));
     };
 
     if spec.input_size > 0 && output_size >= spec.input_size {
         // Compression gained nothing → remove the file and tell the user.
         cleanup_output_files(&output, &temp_output);
-        state.set_job_status(&id, JobStatus::Done);
-        emit(
-            &app,
-            JobUpdate {
-                status: Some(JobStatus::Done),
-                progress: Some(Some(100.0)),
-                warning: Some(Some(WARNING_OUTPUT_REMOVED.into())),
-                eta_secs: Some(None),
-                fps: Some(None),
-                kbps: Some(None),
-                output_size: Some(None),
-                error: Some(None),
-                ..JobUpdate::new(&id)
-            },
-        );
-        return;
+        return Some(JobUpdate {
+            status: Some(JobStatus::Done),
+            progress: Some(Some(100.0)),
+            warning: Some(Some(WARNING_OUTPUT_REMOVED.into())),
+            eta_secs: Some(None),
+            fps: Some(None),
+            kbps: Some(None),
+            output_size: Some(None),
+            error: Some(None),
+            ..JobUpdate::new(id)
+        });
     }
 
     // --- Publish atomically ---------------------------------------------------
@@ -601,33 +689,21 @@ async fn run_job(app: AppHandle, id: String, generation: u64) {
     // no pre-existing user file can be overwritten.
     if let Err(err) = std::fs::rename(&temp_output, &output) {
         cleanup_output_files(&output, &temp_output);
-        state.set_job_status(&id, JobStatus::Error);
-        emit(
-            &app,
-            JobUpdate {
-                status: Some(JobStatus::Error),
-                error: Some(Some(format!("output_rename_failed: {err}"))),
-                ..JobUpdate::new(&id)
-            },
-        );
-        return;
+        return Some(error_update(id, &format!("output_rename_failed: {err}")));
     }
 
-    state.set_job_status(&id, JobStatus::Done);
-    emit(
-        &app,
-        JobUpdate {
-            status: Some(JobStatus::Done),
-            progress: Some(Some(100.0)),
-            eta_secs: Some(None),
-            fps: Some(None),
-            kbps: Some(None),
-            output_size: Some(Some(output_size)),
-            warning: Some(warning),
-            error: Some(None),
-            ..JobUpdate::new(&id)
-        },
-    );
+    let update = JobUpdate {
+        status: Some(JobStatus::Done),
+        progress: Some(Some(100.0)),
+        eta_secs: Some(None),
+        fps: Some(None),
+        kbps: Some(None),
+        output_size: Some(Some(output_size)),
+        warning: Some(warning),
+        error: Some(None),
+        ..JobUpdate::new(id)
+    };
+    Some(update)
 }
 
 #[cfg(test)]
@@ -639,6 +715,7 @@ mod tests {
     use crate::jobs::Preset;
     use crate::settings::Settings;
     use crate::state::{JobControl, JobSpec};
+    use tauri::Manager;
 
     fn temp_base(name: &str) -> PathBuf {
         let dir =
@@ -877,5 +954,423 @@ mod tests {
             "kill switch must be cleared after the kill"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cancel_kills_the_running_child_and_releases_it_windows() {
+        // Windows twin of the kill test: powershell runs `Start-Sleep` as an
+        // in-process cmdlet, so killing the powershell child takes down the
+        // whole fake encode without orphaned grandchildren holding pipes open.
+        let dir = temp_base("encode-cancel-win");
+        let state = Arc::new(AppState::new(Settings::default()));
+        register(&state, "job-cancel-win");
+
+        let output = dir.join("out.mp4");
+        let ffmpeg = "powershell".to_string();
+        let args = vec![
+            "-NoProfile".to_string(),
+            "-Command".to_string(),
+            "Start-Sleep -Seconds 30".to_string(),
+        ];
+
+        let cancel_flag = Arc::clone(&state.jobs.lock().unwrap()["job-cancel-win"].cancel);
+        let (_updates, on_update) = collector();
+
+        let encode = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { run_encode(&state, "job-cancel-win", &ffmpeg, &args, None, on_update).await }
+        });
+
+        let kill = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let kill = state.jobs.lock().unwrap()["job-cancel-win"].kill.clone();
+                if let Some(kill) = kill {
+                    return kill;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("kill switch must be registered while powershell runs");
+        cancel_flag.store(true, Ordering::SeqCst);
+        kill.notify_one();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(15), encode)
+            .await
+            .expect("encode must finish promptly after the kill")
+            .expect("task must not panic");
+        assert!(!outcome.success(), "a killed encode is not a success");
+        assert!(!output.exists(), "the killed fake must not produce output");
+        assert!(
+            state.jobs.lock().unwrap()["job-cancel-win"].kill.is_none(),
+            "kill switch must be cleared after the kill"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Worker lifecycle integration (mock Tauri app) ------------------------
+    //
+    // These tests drive the real `spawn_job → run_attempt → settle_worker`
+    // pipeline against a mock Tauri app (tauri::test) — no windowing system
+    // needed. Process-dependent scenarios use a fake ffmpeg/ffprobe (shell
+    // scripts on Unix).
+
+    type MockApp = tauri::App<tauri::test::MockRuntime>;
+
+    fn fake_status(
+        ffmpeg_path: Option<String>,
+        ffprobe_path: Option<String>,
+    ) -> crate::detect::FfmpegStatus {
+        crate::detect::FfmpegStatus {
+            ffmpeg_path,
+            ffprobe_path,
+            version: Some("fake".into()),
+            source: "sidecar".into(),
+            has_x265: true,
+            has_vp9: false,
+            hw_accel: Default::default(),
+        }
+    }
+
+    fn mock_app(
+        max: u32,
+        ffmpeg: Option<crate::detect::FfmpegStatus>,
+        output_dir: Option<PathBuf>,
+    ) -> MockApp {
+        let app = tauri::test::mock_app();
+        let settings = Settings {
+            max_concurrent: max,
+            output_dir: output_dir.map(|d| d.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let state = AppState::new(settings);
+        if let Some(status) = ffmpeg {
+            *state.ffmpeg.write().unwrap() = Some(status);
+        }
+        app.manage(state);
+        app
+    }
+
+    fn register_input(state: &AppState, id: &str, input: &Path) {
+        let mut job_spec = spec(id);
+        job_spec.input_path = input.to_string_lossy().to_string();
+        job_spec.file_name = input.file_name().unwrap().to_string_lossy().to_string();
+        job_spec.input_size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+        state
+            .jobs
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), JobControl::new(job_spec));
+    }
+
+    /// Blocking, real-clock settle wait. Deliberately avoids tokio timers:
+    /// the suite mixes `start_paused` runtimes with normal ones and the
+    /// worker runs on the Tauri runtime, so a plain OS-clock poll is the
+    /// only wait that is immune to runtime clock interactions.
+    fn wait_for_settle(app: &MockApp, id: &str, secs: u64) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+        while std::time::Instant::now() < deadline {
+            let settled = {
+                let state = app.state::<AppState>();
+                let found = state
+                    .jobs
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .is_some_and(|control| control.is_fully_finished());
+                found
+            };
+            if settled {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// Blocking, real-clock wait for the job's kill switch to appear (i.e. a
+    /// probe/encode process actually started). Same rationale as
+    /// `wait_for_settle`: immune to runtime clock interactions.
+    fn wait_for_kill(app: &MockApp, id: &str, secs: u64) -> Option<Arc<Notify>> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+        while std::time::Instant::now() < deadline {
+            let kill = {
+                let state = app.state::<AppState>();
+                let found = state.jobs.lock().unwrap()[id].kill.clone();
+                found
+            };
+            if let Some(kill) = kill {
+                return Some(kill);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    fn write_fake_ffprobe(dir: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-ffprobe.sh");
+        std::fs::write(
+            &path,
+            "#!/bin/bash\nprintf '%s' '{\"format\":{\"duration\":\"10.0\"},\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"width\":640,\"height\":360,\"avg_frame_rate\":\"30/1\"}]}'\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    /// A cancel recorded before the worker even starts (the two-phase
+    /// enqueue/start window) must not be lost.
+    #[tokio::test]
+    async fn cancel_before_start_is_not_lost() {
+        let app = mock_app(1, None, None);
+        let id = "j-cancel-early";
+        register(&app.state::<AppState>(), id);
+
+        crate::commands::cancel_core(&app.state::<AppState>(), id)
+            .expect("cancel before start must register");
+        spawn_job(app.handle().clone(), &app.state::<AppState>(), id);
+
+        assert!(
+            wait_for_settle(&app, id, 5),
+            "the worker must acknowledge the pre-start cancel"
+        );
+        let state = app.state::<AppState>();
+        let control = &state.jobs.lock().unwrap()[id];
+        assert!(matches!(control.status, JobStatus::Canceled));
+        assert!(control.worker_done);
+    }
+
+    /// Retry is impossible until the attempt really settled, and a successful
+    /// retry opens a fresh generation; stale workers cannot interfere.
+    #[tokio::test]
+    async fn retry_opens_only_after_settle_and_runs_a_fresh_generation() {
+        let app = mock_app(1, None, None);
+        let id = "j-retry";
+        register(&app.state::<AppState>(), id);
+        spawn_job(app.handle().clone(), &app.state::<AppState>(), id);
+        assert!(wait_for_settle(&app, id, 5));
+
+        {
+            let state = app.state::<AppState>();
+            let registry = state.jobs.lock().unwrap();
+            let control = &registry[id];
+            assert!(matches!(control.status, JobStatus::Error));
+            assert!(control.worker_done);
+            assert_eq!(control.generation, 0);
+        }
+
+        // A stale worker event (old generation) is inert — status and emit.
+        let mut stale = JobUpdate::new(id);
+        stale.progress = Some(Some(50.0));
+        {
+            let state = app.state::<AppState>();
+            assert!(state.apply_update(id, 0, stale).is_none());
+        }
+        assert!(!apply_emit(
+            app.handle(),
+            id,
+            0,
+            JobUpdate {
+                status: Some(JobStatus::Processing),
+                ..JobUpdate::new(id)
+            }
+        ));
+
+        // The settled attempt is retryable and opens generation 1.
+        let job = crate::commands::retry_core(&app.state::<AppState>(), id)
+            .expect("retry of a settled attempt succeeds")
+            .expect("job exists");
+        assert_eq!(job.generation, 1);
+        spawn_job(app.handle().clone(), &app.state::<AppState>(), id);
+        assert!(wait_for_settle(&app, id, 5));
+
+        let state = app.state::<AppState>();
+        let control = &state.jobs.lock().unwrap()[id];
+        assert_eq!(control.generation, 1);
+        assert!(matches!(control.status, JobStatus::Error));
+        assert!(control.worker_done);
+    }
+
+    /// §4: a fast-finished job must never lose its final state — the worker
+    /// starts only after the (frontend-visible) registration and the terminal
+    /// state lands in the registry and on disk.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fast_job_publishes_its_final_state_after_start() {
+        let dir = temp_base("fast-job");
+        let ffmpeg = write_fake_ffmpeg(
+            &dir,
+            "#!/bin/bash\nfor arg in \"$@\"; do out=\"$arg\"; done\nprintf 'OUT' > \"$out\"\nexit 0\n",
+        );
+        let ffprobe = write_fake_ffprobe(&dir);
+        let out_dir = dir.join("out");
+        let input = dir.join("clip.mp4");
+        std::fs::write(&input, b"input bytes").unwrap();
+
+        let app = mock_app(
+            2,
+            Some(fake_status(Some(ffmpeg), Some(ffprobe))),
+            Some(out_dir.clone()),
+        );
+        let id = "j-fast";
+        // Two-phase start, mirroring the frontend: register → start.
+        register_input(&app.state::<AppState>(), id, &input);
+        spawn_job(app.handle().clone(), &app.state::<AppState>(), id);
+
+        assert!(
+            wait_for_settle(&app, id, 10),
+            "the fast job must finish and settle"
+        );
+        let state = app.state::<AppState>();
+        let control = &state.jobs.lock().unwrap()[id];
+        assert!(
+            matches!(control.status, JobStatus::Done),
+            "the final state must not be lost"
+        );
+        assert!(control.worker_done);
+        assert_eq!(control.generation, 0);
+
+        // Exactly the published output remains — no temp file, no reservation.
+        let files: Vec<String> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            files.len(),
+            1,
+            "only the published output remains: {files:?}"
+        );
+        assert!(
+            files[0].starts_with("ds-clip") && files[0].ends_with(".mp4"),
+            "got {files:?}"
+        );
+        assert!(!files[0].contains(".part-"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cancelling while the encode runs kills the process, waits for its exit,
+    /// cleans up every output artifact and only then reports the final
+    /// `Canceled` with the worker settled.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_during_encode_kills_cleans_up_and_settles() {
+        let dir = temp_base("cancel-encode-full");
+        let ffmpeg = write_fake_ffmpeg(&dir, "#!/bin/bash\nexec sleep 30\n");
+        let ffprobe = write_fake_ffprobe(&dir);
+        let out_dir = dir.join("out");
+        let input = dir.join("clip.mp4");
+        std::fs::write(&input, b"input bytes").unwrap();
+
+        let app = mock_app(
+            2,
+            Some(fake_status(Some(ffmpeg), Some(ffprobe))),
+            Some(out_dir.clone()),
+        );
+        let id = "j-cancel-enc";
+        register_input(&app.state::<AppState>(), id, &input);
+        spawn_job(app.handle().clone(), &app.state::<AppState>(), id);
+
+        // Wait until the encode is actually running (kill switch registered).
+        let encode_kill =
+            wait_for_kill(&app, id, 10).expect("encode must start and register its kill switch");
+
+        // Cancel exactly like the command does: request + notify.
+        let (cancel_kill, _generation) = crate::commands::cancel_core(&app.state::<AppState>(), id)
+            .expect("a processing job must be cancelable");
+        assert!(cancel_kill.is_some());
+        cancel_kill.expect("checked above").notify_one();
+        drop(encode_kill);
+
+        assert!(
+            wait_for_settle(&app, id, 10),
+            "the canceled attempt must settle after the process died"
+        );
+        {
+            let state = app.state::<AppState>();
+            let control = &state.jobs.lock().unwrap()[id];
+            assert!(matches!(control.status, JobStatus::Canceled));
+            assert!(control.worker_done);
+            assert!(control.kill.is_none(), "kill switch must be released");
+        }
+        let leftovers: Vec<String> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "cleanup must remove every output artifact: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cancel during probing stops ffprobe exactly like a running encode.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_cancel_stops_ffprobe_and_reports_canceled() {
+        let dir = temp_base("probe-cancel");
+        let state = Arc::new(AppState::new(Settings::default()));
+        register(&state, "job-probe");
+        let ffprobe =
+            write_fake_ffmpeg_named(&dir, "fake-ffprobe.sh", "#!/bin/bash\nexec sleep 30\n");
+        let input = dir.join("clip.mp4");
+        std::fs::write(&input, b"bytes").unwrap();
+
+        let probe_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let ffprobe = ffprobe.clone();
+            let input = input.clone();
+            async move {
+                probe::probe_cancellable(&state, "job-probe", &ffprobe, Path::new(&input)).await
+            }
+        });
+
+        let kill = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let found = state.jobs.lock().unwrap()["job-probe"].kill.clone();
+                if let Some(kill) = found {
+                    return kill;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("probe must register its kill switch");
+        state.jobs.lock().unwrap()["job-probe"]
+            .cancel
+            .store(true, Ordering::SeqCst);
+        kill.notify_one();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), probe_task)
+            .await
+            .expect("probe must end promptly after the kill")
+            .expect("task must not panic");
+        assert_eq!(
+            result.unwrap_err(),
+            PROBE_CANCELED,
+            "a canceled probe reports cancellation"
+        );
+        assert!(
+            state.jobs.lock().unwrap()["job-probe"].kill.is_none(),
+            "probe kill switch must be released"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn write_fake_ffmpeg_named(dir: &Path, name: &str, script: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, script).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        path.to_string_lossy().to_string()
     }
 }

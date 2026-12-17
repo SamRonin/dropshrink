@@ -1,14 +1,24 @@
 # fetch-binaries.ps1 — download **pinned** FFmpeg/FFprobe builds for Windows
 # and place them where Tauri's `externalBin` (sidecar) expects them:
 #
-#   src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe
-#   src-tauri/binaries/ffprobe-x86_64-pc-windows-msvc.exe
+#   src-tauri/binaries/ffmpeg-<triple>.exe
+#   src-tauri/binaries/ffprobe-<triple>.exe
 #
 # Source: BtbN GPL builds (GitHub) at a **pinned release tag**, verified
 # against a SHA256 checksum before anything is installed. BtbN publishes
 # Windows builds for x64 only; on Windows ARM64 (aarch64) the x64 build runs
 # through Windows' built-in x64 emulation, so the same artifact is used for
 # both triples.
+#
+# **Re-validation of existing binaries**: sidecars left over from a previous
+# run are NOT blindly reused. A per-target manifest
+# (manifest-<triple>.sha256) is written right after a verified install and
+# records the binary checksums plus the exact pin they came from. On every
+# run the existing binaries are verified against that manifest; on ANY
+# mismatch — missing manifest, modified or corrupt binary, or a pin that
+# changed in this script — they are replaced by a fresh download that must
+# itself pass the pinned archive checksum. If that download fails, the build
+# aborts instead of packaging unverified files.
 #
 # Usage:  powershell -ExecutionPolicy Bypass -File scripts/fetch-binaries.ps1
 #         [-Triple x86_64-pc-windows-msvc]
@@ -37,10 +47,51 @@ if (-not $Triple) {
 
 $FfOut = Join-Path $BinDir "ffmpeg-$Triple.exe"
 $FpOut = Join-Path $BinDir "ffprobe-$Triple.exe"
+$Manifest = Join-Path $BinDir "manifest-$Triple.sha256"
+$PinId = "BtbN/$BtbnTag/$BtbnFile"
 
-if ((Test-Path $FfOut) -and (Test-Path $FpOut)) {
-    Write-Host "OK Sidecar binaries already present: $BinDir"
-    exit 0
+function Get-Sha256 {
+    param([string]$Path)
+    (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLower()
+}
+
+# Test-ExistingBinaries — check leftover sidecars against the manifest.
+# Returns $true only when ALL of the following hold:
+#   * the manifest exists and matches the CURRENT triple and pin,
+#   * both binaries exist,
+#   * both binaries' SHA256 match the recorded ones.
+function Test-ExistingBinaries {
+    if (-not (Test-Path $Manifest)) { return $false }
+    if (-not ((Test-Path $FfOut) -and (Test-Path $FpOut))) { return $false }
+    $lines = @(Get-Content $Manifest)
+    if (-not ($lines -contains "# triple=$Triple")) { return $false }
+    if (-not ($lines -contains "# pin=$PinId")) { return $false }
+    $entries = @($lines | Where-Object { $_ -notmatch '^#' })
+    if ($entries.Count -ne 2) { return $false }
+    foreach ($line in $entries) {
+        $parts = $line -split '  ', 2
+        if ($parts.Count -ne 2) { return $false }
+        $expected = $parts[0].ToLower()
+        $file = $parts[1]
+        $path = Join-Path $BinDir $file
+        if (-not (Test-Path $path)) { return $false }
+        if ((Get-Sha256 $path) -ne $expected) { return $false }
+    }
+    return $true
+}
+
+# Write-Manifest — record the installed binaries' checksums + the pin they
+# were produced from. Only ever called right after a verified install.
+function Write-SidecarManifest {
+    $lines = @(
+        "# dropshrink-sidecar-manifest v1",
+        "# triple=$Triple",
+        "# pin=$PinId",
+        "$(Get-Sha256 $FfOut)  $(Split-Path $FfOut -Leaf)",
+        "$(Get-Sha256 $FpOut)  $(Split-Path $FpOut -Leaf)"
+    )
+    Set-Content -Path $Manifest -Value $lines -Encoding ASCII
+    Write-Host "OK Manifest written: $Manifest"
 }
 
 $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("dropshrink-ffmpeg-" + [guid]::NewGuid().ToString("N"))
@@ -89,6 +140,18 @@ in scripts/fetch-binaries.ps1 deliberately.
     Write-Host "OK SHA256 verified: $Label"
 }
 
+# Never reuse unverified leftovers: anything on disk must match the manifest
+# written by a verified install of the CURRENT pin.
+if (Test-ExistingBinaries) {
+    Write-Host "OK Sidecar binaries verified against the pinned manifest: $BinDir"
+    Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue
+    exit 0
+}
+if ((Test-Path $FfOut) -or (Test-Path $FpOut)) {
+    Write-Host "WARNING Existing sidecar binaries failed verification (missing/stale manifest, modified or corrupt file) -"
+    Write-Host "         replacing them with a freshly downloaded, checksum-verified install..."
+}
+
 try {
     $Url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/$BtbnTag/$BtbnFile"
     Write-Host ">> Downloading pinned BtbN FFmpeg ($BtbnTag) for Windows..."
@@ -105,6 +168,9 @@ try {
 
     Write-Host "OK Installed: $FfOut"
     Write-Host "OK Installed: $FpOut"
+
+    # Only a verified install may record a manifest.
+    Write-SidecarManifest
 }
 finally {
     Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue
