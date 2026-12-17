@@ -60,10 +60,7 @@ fn job_from_spec(spec: &JobSpec, generation: u64) -> Job {
 /// scope is limited to the app cache (`$APPCACHE/**` — preview frames); every
 /// user file (input/output) is allowed individually, so the rest of the file
 /// system — including the whole home directory — stays out of reach.
-pub(crate) fn allow_asset_file<R: Runtime>(
-    app: &AppHandle<R>,
-    path: &Path,
-) -> Result<(), String> {
+pub(crate) fn allow_asset_file<R: Runtime>(app: &AppHandle<R>, path: &Path) -> Result<(), String> {
     app.asset_protocol_scope().allow_file(path).map_err(|err| {
         let msg = format!("asset_scope_failed: {} ({err})", path.display());
         eprintln!("dropshrink: {msg}");
@@ -303,7 +300,11 @@ pub(crate) fn cancel_core(
     // Wake a worker parked while waiting for a free slot: it re-checks the
     // flag and exits promptly instead of waiting for a slot it will never use.
     control.cancel_notify.notify_one();
-    Some((control.kill.clone(), control.generation, JobStatus::Canceling))
+    Some((
+        control.kill.clone(),
+        control.generation,
+        JobStatus::Canceling,
+    ))
 }
 
 #[tauri::command]
@@ -446,10 +447,7 @@ pub(crate) fn update_settings_core(state: &AppState, settings: Settings) -> Resu
 }
 
 #[tauri::command]
-pub async fn update_settings(
-    state: State<'_, AppState>,
-    settings: Settings,
-) -> Result<(), String> {
+pub async fn update_settings(state: State<'_, AppState>, settings: Settings) -> Result<(), String> {
     update_settings_core(state.inner(), settings)
 }
 
