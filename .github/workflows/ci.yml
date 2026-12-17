@@ -40,6 +40,12 @@ jobs:
       - name: Frontend tests (vitest)
         run: npm test
 
+      # Offline logic tests for scripts/fetch-binaries.sh (manifest
+      # revalidation, tamper → refetch, abort-on-failure) with a stubbed
+      # downloader — no network access needed.
+      - name: Fetch-script logic tests (bash)
+        run: bash scripts/test-fetch-binaries.sh
+
       - name: Build frontend (tsc + vite)
         run: npm run build
 

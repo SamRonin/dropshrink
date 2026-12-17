@@ -542,7 +542,7 @@ async fn run_attempt<R: Runtime>(
 
     let outcome = loop {
         // A cancel that arrives between attempts must not spawn another encode.
-        if cancel.load(Ordering::SeqCst) || !state.is_current_generation(&id, generation) {
+        if cancel.load(Ordering::SeqCst) || !state.is_current_generation(id, generation) {
             break EncodeOutcome {
                 exit_code: None,
                 stderr_tail: Vec::new(),
@@ -582,7 +582,7 @@ async fn run_attempt<R: Runtime>(
 
         let outcome = run_encode(
             &state,
-            &id,
+            id,
             &ffmpeg_path,
             &plan.args,
             total_secs,

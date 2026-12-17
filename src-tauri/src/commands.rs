@@ -721,10 +721,10 @@ mod tests {
             enqueue_core(&state, &[good.to_string_lossy().to_string()], Preset::Web).unwrap();
         let id = jobs[0].id.clone();
 
-        let started = start_jobs_core(&state, &[id.clone()]).unwrap();
+        let started = start_jobs_core(&state, std::slice::from_ref(&id)).unwrap();
         assert_eq!(started, vec![id.clone()]);
         // A duplicated start request must not spawn a second worker.
-        let again = start_jobs_core(&state, &[id.clone()]).unwrap();
+        let again = start_jobs_core(&state, std::slice::from_ref(&id)).unwrap();
         assert!(again.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
