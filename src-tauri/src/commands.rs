@@ -61,7 +61,9 @@ fn job_from_spec(spec: &JobSpec, generation: u64) -> Job {
 /// user file (input/output) is allowed individually, so the rest of the file
 /// system — including the whole home directory — stays out of reach.
 pub(crate) fn allow_asset_file<R: Runtime>(app: &AppHandle<R>, path: &Path) {
-    let _ = app.asset_protocol_scope().allow_file(path);
+    if let Err(err) = app.asset_protocol_scope().allow_file(path) {
+        eprintln!("dropshrink: failed to allow asset file {}: {err}", path.display());
+    }
 }
 
 #[tauri::command]
@@ -222,10 +224,11 @@ pub(crate) fn start_jobs_core(state: &AppState, ids: &[String]) -> Result<Vec<St
         if let Some(control) = jobs.get_mut(id) {
             // Already started for this generation (e.g. a duplicated request)
             // → skip instead of spawning a second worker.
+            // Note: `spawn_job` claims `control.started = true` under the lock
+            // when it actually spawns the worker.
             if control.started {
                 continue;
             }
-            control.started = true;
             to_start.push(id.clone());
         }
     }
@@ -259,6 +262,13 @@ pub(crate) fn cancel_core(state: &AppState, id: &str) -> Option<(Option<Arc<Noti
         return None;
     }
     control.cancel.store(true, Ordering::SeqCst);
+    // If no worker was ever spawned for this attempt, settle immediately as
+    // `Canceled` so it can never get stuck in `Canceling`.
+    if !control.started {
+        control.status = JobStatus::Canceled;
+        control.worker_done = true;
+        return Some((None, control.generation));
+    }
     // Switch to the display-only `Canceling` state. The attempt is NOT
     // finished yet: a probe/encode may still be running and cleanup pending.
     // The worker writes the final `Canceled` — only after the process really
@@ -280,10 +290,16 @@ pub async fn cancel_job(
         return Ok(());
     };
 
+    let status = if kill.is_none() && state.jobs.lock().unwrap().get(&id).is_some_and(|c| c.status == JobStatus::Canceled) {
+        JobStatus::Canceled
+    } else {
+        JobStatus::Canceling
+    };
+
     runner::emit(
         &app,
         JobUpdate {
-            status: Some(JobStatus::Canceling),
+            status: Some(status),
             generation: Some(generation),
             ..JobUpdate::new(&id)
         },
@@ -389,6 +405,11 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String
 #[tauri::command]
 pub async fn update_settings(state: State<'_, AppState>, settings: Settings) -> Result<(), String> {
     let settings = settings.sanitized();
+    // Persist to disk first so a failing write never leaves backend memory
+    // out of sync with disk or the frontend.
+    if let Some(path) = &state.settings_path {
+        settings::save(path, &settings)?;
+    }
     {
         let mut current = state.settings.lock().unwrap();
         *current = settings.clone();
@@ -398,12 +419,6 @@ pub async fn update_settings(state: State<'_, AppState>, settings: Settings) -> 
     // Wake as many waiters as there is free capacity — notify_one() would only
     // wake a single waiter, leaving a raised limit unused.
     state.slots_capacity_changed();
-
-    // A failing write is a real error: surface it to the frontend (the
-    // settings dialog shows a toast) instead of silently dropping it.
-    if let Some(path) = &state.settings_path {
-        settings::save(path, &settings)?;
-    }
     Ok(())
 }
 
@@ -721,8 +736,12 @@ mod tests {
             enqueue_core(&state, &[good.to_string_lossy().to_string()], Preset::Web).unwrap();
         let id = jobs[0].id.clone();
 
-        let started = start_jobs_core(&state, std::slice::from_ref(&id)).unwrap();
-        assert_eq!(started, vec![id.clone()]);
+        let to_start = start_jobs_core(&state, std::slice::from_ref(&id)).unwrap();
+        assert_eq!(to_start, vec![id.clone()]);
+        // `start_jobs_core` must leave `started == false` so `spawn_job` can claim it.
+        assert!(!state.jobs.lock().unwrap().get(&id).unwrap().started);
+        // Simulate `spawn_job` claiming `started = true`.
+        state.jobs.lock().unwrap().get_mut(&id).unwrap().started = true;
         // A duplicated start request must not spawn a second worker.
         let again = start_jobs_core(&state, std::slice::from_ref(&id)).unwrap();
         assert!(again.is_empty());

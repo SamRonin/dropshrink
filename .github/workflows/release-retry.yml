@@ -69,6 +69,7 @@ jobs:
           GENUINE="$(echo "$JOBS" | jq -r '
             select(
               .conclusion == "failure" or .conclusion == "startup_failure" or
+              .conclusion == "timed_out" or .conclusion == "action_required" or
               (.conclusion == "cancelled" and ((.name | test("macos") | not) or .steps > 0))
             ) | .name' | sort -u)"
 

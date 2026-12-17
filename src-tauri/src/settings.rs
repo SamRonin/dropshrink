@@ -96,14 +96,30 @@ pub fn save(path: &PathBuf, settings: &Settings) -> Result<(), String> {
     std::fs::create_dir_all(parent).map_err(|e| format!("settings_dir_failed: {e}"))?;
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("settings_serialize_failed: {e}"))?;
-    let tmp = parent.join(format!("settings.json.tmp-{}", std::process::id()));
+    static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!("settings.json.tmp-{}-{seq}", std::process::id()));
     std::fs::write(&tmp, json).map_err(|e| format!("settings_write_failed: {e}"))?;
     // The rename replaces the previous settings in one step; a crash halfway
-    // through the write can never corrupt the existing file.
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("settings_write_failed: {e}")
-    })?;
+    // through the write can never corrupt the existing file. On Windows,
+    // `rename` can fail if the destination already exists, so remove it on
+    // retry if needed.
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        #[cfg(windows)]
+        let retry = if path.exists() {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path)
+        } else {
+            Err(e)
+        };
+        #[cfg(not(windows))]
+        let retry: std::io::Result<()> = Err(e);
+
+        retry.map_err(|err| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("settings_write_failed: {err}")
+        })?;
+    }
     Ok(())
 }
 
