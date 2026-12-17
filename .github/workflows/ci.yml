@@ -158,15 +158,18 @@ jobs:
           $ManifestPath = Join-Path $PWD "windows-test.manifest"
           cargo rustc --lib --profile test --locked -- -C link-arg=/MANIFEST:EMBED "-C" "link-arg=/MANIFESTINPUT:$ManifestPath"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $TestExe = Get-ChildItem -Path target\debug -Recurse -Filter "dropshrink_lib-*.exe" |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $TestExe) { throw "Compiled test executable not found under target\debug" }
           $dll = Get-ChildItem -Path target\debug -Recurse -Filter "WebView2Loader.dll" |
             Where-Object { $_.FullName -match "x64" } |
             Select-Object -First 1
           if ($dll) {
-            Copy-Item $dll.FullName -Destination target\debug\deps\WebView2Loader.dll -Force
+            if ($dll.DirectoryName -ne $TestExe.DirectoryName) {
+              Copy-Item $dll.FullName -Destination (Join-Path $TestExe.DirectoryName "WebView2Loader.dll") -Force
+            }
+            $env:PATH = "$($dll.DirectoryName);$env:PATH"
           }
-          $TestExe = Get-ChildItem -Path target\debug\deps -Filter "dropshrink_lib-*.exe" |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -First 1
-          if (-not $TestExe) { throw "Compiled test executable not found in target\debug\deps" }
           & $TestExe.FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
