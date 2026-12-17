@@ -129,6 +129,9 @@ impl SlotState {
 pub struct AppState {
     pub ffmpeg: RwLock<Option<FfmpegStatus>>,
     pub settings: Mutex<Settings>,
+    /// Serializes the entire `update_settings` transaction (disk write +
+    /// in-memory settings and slot update) so concurrent calls cannot diverge.
+    pub settings_update_lock: Mutex<()>,
     pub slot: Mutex<SlotState>,
     pub jobs: Mutex<HashMap<String, JobControl>>,
     pub settings_path: Option<PathBuf>,
@@ -142,6 +145,7 @@ impl AppState {
         Self {
             ffmpeg: RwLock::new(None),
             settings: Mutex::new(settings),
+            settings_update_lock: Mutex::new(()),
             slot: Mutex::new(SlotState::new(max)),
             jobs: Mutex::new(HashMap::new()),
             settings_path: None,

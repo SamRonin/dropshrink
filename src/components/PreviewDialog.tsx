@@ -398,6 +398,7 @@ export function PreviewDialog() {
   const [loading, setLoading] = useState(false)
   const [failed, setFailed] = useState(false)
   const [failureReason, setFailureReason] = useState<string | null>(null)
+  const [imageReady, setImageReady] = useState(false)
   const [durationSecs, setDurationSecs] = useState<number | null>(null)
   const [videoUrls, setVideoUrls] = useState<{
     inputFirst: string
@@ -420,9 +421,39 @@ export function PreviewDialog() {
     setVideoUrls(null)
     setFailed(false)
     setFailureReason(null)
+    setImageReady(false)
     setDurationSecs(null)
     setDims({ original: null, output: null })
   }, [jobId])
+
+  // Verify image files exist/are readable and grant asset-protocol access
+  // before rendering <img>, so missing files vs asset-scope errors vs image
+  // decode failures are each reported with their real cause.
+  useEffect(() => {
+    if (!jobId || kind !== 'image' || !inputPath || !open) return
+    let active = true
+    setLoading(true)
+    setFailed(false)
+    setFailureReason(null)
+    setImageReady(false)
+    api
+      .preparePreview(inputPath, outputPath)
+      .then(() => {
+        if (active) setImageReady(true)
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          setFailed(true)
+          setFailureReason(String(err))
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [jobId, kind, inputPath, outputPath, open])
 
   // Extract frames for videos once per open (primitive deps → no re-runs on
   // unrelated store updates).
@@ -527,7 +558,7 @@ export function PreviewDialog() {
                 onAfterLoad={captureDims('output')}
                 onMediaError={() => {
                   setFailed(true)
-                  setFailureReason((prev) => prev ?? 'error.asset_scope')
+                  setFailureReason((prev) => prev ?? 'error.preview_decode')
                 }}
               />
               {!afterUrl && (
@@ -582,33 +613,44 @@ export function PreviewDialog() {
         </div>
       )
     } else if (inputPath) {
-      body = failed ? (
-        <div className="flex min-h-24 flex-col items-center justify-center gap-1 px-4 text-center text-sm text-rose-300">
-          <span>{t('preview.failed')}</span>
-          {failureReason && (
-            <span className="font-mono text-xs text-rose-300/80" dir="auto">
-              {translateBackendError(failureReason, t)}
-            </span>
-          )}
-        </div>
-      ) : (
-        <CompareView
-          key={jobId ?? 'image'}
-          beforeUrl={convertFileSrc(inputPath)}
-          afterUrl={outputPath ? convertFileSrc(outputPath) : null}
-          mode={mode}
-          beforeLabel={t('preview.original')}
-          afterLabel={t('preview.compressed')}
-          beforeAlt={t('preview.original')}
-          afterAlt={t('preview.compressed')}
-          onBeforeLoad={captureDims('original')}
-          onAfterLoad={captureDims('output')}
-          onMediaError={() => {
-            setFailed(true)
-            setFailureReason((prev) => prev ?? 'error.asset_scope')
-          }}
-        />
-      )
+      if (loading) {
+        body = (
+          <div className="flex h-48 items-center justify-center gap-2 text-sm text-zinc-400">
+            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            {t('preview.loading')}
+          </div>
+        )
+      } else if (failed) {
+        body = (
+          <div className="flex min-h-24 flex-col items-center justify-center gap-1 px-4 text-center text-sm text-rose-300">
+            <span>{t('preview.failed')}</span>
+            {failureReason && (
+              <span className="font-mono text-xs text-rose-300/80" dir="auto">
+                {translateBackendError(failureReason, t)}
+              </span>
+            )}
+          </div>
+        )
+      } else if (imageReady) {
+        body = (
+          <CompareView
+            key={jobId ?? 'image'}
+            beforeUrl={convertFileSrc(inputPath)}
+            afterUrl={outputPath ? convertFileSrc(outputPath) : null}
+            mode={mode}
+            beforeLabel={t('preview.original')}
+            afterLabel={t('preview.compressed')}
+            beforeAlt={t('preview.original')}
+            afterAlt={t('preview.compressed')}
+            onBeforeLoad={captureDims('original')}
+            onAfterLoad={captureDims('output')}
+            onMediaError={() => {
+              setFailed(true)
+              setFailureReason((prev) => prev ?? 'error.preview_decode')
+            }}
+          />
+        )
+      }
     }
   }
 

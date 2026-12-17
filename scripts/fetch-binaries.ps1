@@ -22,11 +22,15 @@
 #
 # Usage:  powershell -ExecutionPolicy Bypass -File scripts/fetch-binaries.ps1
 #         [-Triple x86_64-pc-windows-msvc]
+# Tests dot-source this file (`. scripts/fetch-binaries.ps1`) and stub
+# `Invoke-DownloadWithBackoff` / `Assert-Sha256`; `Invoke-FetchBinariesMain`
+# only runs automatically when executed directly.
 param(
     [string]$Triple = $env:DROPSHRINK_TRIPLE
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 
 # --- Pinned artifact (see docs/ffmpeg-binaries.md for the bump guide) -------
 $BtbnTag = "autobuild-2026-12-15-12-47"
@@ -34,21 +38,16 @@ $BtbnFile = "ffmpeg-N-129999-g28c10b376f-win64-gpl.zip"
 $BtbnSha256 = "42a2eb5b633e469b5db993d4c75ab1d5434bf9d6f0dfbe8079d0f396208940af"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$BinDir = Join-Path $RepoRoot "src-tauri\binaries"
-New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
-if (-not $Triple) {
-    $arch = $env:PROCESSOR_ARCHITECTURE
-    $Triple = switch ($arch) {
-        "ARM64" { "aarch64-pc-windows-msvc" }
-        default { "x86_64-pc-windows-msvc" }
+function Resolve-TargetTriple {
+    param([string]$InputTriple)
+    if ($InputTriple) { return $InputTriple }
+    if ($env:DROPSHRINK_TRIPLE) { return $env:DROPSHRINK_TRIPLE }
+    switch ($env:PROCESSOR_ARCHITECTURE) {
+        "ARM64" { return "aarch64-pc-windows-msvc" }
+        default { return "x86_64-pc-windows-msvc" }
     }
 }
-
-$FfOut = Join-Path $BinDir "ffmpeg-$Triple.exe"
-$FpOut = Join-Path $BinDir "ffprobe-$Triple.exe"
-$Manifest = Join-Path $BinDir "manifest-$Triple.sha256"
-$PinId = "BtbN/$BtbnTag/$BtbnFile"
 
 function Get-Sha256 {
     param([string]$Path)
@@ -59,6 +58,7 @@ function Get-Sha256 {
 # Returns $true only when ALL of the following hold:
 #   * the manifest exists and matches the CURRENT triple and pin,
 #   * both binaries exist,
+#   * the manifest contains exact, non-duplicate entries for both binaries,
 #   * both binaries' SHA256 match the recorded ones.
 function Test-ExistingBinaries {
     if (-not (Test-Path $Manifest)) { return $false }
@@ -91,8 +91,8 @@ function Test-ExistingBinaries {
     return $true
 }
 
-# Write-Manifest — record the installed binaries' checksums + the pin they
-# were produced from. Only ever called right after a verified install.
+# Write-SidecarManifest — record the installed binaries' checksums + the pin
+# they were produced from. Only ever called right after a verified install.
 function Write-SidecarManifest {
     $lines = @(
         "# dropshrink-sidecar-manifest v1",
@@ -104,9 +104,6 @@ function Write-SidecarManifest {
     Set-Content -Path $Manifest -Value $lines -Encoding ASCII
     Write-Host "OK Manifest written: $Manifest"
 }
-
-$Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("dropshrink-ffmpeg-" + [guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Force -Path $Tmp | Out-Null
 
 function Invoke-DownloadWithBackoff {
     param([string]$Uri, [string]$OutFile)
@@ -151,40 +148,65 @@ in scripts/fetch-binaries.ps1 deliberately.
     Write-Host "OK SHA256 verified: $Label"
 }
 
-# Never reuse unverified leftovers: anything on disk must match the manifest
-# written by a verified install of the CURRENT pin.
-if (Test-ExistingBinaries) {
-    Write-Host "OK Sidecar binaries verified against the pinned manifest: $BinDir"
-    Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue
-    exit 0
+function Invoke-FetchBinariesMain {
+    param([string]$TargetTriple)
+
+    $script:Triple = Resolve-TargetTriple -InputTriple $TargetTriple
+    $script:BinDir = if ($env:DROPSHRINK_BIN_DIR) {
+        $env:DROPSHRINK_BIN_DIR
+    } else {
+        Join-Path $RepoRoot "src-tauri\binaries"
+    }
+    New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+
+    $script:FfOut = Join-Path $BinDir "ffmpeg-$Triple.exe"
+    $script:FpOut = Join-Path $BinDir "ffprobe-$Triple.exe"
+    $script:Manifest = Join-Path $BinDir "manifest-$Triple.sha256"
+    $script:PinId = "BtbN/$BtbnTag/$BtbnFile"
+
+    $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("dropshrink-ffmpeg-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $Tmp | Out-Null
+
+    try {
+        # Never reuse unverified leftovers: anything on disk must match the
+        # manifest written by a verified install of the CURRENT pin.
+        if (Test-ExistingBinaries) {
+            Write-Host "OK Sidecar binaries verified against the pinned manifest: $BinDir"
+            return
+        }
+        if ((Test-Path $FfOut) -or (Test-Path $FpOut)) {
+            Write-Host "WARNING Existing sidecar binaries failed verification (missing/stale manifest, modified or corrupt file) -"
+            Write-Host "         replacing them with a freshly downloaded, checksum-verified install..."
+        }
+
+        $Url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/$BtbnTag/$BtbnFile"
+        Write-Host ">> Downloading pinned BtbN FFmpeg ($BtbnTag) for Windows..."
+        $Zip = Join-Path $Tmp "ff.zip"
+        Invoke-DownloadWithBackoff -Uri $Url -OutFile $Zip
+        Assert-Sha256 -File $Zip -Expected $BtbnSha256 -Label "win64-gpl.zip"
+
+        Write-Host ">> Extracting..."
+        Expand-Archive -Path $Zip -DestinationPath $Tmp -Force
+        $BinFolder = Get-ChildItem -Path $Tmp -Directory -Filter "ffmpeg-*-win64-gpl" | Select-Object -First 1
+        if (-not $BinFolder) {
+            throw "Archive did not contain expected ffmpeg-*-win64-gpl directory."
+        }
+
+        Copy-Item (Join-Path $BinFolder.FullName "bin\ffmpeg.exe") $FfOut -Force
+        Copy-Item (Join-Path $BinFolder.FullName "bin\ffprobe.exe") $FpOut -Force
+
+        Write-Host "OK Installed: $FfOut"
+        Write-Host "OK Installed: $FpOut"
+
+        # Only a verified install may record a manifest.
+        Write-SidecarManifest
+        Write-Host "Done."
+    }
+    finally {
+        Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue
+    }
 }
-if ((Test-Path $FfOut) -or (Test-Path $FpOut)) {
-    Write-Host "WARNING Existing sidecar binaries failed verification (missing/stale manifest, modified or corrupt file) -"
-    Write-Host "         replacing them with a freshly downloaded, checksum-verified install..."
+
+if ($MyInvocation.InvocationName -ne '.') {
+    Invoke-FetchBinariesMain -TargetTriple $Triple
 }
-
-try {
-    $Url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/$BtbnTag/$BtbnFile"
-    Write-Host ">> Downloading pinned BtbN FFmpeg ($BtbnTag) for Windows..."
-    $Zip = Join-Path $Tmp "ff.zip"
-    Invoke-DownloadWithBackoff -Uri $Url -OutFile $Zip
-    Assert-Sha256 -File $Zip -Expected $BtbnSha256 -Label "win64-gpl.zip"
-
-    Write-Host ">> Extracting..."
-    Expand-Archive -Path $Zip -DestinationPath $Tmp -Force
-    $BinFolder = Get-ChildItem -Path $Tmp -Directory -Filter "ffmpeg-*-win64-gpl" | Select-Object -First 1
-
-    Copy-Item (Join-Path $BinFolder.FullName "bin\ffmpeg.exe") $FfOut -Force
-    Copy-Item (Join-Path $BinFolder.FullName "bin\ffprobe.exe") $FpOut -Force
-
-    Write-Host "OK Installed: $FfOut"
-    Write-Host "OK Installed: $FpOut"
-
-    # Only a verified install may record a manifest.
-    Write-SidecarManifest
-}
-finally {
-    Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue
-}
-
-Write-Host "Done."

@@ -4,8 +4,9 @@ name: Release
 # pull requests never touch releases — CI (ci.yml) runs their quality gates.
 #
 # Flow: verify tag ↔ project versions → build per-platform artifacts with the
-# pinned, checksum-verified FFmpeg sidecars → keep everything in a **draft**
-# release until a maintainer publishes it.
+# pinned, checksum-verified FFmpeg sidecars → smoke-test the real installed /
+# packaged application on each target OS → keep everything in a **draft**
+# release until release-retry.yml verifies all artifacts and publishes it.
 on:
   push:
     tags: ['v*']
@@ -87,7 +88,7 @@ jobs:
         if: matrix.os == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb
 
       # FFmpeg/FFprobe sidecars (Tauri externalBin) must exist before tauri
       # build. The scripts pin exact versions and verify SHA256 checksums,
@@ -117,6 +118,67 @@ jobs:
           prerelease: false
           includeUpdaterJson: false
           args: --target ${{ matrix.target }} ${{ matrix.bundles && format('--bundles {0}', matrix.bundles) || '' }}
+
+      - name: Smoke-test installed .deb package (Linux)
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          DEB="src-tauri/target/${{ matrix.target }}/release/bundle/deb/DropShrink_${VERSION}_amd64.deb"
+          test -f "$DEB"
+          sudo dpkg --force-overwrite -i "$DEB" || sudo apt-get install -f -y
+          INSTALLED_BIN="$(command -v dropshrink || command -v DropShrink)"
+          bash scripts/smoke-test-app.sh \
+            "$INSTALLED_BIN" \
+            "/usr/bin/ffmpeg" \
+            "/usr/bin/ffprobe"
+
+      - name: Smoke-test installed NSIS package (Windows)
+        if: startsWith(matrix.os, 'windows')
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Version = node -p "require('./src-tauri/tauri.conf.json').version"
+          $ArchLabel = if ("${{ matrix.target }}" -like "aarch64*") { "arm64" } else { "x64" }
+          $Setup = "src-tauri\target\${{ matrix.target }}\release\bundle\nsis\DropShrink_${Version}_${ArchLabel}-setup.exe"
+          if (-not (Test-Path $Setup)) { throw "Missing NSIS installer: $Setup" }
+          $InstallDir = Join-Path $env:RUNNER_TEMP "dropshrink-installed-$ArchLabel"
+          New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+          $SetupFull = (Resolve-Path $Setup).Path
+          cmd.exe /c "`"$SetupFull`" /S /D=$InstallDir"
+          if ($LASTEXITCODE -ne 0) { throw "NSIS silent install failed with exit code $LASTEXITCODE" }
+          $Exe = Get-ChildItem -Path $InstallDir -Recurse -File |
+            Where-Object { $_.Name -ieq "dropshrink.exe" } |
+            Select-Object -First 1
+          if (-not $Exe) { throw "Installed DropShrink executable not found under $InstallDir" }
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-test-app.ps1 `
+            -AppBinary $Exe.FullName `
+            -FfmpegBin "src-tauri\binaries\ffmpeg-${{ matrix.target }}.exe" `
+            -FfprobeBin "src-tauri\binaries\ffprobe-${{ matrix.target }}.exe"
+
+      - name: Smoke-test packaged .app bundle (macOS)
+        if: startsWith(matrix.os, 'macos')
+        run: |
+          set -euo pipefail
+          APP_DIR="src-tauri/target/${{ matrix.target }}/release/bundle/macos/DropShrink.app"
+          APP_BIN="$APP_DIR/Contents/MacOS/dropshrink"
+          if [ ! -x "$APP_BIN" ]; then
+            APP_BIN="$APP_DIR/Contents/MacOS/DropShrink"
+          fi
+          test -x "$APP_BIN"
+          test -x "$APP_DIR/Contents/MacOS/ffmpeg"
+          test -x "$APP_DIR/Contents/MacOS/ffprobe"
+          test -f "$APP_DIR/Contents/Info.plist"
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            bash scripts/smoke-test-app.sh \
+              "$APP_BIN" \
+              "$APP_DIR/Contents/MacOS/ffmpeg" \
+              "$APP_DIR/Contents/MacOS/ffprobe"
+          else
+            lipo -archs "$APP_BIN" | grep -qw x86_64
+            lipo -archs "$APP_DIR/Contents/MacOS/ffmpeg" | grep -qw x86_64
+            lipo -archs "$APP_DIR/Contents/MacOS/ffprobe" | grep -qw x86_64
+            echo "✓ Verified x86_64 Mach-O bundle and sidecars: $APP_DIR"
+          fi
 
       # The .zsync file is written next to the working directory, not into the bundle folder,
       # so find it, move it beside the AppImage and attach it to the release.

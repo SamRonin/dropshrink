@@ -50,14 +50,17 @@ jobs:
         run: npm run build
 
   rust:
-    name: Rust — fmt, clippy, tests
+    name: Rust & packaged smoke test (Linux)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: src-tauri
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -69,30 +72,104 @@ jobs:
         with:
           workspaces: src-tauri
 
-      # Needed to compile the crate (Tauri links GTK/WebKit on Linux).
-      # No FFmpeg is downloaded here: the unit tests never touch it.
+      # Needed to compile the crate (Tauri links GTK/WebKit on Linux) and to
+      # run the real packaged desktop smoke test under headless Xvfb.
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb ffmpeg
 
-      # tauri-build requires the externalBin resources to exist at metadata
-      # time. CI tests never execute the sidecars, so empty placeholders are
-      # enough; the release workflow fetches the real, checksum-verified
-      # binaries instead.
-      - name: Create sidecar placeholders
+      - name: Stage sidecar binaries for build & smoke test
+        working-directory: src-tauri
         run: |
           mkdir -p binaries
-          touch binaries/ffmpeg-x86_64-unknown-linux-gnu binaries/ffprobe-x86_64-unknown-linux-gnu
+          cp "$(command -v ffmpeg)" binaries/ffmpeg-x86_64-unknown-linux-gnu
+          cp "$(command -v ffprobe)" binaries/ffprobe-x86_64-unknown-linux-gnu
+          chmod +x binaries/ffmpeg-x86_64-unknown-linux-gnu binaries/ffprobe-x86_64-unknown-linux-gnu
 
       - name: rustfmt
+        working-directory: src-tauri
         run: cargo fmt --all -- --check
 
       - name: clippy
+        working-directory: src-tauri
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: tests
+        working-directory: src-tauri
         run: cargo test --locked
 
-      - name: check
-        run: cargo check --locked
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build real packaged desktop binary (embedded UI)
+        run: npx tauri build --debug --no-bundle
+
+      - name: End-to-end packaged app smoke test (Xvfb + WebView + FFmpeg)
+        run: |
+          cp src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu src-tauri/target/debug/ffmpeg-x86_64-unknown-linux-gnu
+          cp src-tauri/binaries/ffprobe-x86_64-unknown-linux-gnu src-tauri/target/debug/ffprobe-x86_64-unknown-linux-gnu
+          bash scripts/smoke-test-app.sh \
+            src-tauri/target/debug/dropshrink \
+            src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu \
+            src-tauri/binaries/ffprobe-x86_64-unknown-linux-gnu
+
+  windows:
+    name: Windows — PowerShell manifest & Rust tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Fetch-script logic tests (PowerShell)
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/test-fetch-binaries.ps1
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: windows-ci
+
+      - name: Create sidecar placeholders
+        working-directory: src-tauri
+        run: |
+          New-Item -ItemType Directory -Force -Path binaries | Out-Null
+          Set-Content -Path binaries\ffmpeg-x86_64-pc-windows-msvc.exe -Value ""
+          Set-Content -Path binaries\ffprobe-x86_64-pc-windows-msvc.exe -Value ""
+
+      - name: clippy (Windows target)
+        working-directory: src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      # Cargo does not embed Tauri's Common-Controls v6 manifest into `--lib`
+      # unit-test binaries (`rustc-link-arg-bins` only applies to `--bins`),
+      # which otherwise causes Windows to load comctl32 v5 and abort with
+      # 0xc0000139 (`TaskDialogIndirect` missing). Using `cargo rustc` passes
+      # the manifest link args ONLY to `dropshrink_lib` (preserving the cached
+      # dependency build) before executing the compiled test binary.
+      - name: Rust unit & Windows backup-replace tests
+        working-directory: src-tauri
+        run: |
+          $ManifestPath = Join-Path $PWD "windows-test.manifest"
+          cargo rustc --lib --profile test --locked -- -C link-arg=/MANIFEST:EMBED "-C" "link-arg=/MANIFESTINPUT:$ManifestPath"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $TestExe = Get-ChildItem -Path target\debug -Recurse -Filter "dropshrink_lib-*.exe" |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $TestExe) { throw "Compiled test executable not found under target\debug" }
+          $dll = Get-ChildItem -Path target\debug -Recurse -Filter "WebView2Loader.dll" |
+            Where-Object { $_.FullName -match "x64" } |
+            Select-Object -First 1
+          if ($dll) {
+            if ($dll.DirectoryName -ne $TestExe.DirectoryName) {
+              Copy-Item $dll.FullName -Destination (Join-Path $TestExe.DirectoryName "WebView2Loader.dll") -Force
+            }
+            $env:PATH = "$($dll.DirectoryName);$env:PATH"
+          }
+          & $TestExe.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

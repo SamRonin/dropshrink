@@ -109,6 +109,7 @@
   "error.canceled": "پردازش لغو شد",
   "error.encode_failed": "انکود با خطا متوقف شد",
   "error.asset_scope": "دسترسی پیش‌نمایش به فایل در Asset Protocol رد شد",
+  "error.preview_decode": "فایل رسانه‌ای برای پیش‌نمایش قابل بارگذاری یا رمزگشایی نیست",
   "common.close": "بستن",
   "common.onlineDocs": "مستندات"
 }

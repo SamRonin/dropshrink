@@ -68,6 +68,62 @@ pub(crate) fn allow_asset_file<R: Runtime>(app: &AppHandle<R>, path: &Path) -> R
     })
 }
 
+/// Grant asset-protocol access to a batch of files atomically:
+/// 1. Pre-flight canonicalization on every path before mutating the scope, so
+///    invalid/missing paths abort before any permission is granted.
+/// 2. If `allow_file` still fails mid-batch, revoke every permission that was
+///    newly added by this call while preserving permissions that were already
+///    active for pre-existing jobs.
+pub(crate) fn allow_asset_batch<R: Runtime>(
+    app: &AppHandle<R>,
+    paths: &[String],
+) -> Result<(), String> {
+    for raw in paths {
+        std::fs::canonicalize(Path::new(raw)).map_err(|err| {
+            let msg = format!("asset_scope_failed: {raw} ({err})");
+            eprintln!("dropshrink: {msg}");
+            msg
+        })?;
+    }
+    let scope = app.asset_protocol_scope();
+    let mut newly_allowed: Vec<PathBuf> = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let path = Path::new(raw);
+        let already_allowed = scope.is_allowed(path);
+        if let Err(err) = allow_asset_file(app, path) {
+            for granted in &newly_allowed {
+                let _ = scope.forbid_file(granted);
+            }
+            return Err(err);
+        }
+        if !already_allowed && !newly_allowed.iter().any(|p| p == path) {
+            newly_allowed.push(path.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+/// Verify a file still exists and can be opened for reading before granting
+/// asset-protocol access for Preview & Compare. This separates missing or
+/// unreadable files (`file_not_found`, `file_permission_denied`,
+/// `file_not_readable`) from genuine asset-protocol rejections
+/// (`asset_scope_failed`).
+pub(crate) fn check_and_allow_preview_file<R: Runtime>(
+    app: &AppHandle<R>,
+    path: &str,
+) -> Result<(), String> {
+    let target = Path::new(path);
+    let metadata = std::fs::metadata(target).map_err(|_| format!("file_not_found: {path}"))?;
+    if !metadata.is_file() {
+        return Err(format!("file_not_found: {path}"));
+    }
+    std::fs::File::open(target).map_err(|err| match err.kind() {
+        io::ErrorKind::PermissionDenied => format!("file_permission_denied: {path}"),
+        _ => format!("file_not_readable: {path}"),
+    })?;
+    allow_asset_file(app, target)
+}
+
 #[tauri::command]
 pub async fn detect_ffmpeg(
     app: AppHandle,
@@ -192,16 +248,15 @@ pub async fn enqueue_files(
     let created = enqueue_core(state.inner(), &paths, preset)?;
 
     // The preview/diff UI reads these files through the asset protocol —
-    // allow exactly these inputs, nothing beyond them. Roll back the batch if
-    // granting scope fails so no broken-preview job enters the queue silently.
-    for path in &paths {
-        if let Err(err) = allow_asset_file(&app, Path::new(path)) {
-            let mut jobs = state.jobs.lock().unwrap();
-            for job in &created {
-                jobs.remove(&job.id);
-            }
-            return Err(err);
+    // allow exactly these inputs atomically. If granting scope fails for any
+    // file in the batch, both newly granted permissions and the registered
+    // jobs are rolled back together.
+    if let Err(err) = allow_asset_batch(&app, &paths) {
+        let mut jobs = state.jobs.lock().unwrap();
+        for job in &created {
+            jobs.remove(&job.id);
         }
+        return Err(err);
     }
     Ok(created)
 }
@@ -428,9 +483,14 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String
 }
 
 pub(crate) fn update_settings_core(state: &AppState, settings: Settings) -> Result<(), String> {
+    // Hold `settings_update_lock` across BOTH disk persistence and in-memory
+    // mutation so concurrent calls are strictly serialized and cannot leave
+    // `settings.json` and `state.settings` with different values.
+    let _update_guard = state
+        .settings_update_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let settings = settings.sanitized();
-    // Persist to disk first so a failing write never leaves backend memory
-    // out of sync with disk or the frontend.
     if let Some(path) = &state.settings_path {
         settings::save(path, &settings)?;
     }
@@ -517,6 +577,22 @@ async fn extract_frame(ffmpeg: &str, input: &str, at_secs: f64, out: &Path) -> R
     Ok(())
 }
 
+/// Pre-flight check for image (and general) Preview & Compare so missing or
+/// unreadable files are reported accurately instead of being misclassified as
+/// asset-protocol errors in the WebView.
+#[tauri::command]
+pub async fn prepare_preview(
+    app: AppHandle,
+    input: String,
+    output: Option<String>,
+) -> Result<(), String> {
+    check_and_allow_preview_file(&app, &input)?;
+    if let Some(out) = output {
+        check_and_allow_preview_file(&app, &out)?;
+    }
+    Ok(())
+}
+
 /// Extract the first and middle frames of a video (and of its compressed
 /// output when available) so the UI can diff them side by side.
 #[tauri::command]
@@ -526,6 +602,7 @@ pub async fn video_preview(
     input: String,
     output: Option<String>,
 ) -> Result<VideoPreview, String> {
+    check_and_allow_preview_file(&app, &input)?;
     let status = state.ffmpeg.read().unwrap().clone();
     let Some(status) = status.filter(|s| s.ffmpeg_path.is_some() && s.ffprobe_path.is_some())
     else {
@@ -551,7 +628,6 @@ pub async fn video_preview(
     let input_first = cache_dir.join(format!("{key}-in-first.jpg"));
     let input_middle = cache_dir.join(format!("{key}-in-mid.jpg"));
 
-    allow_asset_file(&app, Path::new(&input))?;
     extract_frame(&ffmpeg, &input, 0.0, &input_first).await?;
     let middle_at = if duration > 0.1 { duration / 2.0 } else { 0.0 };
     extract_frame(&ffmpeg, &input, middle_at, &input_middle).await?;
@@ -975,6 +1051,84 @@ mod tests {
         assert_eq!(current.max_concurrent, 2);
         assert!(current.strip_metadata);
         assert_eq!(state.slot.lock().unwrap().max, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_settings_core_serializes_concurrent_updates_keeping_disk_and_memory_identical() {
+        let dir = tempfile_dir("settings-race");
+        let path = dir.join("settings.json");
+
+        let mut state = AppState::new(Settings::default());
+        state.settings_path = Some(path.clone());
+        let state = StdArc::new(state);
+
+        std::thread::scope(|scope| {
+            for idx in 0..16u32 {
+                let state = StdArc::clone(&state);
+                scope.spawn(move || {
+                    let s = Settings {
+                        max_concurrent: (idx % 8) + 1,
+                        strip_metadata: idx % 2 == 0,
+                        ..Default::default()
+                    };
+                    update_settings_core(&state, s).expect("concurrent update must succeed");
+                });
+            }
+        });
+
+        let on_disk = settings::load_from_path(&path);
+        let in_memory = state.settings.lock().unwrap().clone();
+        let slot_max = state.slot.lock().unwrap().max;
+        assert_eq!(on_disk.max_concurrent, in_memory.max_concurrent);
+        assert_eq!(on_disk.strip_metadata, in_memory.strip_metadata);
+        assert_eq!(slot_max, in_memory.max_concurrent);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allow_asset_batch_grants_nothing_on_failure_and_preserves_existing_grants() {
+        let app = tauri::test::mock_app();
+        let dir = tempfile_dir("asset-batch");
+        let existing = dir.join("existing.mp4");
+        let fresh = dir.join("fresh.mp4");
+        let missing = dir.join("missing.mp4");
+        std::fs::write(&existing, b"a").unwrap();
+        std::fs::write(&fresh, b"b").unwrap();
+
+        allow_asset_file(app.handle(), &existing).expect("initial grant must succeed");
+        assert!(app.asset_protocol_scope().is_allowed(&existing));
+        assert!(!app.asset_protocol_scope().is_allowed(&fresh));
+
+        let err = allow_asset_batch(
+            app.handle(),
+            &[
+                existing.to_string_lossy().to_string(),
+                fresh.to_string_lossy().to_string(),
+                missing.to_string_lossy().to_string(),
+            ],
+        )
+        .expect_err("failing batch must return asset_scope_failed");
+        assert!(err.starts_with("asset_scope_failed:"), "got: {err}");
+        // Pre-existing job's file remains allowed, while `fresh` was NOT leaked!
+        assert!(app.asset_protocol_scope().is_allowed(&existing));
+        assert!(!app.asset_protocol_scope().is_allowed(&fresh));
+
+        // A subsequent valid batch with `fresh` succeeds cleanly.
+        allow_asset_batch(app.handle(), &[fresh.to_string_lossy().to_string()])
+            .expect("valid batch must grant access");
+        assert!(app.asset_protocol_scope().is_allowed(&fresh));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_and_allow_preview_file_reports_missing_file_accurately() {
+        let app = tauri::test::mock_app();
+        let dir = tempfile_dir("preview-check");
+        let missing = dir.join("deleted.jpg");
+        let err =
+            check_and_allow_preview_file(app.handle(), missing.to_str().unwrap()).unwrap_err();
+        assert!(err.starts_with("file_not_found:"), "got: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

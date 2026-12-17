@@ -79,48 +79,114 @@ pub fn settings_path(app: &tauri::AppHandle) -> Option<PathBuf> {
         .map(|d| d.join("settings.json"))
 }
 
+/// Deterministic backup file path (`<settings_path>.bak`) used by the Windows
+/// backup-swap fallback and inspected on startup for crash recovery.
+pub(crate) fn backup_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
+}
+
+fn clear_readonly(path: &Path) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+}
+
+fn cleanup_stale_temps(parent: &Path, file_name: &str) {
+    let prefix = format!("{file_name}.tmp-");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            if name.starts_with(&prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// Load settings from `path`, recovering from `settings.json.bak` if a previous
+/// Windows backup-swap replacement was interrupted mid-flight by a crash or
+/// power loss, and cleaning up any leftover temporary files.
+pub fn load_from_path(path: &Path) -> Settings {
+    let bak = backup_path(path);
+    if let Some(parent) = path.parent() {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            cleanup_stale_temps(parent, name);
+        }
+    }
+    if !path.exists() && bak.exists() {
+        let _ = std::fs::rename(&bak, path);
+    }
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if let Ok(parsed) = serde_json::from_str::<Settings>(&text) {
+            if bak.exists() {
+                clear_readonly(&bak);
+                let _ = std::fs::remove_file(&bak);
+            }
+            return parsed.sanitized();
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(&bak) {
+        if let Ok(parsed) = serde_json::from_str::<Settings>(&text) {
+            let _ = std::fs::rename(&bak, path);
+            return parsed.sanitized();
+        }
+    }
+    Settings::default()
+}
+
 pub fn load(app: &tauri::AppHandle) -> Settings {
     let Some(path) = settings_path(app) else {
         return Settings::default();
     };
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .map(Settings::sanitized)
-        .unwrap_or_default()
+    load_from_path(&path)
 }
 
-/// Replace `dest` with `tmp` atomically where supported, with a safe backup-swap
-/// fallback on Windows when `std::fs::rename` refuses to overwrite an existing
-/// destination file.
-fn replace_settings_file(tmp: &Path, dest: &Path, parent: &Path, seq: u64) -> std::io::Result<()> {
+/// Replace `dest` with `tmp` using a deterministic `.bak` file so that:
+/// - if moving `tmp` into place fails, `dest` is immediately restored, and
+/// - if the process crashes between moving `dest` to `.bak` and moving `tmp` to
+///   `dest`, `load_from_path` recovers `.bak` on the next launch.
+#[cfg(any(windows, test))]
+pub(crate) fn replace_with_backup(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    let bak = backup_path(dest);
+    if bak.exists() {
+        clear_readonly(&bak);
+        let _ = std::fs::remove_file(&bak);
+    }
+    if dest.exists() {
+        std::fs::rename(dest, &bak)?;
+        match std::fs::rename(tmp, dest) {
+            Ok(()) => {
+                clear_readonly(&bak);
+                let _ = std::fs::remove_file(&bak);
+                Ok(())
+            }
+            Err(err) => {
+                let _ = std::fs::rename(&bak, dest);
+                Err(err)
+            }
+        }
+    } else {
+        std::fs::rename(tmp, dest)
+    }
+}
+
+/// Replace `dest` with `tmp` atomically where supported, falling back to
+/// `replace_with_backup` on Windows when `std::fs::rename` refuses to overwrite
+/// an existing destination file (e.g. read-only destination attribute).
+fn replace_settings_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     match std::fs::rename(tmp, dest) {
         Ok(()) => Ok(()),
         #[cfg(windows)]
-        Err(_first_err) if dest.exists() => {
-            let bak = parent.join(format!(
-                "settings.json.bak-{}-{seq}-{}",
-                std::process::id(),
-                Uuid::new_v4().simple()
-            ));
-            std::fs::rename(dest, &bak)?;
-            match std::fs::rename(tmp, dest) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&bak);
-                    Ok(())
-                }
-                Err(err) => {
-                    let _ = std::fs::rename(&bak, dest);
-                    Err(err)
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        Err(err) => {
-            let _ = (parent, seq);
-            Err(err)
-        }
-        #[cfg(windows)]
+        Err(_first_err) if dest.exists() => replace_with_backup(tmp, dest),
         Err(err) => Err(err),
     }
 }
@@ -140,15 +206,19 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("settings_serialize_failed: {e}"))?;
     let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("settings.json");
     let tmp = parent.join(format!(
-        "settings.json.tmp-{}-{seq}-{}",
+        "{file_name}.tmp-{}-{seq}-{}",
         std::process::id(),
         Uuid::new_v4().simple()
     ));
     std::fs::write(&tmp, json).map_err(|e| format!("settings_write_failed: {e}"))?;
 
     let _guard = REPLACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    replace_settings_file(&tmp, path, parent, seq).map_err(|err| {
+    replace_settings_file(&tmp, path).map_err(|err| {
         let _ = std::fs::remove_file(&tmp);
         format!("settings_write_failed: {err}")
     })?;
@@ -253,6 +323,101 @@ mod tests {
         assert!((1..=8).contains(&final_loaded.max_concurrent));
         let parent = path.parent().unwrap();
         assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_with_backup_overwrites_existing_and_restores_on_failure() {
+        let dir =
+            std::env::temp_dir().join(format!("dropshrink-settings-{}-bak", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dest = dir.join("settings.json");
+        let bak = backup_path(&dest);
+        std::fs::write(&dest, r#"{"maxConcurrent": 2}"#).unwrap();
+
+        let tmp = dir.join("settings.json.tmp-ok");
+        std::fs::write(&tmp, r#"{"maxConcurrent": 6}"#).unwrap();
+        replace_with_backup(&tmp, &dest).expect("backup replacement must succeed");
+        assert_eq!(load_from_path(&dest).max_concurrent, 6);
+        assert!(!bak.exists(), "backup file must be cleaned up on success");
+        assert!(!tmp.exists(), "temp file must be moved into place");
+
+        // When moving `tmp` fails (e.g. missing temp file), `dest` must be
+        // restored immediately from `.bak`.
+        let missing_tmp = dir.join("settings.json.tmp-missing");
+        assert!(replace_with_backup(&missing_tmp, &dest).is_err());
+        assert!(dest.is_file(), "original settings file must be restored");
+        assert_eq!(load_from_path(&dest).max_concurrent, 6);
+        assert!(!bak.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_from_path_recovers_backup_and_cleans_temps_after_interrupted_save() {
+        let dir =
+            std::env::temp_dir().join(format!("dropshrink-settings-{}-crash", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dest = dir.join("settings.json");
+        let bak = backup_path(&dest);
+        let orphan_tmp = dir.join("settings.json.tmp-9999-0-deadbeef");
+
+        // Simulate a crash right after `rename(dest, bak)` and before `rename(tmp, dest)`.
+        std::fs::write(&bak, r#"{"maxConcurrent": 7, "stripMetadata": false}"#).unwrap();
+        std::fs::write(&orphan_tmp, r#"{"maxConcurrent": 3"#).unwrap();
+
+        let recovered = load_from_path(&dest);
+        assert_eq!(recovered.max_concurrent, 7);
+        assert!(!recovered.strip_metadata);
+        assert!(
+            dest.is_file(),
+            "backup must be promoted back to settings.json"
+        );
+        assert!(!bak.exists(), "backup file must not remain behind");
+        assert!(!orphan_tmp.exists(), "stale temp files must be cleaned up");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_replaces_readonly_existing_destination_on_windows() {
+        let dir =
+            std::env::temp_dir().join(format!("dropshrink-settings-{}-winro", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("settings.json");
+        save(
+            &path,
+            &Settings {
+                max_concurrent: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Mark `settings.json` read-only so `std::fs::rename(tmp, &path)` fails
+        // on Windows with `PermissionDenied`, forcing the `replace_with_backup`
+        // fallback path to run on real Windows NTFS.
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+
+        save(
+            &path,
+            &Settings {
+                max_concurrent: 5,
+                ..Default::default()
+            },
+        )
+        .expect("Windows backup-swap fallback must replace a read-only target");
+
+        assert_eq!(load_from_path(&path).max_concurrent, 5);
+        assert!(!backup_path(&path).exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
