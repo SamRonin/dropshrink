@@ -62,7 +62,10 @@ fn job_from_spec(spec: &JobSpec, generation: u64) -> Job {
 /// system — including the whole home directory — stays out of reach.
 pub(crate) fn allow_asset_file<R: Runtime>(app: &AppHandle<R>, path: &Path) {
     if let Err(err) = app.asset_protocol_scope().allow_file(path) {
-        eprintln!("dropshrink: failed to allow asset file {}: {err}", path.display());
+        eprintln!(
+            "dropshrink: failed to allow asset file {}: {err}",
+            path.display()
+        );
     }
 }
 
@@ -290,7 +293,14 @@ pub async fn cancel_job(
         return Ok(());
     };
 
-    let status = if kill.is_none() && state.jobs.lock().unwrap().get(&id).is_some_and(|c| c.status == JobStatus::Canceled) {
+    let status = if kill.is_none()
+        && state
+            .jobs
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|c| c.status == JobStatus::Canceled)
+    {
         JobStatus::Canceled
     } else {
         JobStatus::Canceling
