@@ -126,6 +126,8 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Rust build
         uses: swatinem/rust-cache@v2
@@ -140,6 +142,31 @@ jobs:
           Set-Content -Path binaries\ffmpeg-x86_64-pc-windows-msvc.exe -Value ""
           Set-Content -Path binaries\ffprobe-x86_64-pc-windows-msvc.exe -Value ""
 
+      - name: clippy (Windows target)
+        working-directory: src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      # Cargo does not embed Tauri's Common-Controls v6 manifest into `--lib`
+      # unit-test binaries (`rustc-link-arg-bins` only applies to `--bins`),
+      # which otherwise causes Windows to load comctl32 v5 and abort with
+      # 0xc0000139 (`TaskDialogIndirect` missing). Using `cargo rustc` passes
+      # the manifest link args ONLY to `dropshrink_lib` (preserving the cached
+      # dependency build) before executing the compiled test binary.
       - name: Rust unit & Windows backup-replace tests
         working-directory: src-tauri
-        run: cargo test --locked
+        run: |
+          $ManifestPath = Join-Path $PWD "windows-test.manifest"
+          cargo rustc --lib --profile test --locked -- -C link-arg=/MANIFEST:EMBED "-C" "link-arg=/MANIFESTINPUT:$ManifestPath"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dll = Get-ChildItem -Path target\debug -Recurse -Filter "WebView2Loader.dll" |
+            Where-Object { $_.FullName -match "x64" } |
+            Select-Object -First 1
+          if ($dll) {
+            Copy-Item $dll.FullName -Destination target\debug\deps\WebView2Loader.dll -Force
+          }
+          $TestExe = Get-ChildItem -Path target\debug\deps -Filter "dropshrink_lib-*.exe" |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $TestExe) { throw "Compiled test executable not found in target\debug\deps" }
+          & $TestExe.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

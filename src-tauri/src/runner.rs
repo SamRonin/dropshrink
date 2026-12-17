@@ -1026,6 +1026,7 @@ mod tests {
 
     type MockApp = tauri::App<tauri::test::MockRuntime>;
 
+    #[cfg(unix)]
     fn fake_status(
         ffmpeg_path: Option<String>,
         ffprobe_path: Option<String>,
@@ -1060,6 +1061,7 @@ mod tests {
         app
     }
 
+    #[cfg(unix)]
     fn register_input(state: &AppState, id: &str, input: &Path) {
         let mut job_spec = spec(id);
         job_spec.input_path = input.to_string_lossy().to_string();
@@ -1100,6 +1102,7 @@ mod tests {
     /// Blocking, real-clock wait for the job's kill switch to appear (i.e. a
     /// probe/encode process actually started). Same rationale as
     /// `wait_for_settle`: immune to runtime clock interactions.
+    #[cfg(unix)]
     fn wait_for_kill(app: &MockApp, id: &str, secs: u64) -> Option<Arc<Notify>> {
         let deadline = std::time::Instant::now() + Duration::from_secs(secs);
         while std::time::Instant::now() < deadline {

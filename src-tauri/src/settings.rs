@@ -154,6 +154,7 @@ pub fn load(app: &tauri::AppHandle) -> Settings {
 /// - if moving `tmp` into place fails, `dest` is immediately restored, and
 /// - if the process crashes between moving `dest` to `.bak` and moving `tmp` to
 ///   `dest`, `load_from_path` recovers `.bak` on the next launch.
+#[cfg(any(windows, test))]
 pub(crate) fn replace_with_backup(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     let bak = backup_path(dest);
     if bak.exists() {
