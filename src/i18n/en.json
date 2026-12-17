@@ -109,6 +109,7 @@
   "error.canceled": "The job was canceled",
   "error.encode_failed": "Encoding failed",
   "error.asset_scope": "Preview file access was rejected by the asset protocol",
+  "error.preview_decode": "The media file could not be loaded or decoded for preview",
   "common.close": "Close",
   "common.onlineDocs": "Documentation"
 }

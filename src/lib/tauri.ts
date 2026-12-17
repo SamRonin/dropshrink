@@ -54,6 +54,10 @@ export const api = {
 
   revealPath: (path: string) => invoke<void>('reveal_path', { path }),
 
+  /** Verify preview files exist/are readable and grant asset-protocol access. */
+  preparePreview: (input: string, output: string | null) =>
+    invoke<void>('prepare_preview', { input, output: output ?? null }),
+
   /** Extract first/middle frames of a video (and its output) for diffing. */
   videoPreview: (input: string, output: string | null) =>
     invoke<VideoPreview>('video_preview', { input, output: output ?? null }),

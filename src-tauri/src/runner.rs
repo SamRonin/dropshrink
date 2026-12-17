@@ -862,13 +862,10 @@ mod tests {
         path.to_string_lossy().to_string()
     }
 
-    #[cfg(unix)]
     type UpdateCollector = Arc<Mutex<Vec<JobUpdate>>>;
 
-    #[cfg(unix)]
     type UpdateSink = Arc<dyn Fn(JobUpdate) + Send + Sync>;
 
-    #[cfg(unix)]
     fn collector() -> (UpdateCollector, UpdateSink) {
         let updates: UpdateCollector = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&updates);

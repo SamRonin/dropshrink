@@ -44,6 +44,7 @@ pub fn run() {
             commands::get_settings,
             commands::update_settings,
             commands::reveal_path,
+            commands::prepare_preview,
             commands::video_preview,
         ])
         .build(tauri::generate_context!())

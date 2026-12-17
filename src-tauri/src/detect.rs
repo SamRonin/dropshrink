@@ -265,7 +265,15 @@ pub async fn detect(app: &tauri::AppHandle, custom_dir: Option<&str>) -> FfmpegS
         .ok()
         .and_then(|exe| {
             let dir = exe.parent()?.to_path_buf();
-            Some(vec![dir.join(sidecar_name("ffmpeg")?)])
+            let mut list = Vec::new();
+            if let Some(triple_bin) = sidecar_name("ffmpeg") {
+                list.push(dir.join(triple_bin));
+            }
+            // Tauri strips the target-triple suffix in installed bundles
+            // (`Contents/MacOS/ffmpeg` on macOS, `/usr/bin/ffmpeg` in `.deb`,
+            // `ffmpeg.exe` beside the installed Windows binary).
+            list.push(dir.join(exe_name("ffmpeg")));
+            Some(list)
         })
         .unwrap_or_default();
 
