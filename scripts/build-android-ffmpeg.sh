@@ -74,7 +74,7 @@ CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
   "$WORK/libwebp-${LIBWEBP_VER}/configure" \
   --host="$TARGET" --prefix="$PREFIX" \
   --enable-static --disable-shared \
-  --disable-everything --enable-libwebp
+  --disable-gl --disable-sdl --disable-png --disable-jpeg --disable-tiff --disable-gif --disable-wic
 make -j"$(nproc)"
 make install
 
@@ -95,7 +95,9 @@ tar -xJf "$WORK/ffmpeg.tar.xz" -C "$WORK"
 
 echo "→ Building FFmpeg + FFprobe for $ABI…"
 cd "$WORK/ffmpeg-${FFMPEG_VER}"
-PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig" PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" ./configure \
+export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
+export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+./configure \
   --prefix="$PREFIX" \
   --pkg-config=pkg-config \
   --target-os=android \
