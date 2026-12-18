@@ -1,6 +1,6 @@
 [package]
 name = "dropshrink"
-version = "0.5.3"
+version = "0.6.0"
 description = "Fast, offline drag-and-drop video & image compressor"
 authors = ["DropShrink Contributors"]
 license = "MIT"
@@ -17,6 +17,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }

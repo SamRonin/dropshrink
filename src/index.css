@@ -66,6 +66,8 @@ body {
   @apply bg-ink-950 text-zinc-200 antialiased;
   overflow: hidden;
   user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
 }
 
 /* Allow text selection where it makes sense */

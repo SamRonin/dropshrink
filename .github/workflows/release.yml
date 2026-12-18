@@ -199,3 +199,68 @@ jobs:
           fi
           cp "${FOUND[0]}" "$APPIMAGE.zsync"
           gh release upload "v$VERSION" "$APPIMAGE.zsync" --clobber --repo "$GITHUB_REPOSITORY"
+
+  android:
+    name: Build (Android / arm64-v8a APK)
+    needs: verify
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK
+        run: sdkmanager "ndk;27.2.12479018"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Initialize & patch Android project
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_SDK_ROOT }}
+          NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
+        run: |
+          npx tauri android init --ci
+          bash scripts/patch-android-project.sh
+
+      - name: Build Android FFmpeg & FFprobe sidecars
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
+        run: bash scripts/build-android-ffmpeg.sh arm64-v8a
+
+      - name: Build Android APK
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_SDK_ROOT }}
+          NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
+        run: npx tauri android build --apk --target aarch64
+
+      - name: Upload Android APK to draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n1)
+          test -f "$APK"
+          OUT="DropShrink_${VERSION}_arm64.apk"
+          cp "$APK" "$OUT"
+          gh release upload "v$VERSION" "$OUT" --clobber --repo "$GITHUB_REPOSITORY"

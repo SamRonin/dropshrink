@@ -33,6 +33,7 @@ vi.mock('../lib/tauri', () => ({
     revealPath: vi.fn().mockResolvedValue(undefined),
   },
   fileExtension: (path: string) => path.split('.').pop() ?? '',
+  isMobilePlatform: () => false,
 }))
 
 import { api } from '../lib/tauri'

@@ -261,21 +261,34 @@ async fn detect_hw_accel(ffmpeg_path: &Path) -> HwAccelStatus {
 /// Locate FFmpeg/FFprobe:
 /// sidecar → bundled/portable → system (PATH + common locations) → custom dir.
 pub async fn detect(app: &tauri::AppHandle, custom_dir: Option<&str>) -> FfmpegStatus {
-    let sidecar: Vec<PathBuf> = std::env::current_exe()
-        .ok()
-        .and_then(|exe| {
-            let dir = exe.parent()?.to_path_buf();
-            let mut list = Vec::new();
-            if let Some(triple_bin) = sidecar_name("ffmpeg") {
-                list.push(dir.join(triple_bin));
+    let sidecar: Vec<PathBuf> = if cfg!(target_os = "android") {
+        let mut list = Vec::new();
+        if let Some(dir) = std::env::var_os("DROPSHRINK_NATIVE_LIB_DIR") {
+            list.push(PathBuf::from(dir).join("libffmpeg.so"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                list.push(dir.join("libffmpeg.so"));
             }
-            // Tauri strips the target-triple suffix in installed bundles
-            // (`Contents/MacOS/ffmpeg` on macOS, `/usr/bin/ffmpeg` in `.deb`,
-            // `ffmpeg.exe` beside the installed Windows binary).
-            list.push(dir.join(exe_name("ffmpeg")));
-            Some(list)
-        })
-        .unwrap_or_default();
+        }
+        list
+    } else {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                let dir = exe.parent()?.to_path_buf();
+                let mut list = Vec::new();
+                if let Some(triple_bin) = sidecar_name("ffmpeg") {
+                    list.push(dir.join(triple_bin));
+                }
+                // Tauri strips the target-triple suffix in installed bundles
+                // (`Contents/MacOS/ffmpeg` on macOS, `/usr/bin/ffmpeg` in `.deb`,
+                // `ffmpeg.exe` beside the installed Windows binary).
+                list.push(dir.join(exe_name("ffmpeg")));
+                Some(list)
+            })
+            .unwrap_or_default()
+    };
 
     let mut system: Vec<PathBuf> = Vec::new();
     if let Some(p) = find_in_path("ffmpeg") {
@@ -313,6 +326,9 @@ pub async fn detect(app: &tauri::AppHandle, custom_dir: Option<&str>) -> FfmpegS
         // the sidecar triple naming and plain folder layouts).
         let mut same_dir: Vec<PathBuf> = Vec::new();
         if let Some(parent) = ff.parent() {
+            if cfg!(target_os = "android") {
+                same_dir.push(parent.join("libffprobe.so"));
+            }
             if let Some(triple_name) = sidecar_name("ffprobe") {
                 same_dir.push(parent.join(triple_name));
             }

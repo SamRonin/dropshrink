@@ -54,6 +54,10 @@ export const api = {
 
   revealPath: (path: string) => invoke<void>('reveal_path', { path }),
 
+  /** Save a compressed output file to a user-chosen content:// URI on Android. */
+  saveOutputToUri: (sourcePath: string, destUri: string) =>
+    invoke<void>('save_output_to_uri', { sourcePath, destUri }),
+
   /** Verify preview files exist/are readable and grant asset-protocol access. */
   preparePreview: (input: string, output: string | null) =>
     invoke<void>('prepare_preview', { input, output: output ?? null }),
@@ -106,6 +110,11 @@ export const ALL_SUPPORTED_EXTENSIONS = [
   ...VIDEO_EXTENSIONS,
   ...IMAGE_EXTENSIONS,
 ]
+
+export function isMobilePlatform(): boolean {
+  if (typeof navigator === 'undefined') return false
+  return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+}
 
 export function fileExtension(path: string): string {
   const name = path.split(/[\\/]/).pop() ?? ''

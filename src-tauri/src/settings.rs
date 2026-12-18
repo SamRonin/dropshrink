@@ -47,8 +47,13 @@ impl Default for Settings {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
+        let default_concurrent = if cfg!(target_os = "android") {
+            1
+        } else {
+            (cores / 2).clamp(1, 8) as u32
+        };
         Self {
-            max_concurrent: (cores / 2).clamp(1, 8) as u32,
+            max_concurrent: default_concurrent,
             web_codec: WebCodec::H264,
             output_dir: None,
             strip_metadata: true,

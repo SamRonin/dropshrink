@@ -11,15 +11,21 @@ mod state;
 
 use tauri::Manager;
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
         // Must be registered first: a second launch (e.g. "Open with" while
         // the app is already running) hands its files to this instance.
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             open_files::queue(app, open_files::from_args(args));
             open_files::focus_main_window(app);
-        }))
+        }));
+    }
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let stored = settings::load(app.handle());
@@ -44,6 +50,7 @@ pub fn run() {
             commands::get_settings,
             commands::update_settings,
             commands::reveal_path,
+            commands::save_output_to_uri,
             commands::prepare_preview,
             commands::video_preview,
         ])
