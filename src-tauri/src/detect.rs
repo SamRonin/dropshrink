@@ -136,7 +136,7 @@ fn common_locations(name: &str) -> Vec<PathBuf> {
 }
 
 /// Places a bundled/portable binary could live.
-fn bundled_candidates(app: &tauri::AppHandle, name: &str) -> Vec<PathBuf> {
+fn bundled_candidates<R: tauri::Runtime>(app: &tauri::AppHandle<R>, name: &str) -> Vec<PathBuf> {
     let target = exe_name(name);
     let mut out = Vec::new();
     // Portable mode: `binaries/` folder next to the installed executable.
@@ -260,7 +260,10 @@ async fn detect_hw_accel(ffmpeg_path: &Path) -> HwAccelStatus {
 
 /// Locate FFmpeg/FFprobe:
 /// sidecar → bundled/portable → system (PATH + common locations) → custom dir.
-pub async fn detect(app: &tauri::AppHandle, custom_dir: Option<&str>) -> FfmpegStatus {
+pub async fn detect<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    custom_dir: Option<&str>,
+) -> FfmpegStatus {
     let sidecar: Vec<PathBuf> = if cfg!(target_os = "android") {
         let mut list = Vec::new();
         if let Some(dir) = std::env::var_os("DROPSHRINK_NATIVE_LIB_DIR") {

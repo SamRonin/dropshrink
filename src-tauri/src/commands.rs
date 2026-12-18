@@ -475,8 +475,8 @@ fn prepare_android_import(
         None => derive_content_display_name(raw, sniffed_ext),
     };
 
-    let kind = extension_kind(&display_name)
-        .ok_or_else(|| format!("unsupported_file: {display_name}"))?;
+    let kind =
+        extension_kind(&display_name).ok_or_else(|| format!("unsupported_file: {display_name}"))?;
 
     let ascii_safe: String = display_name
         .chars()
@@ -671,8 +671,7 @@ pub async fn enqueue_files(
             Vec::new()
         } else {
             let jobs = enqueue_named_core(state.inner(), &normal_entries, preset)?;
-            let normal_paths: Vec<String> =
-                normal_entries.iter().map(|(p, _)| p.clone()).collect();
+            let normal_paths: Vec<String> = normal_entries.iter().map(|(p, _)| p.clone()).collect();
             if let Err(err) = allow_asset_batch(&app, &normal_paths) {
                 let mut reg = state.jobs.lock().unwrap();
                 for j in &jobs {
@@ -707,8 +706,7 @@ pub async fn enqueue_files(
 
     #[cfg(not(target_os = "android"))]
     {
-        let entries: Vec<(String, Option<String>)> =
-            paths.into_iter().map(|p| (p, None)).collect();
+        let entries: Vec<(String, Option<String>)> = paths.into_iter().map(|p| (p, None)).collect();
         let resolved_paths: Vec<String> = entries.iter().map(|(p, _)| p.clone()).collect();
         let created = enqueue_named_core(state.inner(), &entries, preset)?;
 
@@ -804,9 +802,7 @@ pub fn start_jobs(
 pub fn set_ready_preset(state: State<'_, AppState>, preset: Preset) {
     let mut jobs = state.jobs.lock().unwrap();
     for control in jobs.values_mut() {
-        if !control.started
-            && matches!(control.status, JobStatus::Ready | JobStatus::Importing)
-        {
+        if !control.started && matches!(control.status, JobStatus::Ready | JobStatus::Importing) {
             control.spec.preset = preset;
         }
     }
@@ -923,7 +919,11 @@ pub(crate) fn retry_core(state: &AppState, id: &str) -> Result<Option<Job>, Stri
     control.worker_done = false;
     control.started = false;
     let generation = control.generation;
-    Ok(Some(job_from_spec(&control.spec, generation, JobStatus::Queued)))
+    Ok(Some(job_from_spec(
+        &control.spec,
+        generation,
+        JobStatus::Queued,
+    )))
 }
 
 #[tauri::command]
@@ -1056,6 +1056,7 @@ pub async fn save_output_to_uri(
 /// or a file argument) before the UI was ready to receive them.
 #[tauri::command]
 pub fn take_pending_open(app: AppHandle, state: State<'_, AppState>) -> Vec<String> {
+    #[allow(unused_mut)]
     let mut out = std::mem::take(&mut *state.pending_open.lock().unwrap());
     #[cfg(target_os = "android")]
     {
