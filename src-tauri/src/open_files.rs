@@ -42,6 +42,7 @@ pub fn queue(app: &AppHandle, paths: Vec<String>) {
 }
 
 /// Bring the main window to the front (used when a second instance is launched).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn focus_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
