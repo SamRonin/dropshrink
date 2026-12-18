@@ -245,10 +245,13 @@ fn resolve_android_input(app: &AppHandle, raw: &str) -> Result<String, String> {
         .join("imports");
     std::fs::create_dir_all(&cache_dir).map_err(|e| format!("cache_dir_failed: {e}"))?;
 
+    let fp: FilePath = raw
+        .parse()
+        .map_err(|e| format!("file_not_readable: {raw} ({e})"))?;
     let mut reader = app
         .fs()
         .open(
-            FilePath::from(raw.to_string()),
+            fp,
             OpenOptions {
                 read: true,
                 ..Default::default()
@@ -594,9 +597,12 @@ pub async fn save_output_to_uri(
         .map_err(|e| format!("file_not_readable: {source_path} ({e})"))?;
     let mut opts = OpenOptions::new();
     opts.write(true).truncate(true);
+    let fp: FilePath = dest_uri
+        .parse()
+        .map_err(|e| format!("save_failed: {dest_uri} ({e})"))?;
     let mut dst = app
         .fs()
-        .open(FilePath::from(dest_uri.clone()), opts)
+        .open(fp, opts)
         .map_err(|e| format!("save_failed: {dest_uri} ({e})"))?;
     std::io::copy(&mut src, &mut dst).map_err(|e| format!("save_failed: {dest_uri} ({e})"))?;
     Ok(())
