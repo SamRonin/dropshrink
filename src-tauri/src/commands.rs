@@ -248,15 +248,11 @@ fn resolve_android_input(app: &AppHandle, raw: &str) -> Result<String, String> {
     let fp: FilePath = raw
         .parse()
         .map_err(|e| format!("file_not_readable: {raw} ({e})"))?;
+    let mut read_opts = OpenOptions::new();
+    read_opts.read(true);
     let mut reader = app
         .fs()
-        .open(
-            fp,
-            OpenOptions {
-                read: true,
-                ..Default::default()
-            },
-        )
+        .open(fp, read_opts)
         .map_err(|e| format!("file_not_readable: {raw} ({e})"))?;
 
     let safe_name = raw
