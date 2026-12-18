@@ -93,11 +93,11 @@ jobs:
 
       - name: clippy
         working-directory: src-tauri
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: tests
         working-directory: src-tauri
-        run: cargo test --locked
+        run: cargo test
 
       - name: Install frontend dependencies
         run: npm ci
@@ -144,7 +144,7 @@ jobs:
 
       - name: clippy (Windows target)
         working-directory: src-tauri
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
 
       # Cargo does not embed Tauri's Common-Controls v6 manifest into `--lib`
       # unit-test binaries (`rustc-link-arg-bins` only applies to `--bins`),
@@ -156,7 +156,7 @@ jobs:
         working-directory: src-tauri
         run: |
           $ManifestPath = Join-Path $PWD "windows-test.manifest"
-          cargo rustc --lib --profile test --locked -- -C link-arg=/MANIFEST:EMBED "-C" "link-arg=/MANIFESTINPUT:$ManifestPath"
+          cargo rustc --lib --profile test -- -C link-arg=/MANIFEST:EMBED "-C" "link-arg=/MANIFESTINPUT:$ManifestPath"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $TestExe = Get-ChildItem -Path target\debug -Recurse -Filter "dropshrink_lib-*.exe" |
             Sort-Object LastWriteTime -Descending |
@@ -208,8 +208,7 @@ jobs:
 
       - name: Initialize & patch Android project
         env:
-          ANDROID_HOME: ${{ env.ANDROID_SDK_ROOT }}
-          NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: |
           npx tauri android init --ci
           bash scripts/patch-android-project.sh
@@ -217,8 +216,7 @@ jobs:
       - name: Check Android Rust target
         working-directory: src-tauri
         env:
-          ANDROID_HOME: ${{ env.ANDROID_SDK_ROOT }}
-          NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
-          CC_aarch64_linux_android: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
-          AR_aarch64_linux_android: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          CC_aarch64_linux_android: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
+          AR_aarch64_linux_android: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
         run: cargo check --target aarch64-linux-android
