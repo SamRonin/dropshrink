@@ -217,4 +217,7 @@ jobs:
 
       - name: Check Android Rust target
         working-directory: src-tauri
-        run: cargo check --target aarch64-linux-android
+        run: |
+          mkdir -p binaries
+          touch binaries/ffmpeg-aarch64-linux-android binaries/ffprobe-aarch64-linux-android
+          cargo check --target aarch64-linux-android
