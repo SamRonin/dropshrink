@@ -1493,10 +1493,7 @@ mod tests {
         );
         // Android MediaStore numeric image URI:
         assert_eq!(
-            derive_content_display_name(
-                "content://media/external/images/media/9876",
-                Some("jpg")
-            ),
+            derive_content_display_name("content://media/external/images/media/9876", Some("jpg")),
             "image-9876.jpg"
         );
         // ExternalStorageProvider URI with percent-encoded real filename:
