@@ -9,7 +9,7 @@ import { motion } from 'framer-motion'
 import { FolderOpen, UploadCloud } from 'lucide-react'
 
 import { PICK_FILES_EVENT } from '../hooks/useHotkeys'
-import { ALL_SUPPORTED_EXTENSIONS, api, fileExtension } from '../lib/tauri'
+import { ALL_SUPPORTED_EXTENSIONS, api, fileExtension, isMobilePlatform } from '../lib/tauri'
 import { translateBackendError } from '../lib/jobActions'
 import { formatNumber } from '../lib/format'
 import { useI18n } from '../i18n'
@@ -29,13 +29,16 @@ export function DropZone() {
   const toast = useAppStore((s) => s.toast)
 
   const isEmpty = jobs.length === 0
+  const isMobile = isMobilePlatform()
 
   const handlePaths = useCallback(
     (paths: string[]) => {
       if (paths.length === 0) return
 
       const supported = new Set<string>(ALL_SUPPORTED_EXTENSIONS)
-      const validPaths = paths.filter((p) => supported.has(fileExtension(p)))
+      const validPaths = paths.filter(
+        (p) => p.startsWith('content://') || supported.has(fileExtension(p)),
+      )
 
       if (validPaths.length === 0) {
         toast('error', t('toast.unsupported'))
@@ -177,9 +180,11 @@ export function DropZone() {
             <UploadCloud className="h-8 w-8" aria-hidden="true" />
           </div>
           <div className="space-y-1.5">
-            <p className="text-lg font-semibold text-zinc-100">{t('drop.title')}</p>
+            <p className="text-lg font-semibold text-zinc-100">
+              {isMobile ? t('drop.title.mobile') : t('drop.title')}
+            </p>
             <p className="mx-auto max-w-md text-sm leading-relaxed text-zinc-500">
-              {t('drop.subtitle')}
+              {isMobile ? t('drop.subtitle.mobile') : t('drop.subtitle')}
             </p>
           </div>
           <p className="rounded-full bg-overlay/[0.04] px-3.5 py-1.5 text-xs text-zinc-600">
@@ -205,7 +210,7 @@ export function DropZone() {
             </div>
             <div className="min-w-0 text-start">
               <p className="truncate text-sm font-medium text-zinc-200">
-                {t('drop.title')}
+                {isMobile ? t('drop.title.mobile') : t('drop.title')}
               </p>
               <p className="truncate text-xs text-zinc-600">{t('drop.hint')}</p>
             </div>

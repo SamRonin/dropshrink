@@ -231,6 +231,51 @@ pub(crate) fn enqueue_core(
     Ok(created)
 }
 
+#[cfg(target_os = "android")]
+fn resolve_android_input(app: &AppHandle, raw: &str) -> Result<String, String> {
+    use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
+
+    if !raw.starts_with("content://") {
+        return Ok(raw.to_string());
+    }
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("cache_dir_failed: {e}"))?
+        .join("imports");
+    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("cache_dir_failed: {e}"))?;
+
+    let fp: FilePath = raw
+        .parse()
+        .map_err(|e| format!("file_not_readable: {raw} ({e})"))?;
+    let mut read_opts = OpenOptions::new();
+    read_opts.read(true);
+    let mut reader = app
+        .fs()
+        .open(fp, read_opts)
+        .map_err(|e| format!("file_not_readable: {raw} ({e})"))?;
+
+    let safe_name = raw
+        .rsplit('/')
+        .next()
+        .unwrap_or("media")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let dest = cache_dir.join(format!("{}-{safe_name}", Uuid::new_v4().simple()));
+    let mut writer =
+        std::fs::File::create(&dest).map_err(|e| format!("file_not_readable: {raw} ({e})"))?;
+    std::io::copy(&mut reader, &mut writer)
+        .map_err(|e| format!("file_not_readable: {raw} ({e})"))?;
+    Ok(dest.to_string_lossy().to_string())
+}
+
 #[tauri::command]
 pub async fn enqueue_files(
     app: AppHandle,
@@ -244,6 +289,12 @@ pub async fn enqueue_files(
         let status = detect::detect(&app, custom.as_deref()).await;
         *state.ffmpeg.write().unwrap() = Some(status);
     }
+
+    #[cfg(target_os = "android")]
+    let paths: Vec<String> = paths
+        .iter()
+        .map(|p| resolve_android_input(&app, p))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let created = enqueue_core(state.inner(), &paths, preset)?;
 
@@ -526,6 +577,31 @@ pub async fn reveal_path(app: AppHandle, path: String) -> Result<(), String> {
             .open_path(target.to_string_lossy().to_string(), None::<String>)
     };
     result.map_err(|e| e.to_string())
+}
+
+/// Copy a compressed output file to a user-chosen `content://` URI (or path)
+/// returned by the native save dialog on Android.
+#[tauri::command]
+pub async fn save_output_to_uri(
+    app: AppHandle,
+    source_path: String,
+    dest_uri: String,
+) -> Result<(), String> {
+    use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
+
+    let mut src = std::fs::File::open(&source_path)
+        .map_err(|e| format!("file_not_readable: {source_path} ({e})"))?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).truncate(true);
+    let fp: FilePath = dest_uri
+        .parse()
+        .map_err(|e| format!("save_failed: {dest_uri} ({e})"))?;
+    let mut dst = app
+        .fs()
+        .open(fp, opts)
+        .map_err(|e| format!("save_failed: {dest_uri} ({e})"))?;
+    std::io::copy(&mut src, &mut dst).map_err(|e| format!("save_failed: {dest_uri} ({e})"))?;
+    Ok(())
 }
 
 /// Returns (and clears) files that were handed to the app by the OS

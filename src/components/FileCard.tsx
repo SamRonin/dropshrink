@@ -1,4 +1,5 @@
 import { forwardRef } from 'react'
+import { save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { motion } from 'framer-motion'
 import {
   AlertTriangle,
@@ -7,6 +8,7 @@ import {
   Check,
   Clock,
   Columns2,
+  Download,
   Film,
   FolderOpen,
   Image as ImageIcon,
@@ -17,7 +19,7 @@ import {
 import type { LucideIcon } from 'lucide-react'
 
 import type { Job, JobStatus } from '../types'
-import { api } from '../lib/tauri'
+import { api, isMobilePlatform } from '../lib/tauri'
 import { STATUS_LABEL_KEYS, jobActions, translateBackendError } from '../lib/jobActions'
 import {
   formatBytes,
@@ -94,8 +96,21 @@ export const FileCard = forwardRef<HTMLLIElement, FileCardProps>(function FileCa
     api.cancelJob(job.id).catch(showError)
   }
 
-  const onReveal = () => {
-    api.revealPath(job.outputPath ?? job.inputPath).catch(() => undefined)
+  const onReveal = async () => {
+    const target = job.outputPath ?? job.inputPath
+    if (isMobilePlatform() && job.outputPath) {
+      try {
+        const fileName = job.outputPath.split(/[\\/]/).pop() ?? `ds-${job.fileName}`
+        const destUri = await saveDialog({ defaultPath: fileName })
+        if (!destUri) return
+        await api.saveOutputToUri(job.outputPath, destUri)
+        toast('success', t('toast.saved'))
+      } catch (err) {
+        showError(err)
+      }
+      return
+    }
+    api.revealPath(target).catch(() => undefined)
   }
 
   const onCompare = () => {
@@ -286,10 +301,14 @@ export const FileCard = forwardRef<HTMLLIElement, FileCardProps>(function FileCa
             <button
               type="button"
               className="icon-btn"
-              aria-label={t('card.showInFolder')}
-              onClick={onReveal}
+              aria-label={isMobilePlatform() ? t('card.save') : t('card.showInFolder')}
+              onClick={() => void onReveal()}
             >
-              <FolderOpen className="h-4 w-4" aria-hidden="true" />
+              {isMobilePlatform() ? (
+                <Download className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <FolderOpen className="h-4 w-4" aria-hidden="true" />
+              )}
             </button>
           )}
           {canRetry && (

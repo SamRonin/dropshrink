@@ -14,7 +14,7 @@ export function Header() {
     }`
 
   return (
-    <header className="sticky top-0 z-40 flex h-14 shrink-0 items-center justify-between gap-4 border-b border-overlay/5 bg-ink-950/80 px-4 backdrop-blur-md sm:px-6">
+    <header className="sticky top-0 z-40 flex min-h-14 shrink-0 items-center justify-between gap-4 border-b border-overlay/5 bg-ink-950/80 px-4 pt-[env(safe-area-inset-top)] backdrop-blur-md sm:px-6">
       <div className="flex min-w-0 items-center gap-3">
         <BrandMark />
         <span className="hidden truncate text-xs text-zinc-500 sm:inline">
