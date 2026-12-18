@@ -57,29 +57,18 @@ export function useTauriEvents(): void {
           return api
             .enqueueFiles(paths, store.preset)
             .then((newJobs) => {
-              // Same two-phase start as the dropzone: the jobs are known to
-              // the store before their workers exist, so no final event can
-              // be lost for a fast-finished file.
-              store.addJobs(newJobs)
-              return api
-                .startJobs(newJobs.map((job) => job.id))
-                .then(() => {
-                  store.toast(
-                    'success',
-                    tRef.current('toast.enqueued', {
-                      count: formatNumber(newJobs.length, store.lang),
-                    }),
-                  )
-                })
-                .catch((err: unknown) => {
-                  store.removeJobs(newJobs.map((job) => job.id))
-                  const message = String(err)
-                  if (message.includes('ffmpeg_missing')) {
-                    store.toast('error', tRef.current('error.ffmpeg_missing'))
-                  } else {
-                    store.toast('error', translateBackendError(message, tRef.current))
-                  }
-                })
+              return api.shouldAutostart().catch(() => false).then((autostart) => {
+                store.addJobs(newJobs)
+                if (autostart) {
+                  return api.startJobs(newJobs.map((job) => job.id))
+                }
+                store.toast(
+                  'success',
+                  tRef.current('toast.enqueued', {
+                    count: formatNumber(newJobs.length, store.lang),
+                  }),
+                )
+              })
             })
             .catch((err: unknown) => {
               const message = String(err)
@@ -100,11 +89,14 @@ export function useTauriEvents(): void {
     })
 
     const unlistenOpenPromise = listenOpenFilesPending(drainOpenFiles)
+    const onAndroidIntent = () => drainOpenFiles()
+    window.addEventListener('dropshrink:android-intent', onAndroidIntent)
     // Pick up files that arrived before this listener was registered.
     drainOpenFiles()
 
     return () => {
       active = false
+      window.removeEventListener('dropshrink:android-intent', onAndroidIntent)
       unlistenPromise
         .then((unlisten) => unlisten())
         .catch(() => undefined)

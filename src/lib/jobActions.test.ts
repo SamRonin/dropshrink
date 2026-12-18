@@ -26,9 +26,19 @@ function job(overrides: Partial<Job> = {}): Job {
 }
 
 describe('jobActions — per status matrix', () => {
-  it('offers cancel for every active state, including probing', () => {
-    for (const status of ['queued', 'probing', 'processing'] as const) {
+  it('offers start and remove (not cancel) for ready jobs', () => {
+    const actions = jobActions(job({ status: 'ready' }))
+    expect(actions.canStart).toBe(true)
+    expect(actions.canRemove).toBe(true)
+    expect(actions.canCancel).toBe(false)
+    expect(actions.canRetry).toBe(false)
+    expect(actions.canCompare).toBe(false)
+  })
+
+  it('offers cancel for every active state, including importing and probing', () => {
+    for (const status of ['importing', 'queued', 'probing', 'processing'] as const) {
       const actions = jobActions(job({ status }))
+      expect(actions.canStart, status).toBe(false)
       expect(actions.canCancel, status).toBe(true)
       expect(actions.canRemove, status).toBe(false)
       expect(actions.canRetry, status).toBe(false)
@@ -78,6 +88,8 @@ describe('jobActions — per status matrix', () => {
 describe('STATUS_LABEL_KEYS', () => {
   it('covers every job status exactly once', () => {
     const statuses: Job['status'][] = [
+      'importing',
+      'ready',
       'queued',
       'probing',
       'processing',

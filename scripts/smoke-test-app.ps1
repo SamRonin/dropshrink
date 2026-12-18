@@ -47,6 +47,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "ffmpeg failed generating sample.png" }
 
     Write-Host "-> Launching installed DropShrink executable: $AppBinary"
+    $env:DROPSHRINK_SMOKE_AUTOSTART = "1"
     $proc = Start-Process -PassThru -FilePath $AppBinary `
         -ArgumentList @("`"$VideoIn`"", "`"$ImageIn`"") `
         -RedirectStandardOutput $OutLog `

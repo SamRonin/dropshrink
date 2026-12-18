@@ -2,21 +2,42 @@
 #
 # patch-android-project.sh — patches the generated Tauri Android project
 # (src-tauri/gen/android) after `npx tauri android init` so that:
-#   1. `useLegacyPackaging = true` is configured inside the `android { ... }`
-#      block in `app/build.gradle.kts` (extracts `libffmpeg.so` & `libffprobe.so`
-#      to `nativeLibraryDir` with execute permission on Android 10+).
-#   2. `MainActivity.kt` exports `DROPSHRINK_NATIVE_LIB_DIR` to Rust via
-#      `Os.setenv` in `onCreate` before `super.onCreate` boots the Rust runtime.
+#   1. `npx tauri icon assets/icon-manifest.json` overwrites Tauri's default
+#      template mipmap-* launcher icons with DropShrink's adaptive & legacy icons.
+#   2. `useLegacyPackaging = true` is set in `app/build.gradle.kts` (extracts
+#      `libffmpeg.so` & `libffprobe.so` to `nativeLibraryDir` with +x).
+#   3. `AndroidManifest.xml` sets `android:launchMode="singleTask"` and adds
+#      `<intent-filter>` blocks for `ACTION_VIEW`, `ACTION_SEND`, and
+#      `ACTION_SEND_MULTIPLE` (`video/*` & `image/*`) so "Open with" and Share
+#      sheet work on Android.
+#   4. `MainActivity.kt` exports `DROPSHRINK_NATIVE_LIB_DIR`, locks WebView zoom
+#      & overscroll, wires Android Back button to close open modals, and
+#      forwards incoming `ACTION_VIEW`/`ACTION_SEND` URIs + metadata into
+#      `cacheDir/pending_intents.json` for Rust/UI consumption.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
-GRADLE="$REPO_ROOT/src-tauri/gen/android/app/build.gradle.kts"
+ANDROID_DIR="$REPO_ROOT/src-tauri/gen/android"
+GRADLE="$ANDROID_DIR/app/build.gradle.kts"
+MANIFEST="$ANDROID_DIR/app/src/main/AndroidManifest.xml"
 
 if [[ ! -f "$GRADLE" ]]; then
   echo "ERROR: $GRADLE not found — did npx tauri android init succeed?" >&2
   exit 1
 fi
 
+# 1. Regenerate Android adaptive/legacy launcher icons after `tauri android init`
+if [[ -f "$REPO_ROOT/assets/icon-manifest.json" ]]; then
+  (cd "$REPO_ROOT" && npx tauri icon assets/icon-manifest.json)
+  echo "✓ Regenerated Android launcher icons from assets/icon-manifest.json"
+fi
+
+# Verify launcher icons exist
+for DENSITY in hdpi mdpi xhdpi xxhdpi xxxhdpi; do
+  test -f "$ANDROID_DIR/app/src/main/res/mipmap-$DENSITY/ic_launcher.png"
+done
+
+# 2. Configure useLegacyPackaging = true inside android { ... }
 if ! grep -q "useLegacyPackaging" "$GRADLE"; then
   python3 - "$GRADLE" << 'PYEOF'
 import sys, pathlib
@@ -43,68 +64,254 @@ PYEOF
   echo "✓ Patched $GRADLE (useLegacyPackaging = true inside android block)"
 fi
 
-MAIN_KT="$(find "$REPO_ROOT/src-tauri/gen/android/app/src/main/java" -name "MainActivity.kt" | head -n1)"
-if [[ -z "$MAIN_KT" || ! -f "$MAIN_KT" ]]; then
-  echo "ERROR: MainActivity.kt not found under src-tauri/gen/android/app/src/main/java" >&2
-  exit 1
-fi
-
-if ! grep -q "DROPSHRINK_NATIVE_LIB_DIR" "$MAIN_KT"; then
-  python3 - "$MAIN_KT" << 'PYEOF'
+# 3. Patch AndroidManifest.xml with singleTask + VIEW/SEND/SEND_MULTIPLE intent filters
+if [[ -f "$MANIFEST" ]] && ! grep -q "android.intent.action.SEND" "$MANIFEST"; then
+  python3 - "$MANIFEST" << 'PYEOF'
 import re, sys, pathlib
 
 p = pathlib.Path(sys.argv[1])
 src = p.read_text()
 
-lines = src.splitlines()
-out = []
-imports_inserted = False
-for line in lines:
-    out.append(line)
-    if not imports_inserted and line.startswith("package "):
-        if "import android.os.Bundle" not in src:
-            out.append("import android.os.Bundle")
-        if "import android.system.Os" not in src:
-            out.append("import android.system.Os")
-        imports_inserted = True
-
-src = "\n".join(out) + "\n"
-
-on_create_method = """  override fun onCreate(savedInstanceState: Bundle?) {
-    Os.setenv("DROPSHRINK_NATIVE_LIB_DIR", applicationInfo.nativeLibraryDir, true)
-    super.onCreate(savedInstanceState)
-  }"""
-
-if "override fun onCreate" in src:
+# Ensure singleTask launchMode on MainActivity so onNewIntent receives subsequent files
+if 'android:launchMode=' not in src:
     src = re.sub(
-        r"(override\s+fun\s+onCreate\s*\([^)]*\)\s*\{)",
-        r'\1\n    Os.setenv("DROPSHRINK_NATIVE_LIB_DIR", applicationInfo.nativeLibraryDir, true)',
+        r'(<activity\b[^>]*android:name="[^"]*MainActivity")',
+        r'\1\n            android:launchMode="singleTask"',
         src,
         count=1,
     )
-else:
-    # Handle either `class MainActivity : TauriActivity() { ... }` or `class MainActivity : TauriActivity()`
-    if re.search(r"class\s+MainActivity\s*:\s*TauriActivity\(\)\s*\{", src):
-        src = re.sub(
-            r"(class\s+MainActivity\s*:\s*TauriActivity\(\)\s*\{)",
-            r"\1\n" + on_create_method,
-            src,
-            count=1,
-        )
-    elif re.search(r"class\s+MainActivity\s*:\s*TauriActivity\(\)", src):
-        src = re.sub(
-            r"(class\s+MainActivity\s*:\s*TauriActivity\(\))",
-            r"\1 {\n" + on_create_method + "\n}",
-            src,
-            count=1,
-        )
-    else:
-        raise SystemExit(f"Unexpected MainActivity declaration in {p}:\n{src}")
 
+intent_filters = """
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="image/*" />
+            </intent-filter>"""
+
+# Insert before closing </activity> of MainActivity
+src = src.replace("</activity>", intent_filters + "\n        </activity>", 1)
 p.write_text(src)
 PYEOF
-  echo "✓ Patched $MAIN_KT (DROPSHRINK_NATIVE_LIB_DIR)"
+  echo "✓ Patched $MANIFEST (singleTask + VIEW/SEND/SEND_MULTIPLE intent filters)"
 fi
 
-echo "--- Patched MainActivity.kt ---"
-cat "$MAIN_KT"
+# 4. Patch MainActivity.kt with native WebView settings, Back handling, and Intent URI forwarding
+MAIN_KT="$(find "$ANDROID_DIR/app/src/main/java" -name "MainActivity.kt" | head -n1)"
+if [[ -z "$MAIN_KT" || ! -f "$MAIN_KT" ]]; then
+  echo "ERROR: MainActivity.kt not found under src-tauri/gen/android/app/src/main/java" >&2
+  exit 1
+fi
+
+PKG_LINE="$(grep -m1 '^package ' "$MAIN_KT")"
+
+cat > "$MAIN_KT" << EOF
+$PKG_LINE
+
+import android.content.Intent
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.OpenableColumns
+import android.system.Os
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
+import androidx.core.view.WindowCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+class MainActivity : TauriActivity() {
+  private var cachedWebView: WebView? = null
+
+  override fun onCreate(savedInstanceState: Bundle?) {
+    Os.setenv("DROPSHRINK_NATIVE_LIB_DIR", applicationInfo.nativeLibraryDir, true)
+    super.onCreate(savedInstanceState)
+
+    // Match system bars to DropShrink's dark surface
+    window.statusBarColor = Color.parseColor("#09090B")
+    window.navigationBarColor = Color.parseColor("#09090B")
+    WindowCompat.getInsetsController(window, window.decorView).apply {
+      isAppearanceLightStatusBars = false
+      isAppearanceLightNavigationBars = false
+    }
+
+    // Route Android Back gesture/button to close open modals before exiting
+    onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+      override fun handleOnBackPressed() {
+        val wv = findWebView(window.decorView)
+        if (wv != null) {
+          wv.evaluateJavascript(
+            "(function(){var d=document.querySelector('[role=\"dialog\"]');if(d){window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));return 'handled';}return 'exit';})()"
+          ) { result ->
+            if (result != "\"handled\"") {
+              isEnabled = false
+              onBackPressedDispatcher.onBackPressed()
+              isEnabled = true
+            }
+          }
+        } else {
+          isEnabled = false
+          onBackPressedDispatcher.onBackPressed()
+          isEnabled = true
+        }
+      }
+    })
+
+    window.decorView.post { configureWebView() }
+    handleIncomingIntent(intent)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    handleIncomingIntent(intent)
+  }
+
+  private fun findWebView(root: View?): WebView? {
+    cachedWebView?.let { return it }
+    if (root is WebView) {
+      cachedWebView = root
+      return root
+    }
+    if (root is ViewGroup) {
+      for (i in 0 until root.childCount) {
+        val found = findWebView(root.getChildAt(i))
+        if (found != null) return found
+      }
+    }
+    return null
+  }
+
+  private fun configureWebView() {
+    val wv = findWebView(window.decorView) ?: return
+    wv.settings.apply {
+      setSupportZoom(false)
+      builtInZoomControls = false
+      displayZoomControls = false
+      textZoom = 100
+    }
+    wv.overScrollMode = View.OVER_SCROLL_NEVER
+    wv.isVerticalScrollBarEnabled = false
+    wv.isHorizontalScrollBarEnabled = false
+    wv.isLongClickable = false
+    wv.setOnLongClickListener { true }
+  }
+
+  private fun handleIncomingIntent(intent: Intent?) {
+    if (intent == null) return
+    val action = intent.action ?: return
+    val uris = mutableListOf<Uri>()
+
+    when (action) {
+      Intent.ACTION_VIEW -> {
+        intent.data?.let { uris.add(it) }
+      }
+      Intent.ACTION_SEND -> {
+        val stream = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+          @Suppress("DEPRECATION")
+          intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+        if (stream != null) {
+          uris.add(stream)
+        } else {
+          intent.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) {
+              clip.getItemAt(i).uri?.let { uris.add(it) }
+            }
+          }
+        }
+      }
+      Intent.ACTION_SEND_MULTIPLE -> {
+        val streams = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+          @Suppress("DEPRECATION")
+          intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+        }
+        if (streams != null) {
+          uris.addAll(streams)
+        } else {
+          intent.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) {
+              clip.getItemAt(i).uri?.let { uris.add(it) }
+            }
+          }
+        }
+      }
+    }
+
+    if (uris.isEmpty()) return
+
+    val entries = JSONArray()
+    for (uri in uris) {
+      val obj = JSONObject()
+      obj.put("uri", uri.toString())
+      try {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+          if (cursor.moveToFirst()) {
+            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+              obj.put("displayName", cursor.getString(nameIdx))
+            }
+            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+            if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+              obj.put("size", cursor.getLong(sizeIdx))
+            }
+          }
+        }
+      } catch (_: Exception) {
+      }
+      entries.put(obj)
+    }
+
+    try {
+      val pendingFile = File(cacheDir, "pending_intents.json")
+      val existing = if (pendingFile.exists()) {
+        try {
+          JSONArray(pendingFile.readText())
+        } catch (_: Exception) {
+          JSONArray()
+        }
+      } else {
+        JSONArray()
+      }
+      for (i in 0 until entries.length()) {
+        existing.put(entries.getJSONObject(i))
+      }
+      pendingFile.writeText(existing.toString())
+    } catch (_: Exception) {
+    }
+
+    window.decorView.post {
+      findWebView(window.decorView)?.evaluateJavascript(
+        "window.dispatchEvent(new CustomEvent('dropshrink:android-intent'));",
+        null
+      )
+    }
+  }
+}
+EOF
+
+echo "✓ Patched $MAIN_KT (native WebView lock, Back handler, and VIEW/SEND intent forwarding)"

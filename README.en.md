@@ -1,8 +1,6 @@
 <p align="center">
-  <img src="assets/icon.png" alt="DropShrink" width="128" />
+  <img src="assets/logo-full.svg" alt="DropShrink" width="240" />
 </p>
-
-<h1 align="center">DropShrink</h1>
 
 <p align="center">
   <strong>Fast, offline video &amp; image compressor</strong><br />
@@ -10,10 +8,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SamRonin/dropshrink/actions/workflows/build.yml"><img src="https://github.com/SamRonin/dropshrink/actions/workflows/build.yml/badge.svg" alt="Build &amp; Release" /></a>
+  <a href="https://github.com/SamRonin/dropshrink/actions/workflows/ci.yml"><img src="https://github.com/SamRonin/dropshrink/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/SamRonin/dropshrink/releases"><img src="https://img.shields.io/github/v/release/SamRonin/dropshrink" alt="Release" /></a>
   <a href="https://github.com/SamRonin/dropshrink/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-2dd4bf" alt="License: MIT" /></a>
-  <img src="https://img.shields.io/badge/Windows%20%7C%20macOS%20%7C%20Linux-2dd4bf" alt="Windows | macOS | Linux" />
+  <img src="https://img.shields.io/badge/Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-2dd4bf" alt="Windows | macOS | Linux | Android" />
   <img src="https://img.shields.io/badge/Tauri-v2-24C8DB" alt="Tauri v2" />
 </p>
 
@@ -23,7 +21,7 @@
 
 ## 📦 Introduction
 
-**DropShrink** is a lightweight desktop app for **Windows, macOS and Linux** that turns video & image compression into a simple drag-and-drop. Its processing engine is **FFmpeg**, running entirely on your machine — your files never leave your computer.
+**DropShrink** is a lightweight desktop & mobile app for **Windows, macOS, Linux, and Android** that turns video & image compression into a simple drag-and-drop or file pick. Its processing engine is **FFmpeg**, running entirely on your device — your files never leave your computer or phone.
 
 Drop a large file into the window, pick a preset (e.g. "Telegram"), and collect the slimmed-down output moments later — with a live progress bar, an ETA, and per-file cancel/retry controls.
 
@@ -115,6 +113,7 @@ Grab the latest version from the [Releases page](https://github.com/SamRonin/dro
 | 🍎 macOS (Apple Silicon) | DMG |
 | 🍎 macOS (Intel) | DMG |
 | 🐧 Linux | AppImage / DEB |
+| 🤖 Android | APK (`arm64-v8a`) |
 
 The AppImage carries update information: tools such as [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) or AppManager can find newer releases on the Releases page and download only the changes.
 
@@ -148,9 +147,9 @@ Then restart the app once.
 
 ## 💡 Usage
 
-1. Drag video or image files into the window (or press `Ctrl/Cmd+O`).
-2. Pick a preset — "Telegram", "Web" or "Extreme".
-3. Watch each file's progress; you can cancel mid-encode, retry failed files, or reveal outputs in your file manager.
+1. Drag video or image files into the window (or press `Ctrl/Cmd+O`, tap to browse on mobile, or use Android's "Open with" / Share menu).
+2. Files appear in the queue right away; pick a preset — "Telegram", "Web" or "Extreme" — and click **Start** (or **Start all**).
+3. Watch each file's progress; you can cancel mid-encode, retry failed files, or save/reveal outputs.
 4. Outputs are saved as `ds-<original-name>` next to the source file (or in your chosen output folder).
 
 Common formats are supported: MP4, MKV, MOV, WebM for video; JPG, PNG, WebP for images.
@@ -236,6 +235,7 @@ dropshrink/
 ## 🗺 Roadmap
 
 - [x] Light theme
+- [x] Android app (APK)
 - [ ] More languages
 - [ ] Audio preset
 - [ ] Preset customization UI

@@ -63,19 +63,23 @@ pub struct JobControl {
     /// `start_jobs`/`retry_job` against spawning a second worker for the same
     /// attempt; reset when a new generation starts.
     pub started: bool,
+    /// `true` if the user clicked Start while an Android `content://` import
+    /// was still streaming; the import task will auto-start the worker once done.
+    pub auto_start_after_import: bool,
 }
 
 impl JobControl {
     pub fn new(spec: JobSpec) -> Self {
         Self {
             spec,
-            status: JobStatus::Queued,
+            status: JobStatus::Ready,
             cancel: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(Notify::new()),
             kill: None,
             generation: 0,
             worker_done: false,
             started: false,
+            auto_start_after_import: false,
         }
     }
 
@@ -86,11 +90,11 @@ impl JobControl {
     }
 
     /// The attempt really ended: terminal status **and** the worker exited
-    /// after stopping its process and finishing cleanup. Only this clears a
-    /// job for retry/removal — a bare terminal status is not enough (a
-    /// canceled encode may still be shutting down).
+    /// after stopping its process and finishing cleanup, OR the job is still
+    /// unstarted in `Ready` state. Only this clears a job for removal.
     pub fn is_fully_finished(&self) -> bool {
-        self.status.is_terminal() && self.worker_done
+        (self.status == JobStatus::Ready && !self.started)
+            || (self.status.is_terminal() && self.worker_done)
     }
 }
 
@@ -128,6 +132,9 @@ impl SlotState {
 /// mutability; std mutex guards must never be held across `.await` points.
 pub struct AppState {
     pub ffmpeg: RwLock<Option<FfmpegStatus>>,
+    /// Serializes FFmpeg detection so concurrent callers never probe GPU
+    /// encoders twice in parallel.
+    pub detect_lock: tokio::sync::Mutex<()>,
     pub settings: Mutex<Settings>,
     /// Serializes the entire `update_settings` transaction (disk write +
     /// in-memory settings and slot update) so concurrent calls cannot diverge.
@@ -137,6 +144,8 @@ pub struct AppState {
     pub settings_path: Option<PathBuf>,
     /// Files received from the OS before the frontend drained them.
     pub pending_open: Mutex<Vec<String>>,
+    /// Optional `(displayName, size)` metadata from Android `Intent`s keyed by URI.
+    pub pending_intent_meta: Mutex<HashMap<String, (Option<String>, Option<u64>)>>,
 }
 
 impl AppState {
@@ -144,12 +153,14 @@ impl AppState {
         let max = settings.max_concurrent;
         Self {
             ffmpeg: RwLock::new(None),
+            detect_lock: tokio::sync::Mutex::new(()),
             settings: Mutex::new(settings),
             settings_update_lock: Mutex::new(()),
             slot: Mutex::new(SlotState::new(max)),
             jobs: Mutex::new(HashMap::new()),
             settings_path: None,
             pending_open: Mutex::new(Vec::new()),
+            pending_intent_meta: Mutex::new(HashMap::new()),
         }
     }
 

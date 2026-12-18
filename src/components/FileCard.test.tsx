@@ -27,6 +27,7 @@ vi.mock('framer-motion', () => {
 
 vi.mock('../lib/tauri', () => ({
   api: {
+    startJobs: vi.fn().mockResolvedValue(undefined),
     cancelJob: vi.fn().mockResolvedValue(undefined),
     retryJob: vi.fn().mockResolvedValue(null),
     removeJob: vi.fn().mockResolvedValue(undefined),
@@ -69,6 +70,7 @@ function renderCard(current: Job) {
   )
 }
 
+const startBtn = () => screen.queryByRole('button', { name: 'Start' })
 const cancelBtn = () => screen.queryByRole('button', { name: 'Cancel job' })
 const retryBtn = () => screen.queryByRole('button', { name: 'Retry' })
 const removeBtn = () => screen.queryByRole('button', { name: 'Remove from list' })
@@ -79,6 +81,14 @@ beforeEach(() => {
 })
 
 describe('FileCard — action visibility per status', () => {
+  it('shows start and remove for a ready job', () => {
+    renderCard(job({ status: 'ready' }))
+    expect(startBtn()).not.toBeNull()
+    expect(removeBtn()).not.toBeNull()
+    expect(cancelBtn()).toBeNull()
+    expect(screen.getByText('Ready')).not.toBeNull()
+  })
+
   it('shows a cancel button while probing (cancel during probing is supported)', () => {
     renderCard(job({ status: 'probing' }))
     expect(cancelBtn()).not.toBeNull()

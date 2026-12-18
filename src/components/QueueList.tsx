@@ -1,11 +1,13 @@
-import { AnimatePresence, motion } from 'framer-motion'
-import { Trash2 } from 'lucide-react'
+import { AnimatePresence } from 'framer-motion'
+import { Play, Trash2 } from 'lucide-react'
 
 import { FileCard } from './FileCard'
 import { api } from '../lib/tauri'
+import { hapticTap } from '../lib/haptics'
+import { translateBackendError } from '../lib/jobActions'
 import { formatNumber } from '../lib/format'
 import { useI18n } from '../i18n'
-import { finishedJobCount, useAppStore } from '../store/useAppStore'
+import { finishedJobCount, readyJobCount, useAppStore } from '../store/useAppStore'
 
 export function QueueList() {
   const { t, lang } = useI18n()
@@ -13,6 +15,17 @@ export function QueueList() {
   const clearFinished = useAppStore((s) => s.clearFinished)
   const toast = useAppStore((s) => s.toast)
   const finished = finishedJobCount(jobs)
+  const ready = readyJobCount(jobs)
+
+  const onStartAll = () => {
+    const readyIds = jobs.filter((j) => j.status === 'ready').map((j) => j.id)
+    if (readyIds.length === 0) return
+    hapticTap()
+    api
+      .startJobs(readyIds)
+      .then(() => toast('success', t('toast.started')))
+      .catch((err: unknown) => toast('error', translateBackendError(String(err), t)))
+  }
 
   const onClearFinished = () => {
     // Purge the backend registry first, then drop the cards. Keeps the
@@ -35,25 +48,37 @@ export function QueueList() {
             {t('queue.count', { count: formatNumber(jobs.length, lang) })}
           </span>
         </div>
-        {finished > 0 && (
-          <button
-            type="button"
-            onClick={onClearFinished}
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2 text-xs text-zinc-400 transition-colors hover:text-rose-300"
-          >
-            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-            {t('queue.clear')}
-          </button>
-        )}
+        <div className="flex items-center gap-2">
+          {ready > 0 && (
+            <button
+              type="button"
+              onClick={onStartAll}
+              className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-accent-500 px-3 text-xs font-semibold text-zinc-950 transition-transform hover:bg-accent-400 active:scale-95"
+            >
+              <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+              {t('queue.startAll')}
+            </button>
+          )}
+          {finished > 0 && (
+            <button
+              type="button"
+              onClick={onClearFinished}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2 text-xs text-zinc-400 transition-colors hover:text-rose-300"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              {t('queue.clear')}
+            </button>
+          )}
+        </div>
       </div>
 
-      <motion.ul layout className="flex flex-col gap-3">
+      <ul className="flex flex-col gap-3">
         <AnimatePresence mode="popLayout" initial={false}>
           {jobs.map((job) => (
             <FileCard key={job.id} job={job} />
           ))}
         </AnimatePresence>
-      </motion.ul>
+      </ul>
     </section>
   )
 }

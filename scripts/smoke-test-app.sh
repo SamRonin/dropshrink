@@ -54,6 +54,7 @@ echo "→ Generating real test media with $FFMPEG_BIN…"
 
 echo "→ Launching packaged DropShrink binary: $APP_BIN"
 if [[ "$(uname -s)" == "Linux" ]]; then
+  DROPSHRINK_SMOKE_AUTOSTART=1 \
   XDG_CONFIG_HOME="$SMOKE_DIR/config" \
   XDG_CACHE_HOME="$SMOKE_DIR/cache" \
   WEBKIT_DISABLE_COMPOSITING_MODE=1 \
@@ -64,7 +65,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     "$APP_BIN" "$VIDEO_IN" "$IMAGE_IN" >"$APP_LOG" 2>&1 &
   APP_PID=$!
 else
-  "$APP_BIN" "$VIDEO_IN" "$IMAGE_IN" >"$APP_LOG" 2>&1 &
+  DROPSHRINK_SMOKE_AUTOSTART=1 "$APP_BIN" "$VIDEO_IN" "$IMAGE_IN" >"$APP_LOG" 2>&1 &
   APP_PID=$!
 fi
 

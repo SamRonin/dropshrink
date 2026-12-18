@@ -8,6 +8,8 @@ export type Preset = 'telegram' | 'web' | 'extreme'
 export type JobKind = 'video' | 'image'
 
 export type JobStatus =
+  | 'importing'
+  | 'ready'
   | 'queued'
   | 'probing'
   | 'processing'
@@ -50,6 +52,7 @@ export interface JobUpdate {
   etaSecs?: number | null
   fps?: number | null
   kbps?: number | null
+  inputSize?: number
   outputPath?: string | null
   outputSize?: number | null
   warning?: string | null

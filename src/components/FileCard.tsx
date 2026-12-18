@@ -1,4 +1,4 @@
-import { forwardRef } from 'react'
+import { forwardRef, memo } from 'react'
 import { save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { motion } from 'framer-motion'
 import {
@@ -13,6 +13,7 @@ import {
   FolderOpen,
   Image as ImageIcon,
   Loader2,
+  Play,
   RotateCcw,
   X,
 } from 'lucide-react'
@@ -20,6 +21,7 @@ import type { LucideIcon } from 'lucide-react'
 
 import type { Job, JobStatus } from '../types'
 import { api, fileExtension, isMobilePlatform } from '../lib/tauri'
+import { hapticTap } from '../lib/haptics'
 import { STATUS_LABEL_KEYS, jobActions, translateBackendError } from '../lib/jobActions'
 import {
   formatBytes,
@@ -42,6 +44,8 @@ interface StatusVisual {
 }
 
 const PILL_CLASSES: Record<JobStatus, string> = {
+  importing: 'bg-accent-400/10 text-accent-300',
+  ready: 'bg-emerald-400/10 text-emerald-300',
   queued: 'bg-overlay/5 text-zinc-400',
   probing: 'bg-overlay/5 text-zinc-400',
   processing: 'bg-accent-400/10 text-accent-300',
@@ -53,6 +57,10 @@ const PILL_CLASSES: Record<JobStatus, string> = {
 
 function statusVisual(status: Job['status'], t: (key: string) => string): StatusVisual {
   switch (status) {
+    case 'importing':
+      return { icon: Loader2, label: t(STATUS_LABEL_KEYS.importing), spin: true }
+    case 'ready':
+      return { icon: Clock, label: t(STATUS_LABEL_KEYS.ready), spin: false }
     case 'queued':
       return { icon: Clock, label: t(STATUS_LABEL_KEYS.queued), spin: false }
     case 'probing':
@@ -72,10 +80,8 @@ function statusVisual(status: Job['status'], t: (key: string) => string): Status
 
 const clampPercent = (value: number): number => Math.max(0, Math.min(100, value))
 
-export const FileCard = forwardRef<HTMLLIElement, FileCardProps>(function FileCard(
-  { job },
-  ref,
-) {
+export const FileCard = memo(
+  forwardRef<HTMLLIElement, FileCardProps>(function FileCard({ job }, ref) {
   const { t, lang } = useI18n()
   const resetJob = useAppStore((s) => s.resetJob)
   const removeJob = useAppStore((s) => s.removeJob)
@@ -86,13 +92,23 @@ export const FileCard = forwardRef<HTMLLIElement, FileCardProps>(function FileCa
   const StatusIcon = visual.icon
   const percentSuffix = lang === 'fa' ? '٪' : '%'
 
-  const { canCancel, canReveal, canCompare, canRetry, canRemove } = jobActions(job)
+  const { canStart, canCancel, canReveal, canCompare, canRetry, canRemove } =
+    jobActions(job)
 
   const showError = (err: unknown) => {
     toast('error', translateBackendError(String(err), t))
   }
 
+  const onStart = () => {
+    hapticTap()
+    api
+      .startJobs([job.id])
+      .then(() => toast('success', t('toast.started')))
+      .catch(showError)
+  }
+
   const onCancel = () => {
+    hapticTap()
     api.cancelJob(job.id).catch(showError)
   }
 
@@ -147,12 +163,11 @@ export const FileCard = forwardRef<HTMLLIElement, FileCardProps>(function FileCa
   return (
     <motion.li
       ref={ref}
-      layout
       initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, scale: 0.97 }}
-      transition={{ duration: 0.18, ease: 'easeOut' }}
-      className="list-none"
+      transition={{ duration: 0.16, ease: 'easeOut' }}
+      className="list-none will-change-transform"
     >
       <div className="panel p-4">
         {/* Row 1 — identity */}
@@ -214,15 +229,16 @@ export const FileCard = forwardRef<HTMLLIElement, FileCardProps>(function FileCa
           </span>
         </div>
 
-        {job.status === 'processing' && (
+        {(job.status === 'processing' || job.status === 'importing') && (
           <>
-            <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-overlay/[0.06]">
+            <div
+              dir="ltr"
+              className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-overlay/[0.06]"
+            >
               {job.progress != null ? (
-                <motion.div
-                  className="h-full rounded-full bg-gradient-to-r from-accent-400 to-emerald-400"
-                  initial={false}
-                  animate={{ width: `${clampPercent(job.progress)}%` }}
-                  transition={{ duration: 0.3, ease: 'easeOut' }}
+                <div
+                  className="h-full w-full origin-left rounded-full bg-gradient-to-r from-accent-400 to-emerald-400 transition-transform duration-200 ease-out will-change-transform"
+                  style={{ transform: `scaleX(${clampPercent(job.progress) / 100})` }}
                 />
               ) : (
                 <div className="h-full w-full overflow-hidden rounded-full">
@@ -281,7 +297,18 @@ export const FileCard = forwardRef<HTMLLIElement, FileCardProps>(function FileCa
         )}
 
         {/* Row 3 — actions */}
-        <div className="mt-3 flex items-center justify-end gap-1 border-t border-overlay/[0.04] pt-2.5">
+        <div className="mt-3 flex items-center justify-end gap-1.5 border-t border-overlay/[0.04] pt-2.5">
+          {canStart && (
+            <button
+              type="button"
+              className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-accent-500 px-3.5 text-xs font-semibold text-zinc-950 transition-transform hover:bg-accent-400 active:scale-95"
+              aria-label={t('card.start')}
+              onClick={onStart}
+            >
+              <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+              {t('card.start')}
+            </button>
+          )}
           {canCancel && (
             <button
               type="button"
@@ -341,4 +368,5 @@ export const FileCard = forwardRef<HTMLLIElement, FileCardProps>(function FileCa
       </div>
     </motion.li>
   )
-})
+  }),
+)
