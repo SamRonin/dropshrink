@@ -4,7 +4,7 @@ import { AnimatePresence, motion } from 'framer-motion'
 import { FolderOpen, Zap } from 'lucide-react'
 
 import type { AppSettings, ThemeMode, WebCodec } from '../types'
-import { api } from '../lib/tauri'
+import { api, isMobilePlatform } from '../lib/tauri'
 import { translateBackendError } from '../lib/jobActions'
 import { formatNumber } from '../lib/format'
 import { useI18n } from '../i18n'
@@ -45,6 +45,7 @@ export function SettingsDialog() {
 
   const [draft, setDraft] = useState<AppSettings | null>(null)
   const panelRef = useRef<HTMLDivElement>(null)
+  const isMobile = isMobilePlatform()
 
   // Re-seed the draft from the store every time the dialog opens.
   useEffect(() => {
@@ -139,7 +140,7 @@ export function SettingsDialog() {
             aria-modal="true"
             aria-label={t('settings.title')}
             tabIndex={-1}
-            className="panel flex max-h-[calc(100vh-2rem)] w-full max-w-md flex-col p-6 outline-none"
+            className="panel flex max-h-[calc(100dvh-2rem)] w-full max-w-md flex-col p-5 sm:p-6 outline-none"
             initial={{ opacity: 0, scale: 0.96, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.97, y: 4 }}
@@ -254,31 +255,33 @@ export function SettingsDialog() {
                 </p>
               </div>
 
-              {/* Output directory */}
-              <div>
-                <p className="text-sm font-medium text-zinc-200">
-                  {t('settings.outputDir')}
-                </p>
-                <div className="mt-2 flex items-center gap-2">
-                  <p
-                    dir="ltr"
-                    className="min-w-0 flex-1 truncate rounded-lg bg-ink-900 px-3 py-2 font-mono text-xs text-zinc-400"
-                  >
-                    {draft.outputDir ?? t('settings.outputDirAuto')}
+              {/* Output directory (desktop only — Android saves per file via native system dialog) */}
+              {!isMobile && (
+                <div>
+                  <p className="text-sm font-medium text-zinc-200">
+                    {t('settings.outputDir')}
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => void pickOutputDir()}
-                    className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-overlay/5 px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-overlay/10"
-                  >
-                    <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                    {t('settings.outputDirPick')}
-                  </button>
+                  <div className="mt-2 flex items-center gap-2">
+                    <p
+                      dir="ltr"
+                      className="min-w-0 flex-1 truncate rounded-lg bg-ink-900 px-3 py-2 font-mono text-xs text-zinc-400"
+                    >
+                      {draft.outputDir ?? t('settings.outputDirAuto')}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void pickOutputDir()}
+                      className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-overlay/5 px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-overlay/10"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                      {t('settings.outputDirPick')}
+                    </button>
+                  </div>
+                  <p className="mt-1.5 text-xs text-zinc-500">
+                    {t('settings.outputDirHint')}
+                  </p>
                 </div>
-                <p className="mt-1.5 text-xs text-zinc-500">
-                  {t('settings.outputDirHint')}
-                </p>
-              </div>
+              )}
 
               {/* Strip metadata switch */}
               <div className="flex items-center justify-between gap-4">
@@ -360,31 +363,33 @@ export function SettingsDialog() {
                 </button>
               </div>
 
-              {/* Custom FFmpeg folder */}
-              <div>
-                <p className="text-sm font-medium text-zinc-200">
-                  {t('settings.ffmpegDir')}
-                </p>
-                <div className="mt-2 flex items-center gap-2">
-                  <p
-                    dir="ltr"
-                    className="min-w-0 flex-1 truncate rounded-lg bg-ink-900 px-3 py-2 font-mono text-xs text-zinc-400"
-                  >
-                    {draft.ffmpegDir ?? t('settings.ffmpegDirAuto')}
+              {/* Custom FFmpeg folder (desktop only — Android always uses bundled native FFmpeg) */}
+              {!isMobile && (
+                <div>
+                  <p className="text-sm font-medium text-zinc-200">
+                    {t('settings.ffmpegDir')}
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => void pickFfmpegDir()}
-                    className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-overlay/5 px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-overlay/10"
-                  >
-                    <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                    {t('settings.outputDirPick')}
-                  </button>
+                  <div className="mt-2 flex items-center gap-2">
+                    <p
+                      dir="ltr"
+                      className="min-w-0 flex-1 truncate rounded-lg bg-ink-900 px-3 py-2 font-mono text-xs text-zinc-400"
+                    >
+                      {draft.ffmpegDir ?? t('settings.ffmpegDirAuto')}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void pickFfmpegDir()}
+                      className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-overlay/5 px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-overlay/10"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                      {t('settings.outputDirPick')}
+                    </button>
+                  </div>
+                  <p className="mt-1.5 text-xs text-zinc-500">
+                    {t('settings.ffmpegDirHint')}
+                  </p>
                 </div>
-                <p className="mt-1.5 text-xs text-zinc-500">
-                  {t('settings.ffmpegDirHint')}
-                </p>
-              </div>
+              )}
             </div>
 
             {/* Footer */}

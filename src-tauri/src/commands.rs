@@ -177,7 +177,176 @@ pub(crate) fn validate_input(path: &str) -> Result<JobKind, String> {
     Ok(kind)
 }
 
-/// Enqueue a batch of files. The batch is all-or-nothing:
+/// Percent-decode a URL segment (e.g. `video%3A1000012345` → `video:1000012345`
+/// or `primary%3ADCIM%2FCamera%2FVID_01.mp4` → `primary:DCIM/Camera/VID_01.mp4`)
+/// so filenames and extensions embedded inside Android `content://` document IDs
+/// can be extracted cleanly.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(any(target_os = "android", test))]
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Sniff a supported media extension from the leading magic bytes of a file.
+/// Android `content://` URIs from Gallery / MediaDocumentsProvider / Downloads
+/// (e.g. `content://com.android.providers.media.documents/document/video%3A42`
+/// or `content://media/external/images/media/9876`) carry no file extension in
+/// the URI string itself, so inspecting the file header ensures valid photos
+/// and videos are never rejected as `unsupported_file`.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn sniff_media_extension(header: &[u8]) -> Option<&'static str> {
+    // JPEG: FF D8 FF
+    if header.len() >= 3 && header.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("jpg");
+    }
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if header.len() >= 8 && header.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("png");
+    }
+    // GIF: GIF87a / GIF89a
+    if header.len() >= 6 && (header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a")) {
+        return Some("gif");
+    }
+    // RIFF containers: WEBP or AVI
+    if header.len() >= 12 && header.starts_with(b"RIFF") {
+        if &header[8..12] == b"WEBP" {
+            return Some("webp");
+        }
+        if &header[8..12] == b"AVI " {
+            return Some("avi");
+        }
+    }
+    // TIFF: II*\0 (little-endian) or MM\0* (big-endian)
+    if header.len() >= 4 && (header.starts_with(b"II*\0") || header.starts_with(b"MM\0*")) {
+        return Some("tiff");
+    }
+    // BMP: "BM" with plausible header (>= 26 bytes and reserved fields == 0)
+    if header.len() >= 14 && header.starts_with(b"BM") && header[6..10] == [0, 0, 0, 0] {
+        return Some("bmp");
+    }
+    // ISO Base Media File Format (`ftyp` box at offset 4): MP4, MOV, 3GP, AVIF, M4V
+    if header.len() >= 12 && &header[4..8] == b"ftyp" {
+        let brand = &header[8..12];
+        if brand == b"avif" || brand == b"avis" {
+            return Some("avif");
+        }
+        if brand == b"qt  " {
+            return Some("mov");
+        }
+        if brand.starts_with(b"3gp") || brand.starts_with(b"3g2") {
+            return Some("3gp");
+        }
+        if brand == b"M4V " || brand == b"M4VH" || brand == b"M4VP" {
+            return Some("m4v");
+        }
+        return Some("mp4");
+    }
+    // Matroska / WebM EBML header: 1A 45 DF A3
+    if header.len() >= 4 && header.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        let window = &header[..header.len().min(64)];
+        if window.windows(4).any(|w| w == b"webm") {
+            return Some("webm");
+        }
+        return Some("mkv");
+    }
+    // FLV: "FLV\x01"
+    if header.len() >= 4 && header.starts_with(b"FLV\x01") {
+        return Some("flv");
+    }
+    // ASF / WMV GUID: 30 26 B2 75 8E 66 CF 11 A6 D9 00 AA 00 62 CE 6C
+    if header.len() >= 16
+        && header.starts_with(&[
+            0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+            0xCE, 0x6C,
+        ])
+    {
+        return Some("wmv");
+    }
+    // MPEG Program Stream pack header: 00 00 01 BA
+    if header.len() >= 4 && header.starts_with(&[0x00, 0x00, 0x01, 0xBA]) {
+        return Some("mpg");
+    }
+    // MPEG-TS sync byte (0x47 repeated at 188-byte packet stride)
+    if header.len() >= 189 && header[0] == 0x47 && header[188] == 0x47 {
+        return Some("ts");
+    }
+    None
+}
+
+/// Derive a clean human-facing display filename (with a guaranteed supported
+/// extension when `sniffed_ext` is known) from a raw `content://` URI.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn derive_content_display_name(raw_uri: &str, sniffed_ext: Option<&str>) -> String {
+    let without_query = raw_uri.split(['?', '#']).next().unwrap_or(raw_uri);
+    let decoded = percent_decode(without_query);
+    let leaf = decoded
+        .rsplit(['/', ':'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("media");
+    let sanitized: String = leaf
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim_matches(['.', ' ', '_'])
+        .to_string();
+    let base = if sanitized.is_empty() {
+        "media".to_string()
+    } else {
+        sanitized
+    };
+    if extension_kind(&base).is_some() {
+        return base;
+    }
+    match sniffed_ext {
+        Some(ext) => {
+            // If the leaf is purely numeric (e.g. `content://.../images/media/9876`),
+            // prefix with `image-` or `video-` so the queue card looks natural.
+            if base.chars().all(|c| c.is_ascii_digit()) {
+                let prefix = if IMAGE_EXTS.contains(&ext) {
+                    "image"
+                } else {
+                    "video"
+                };
+                format!("{prefix}-{base}.{ext}")
+            } else {
+                format!("{base}.{ext}")
+            }
+        }
+        None => base,
+    }
+}
+
+/// Enqueue a batch of `(disk_path, optional_display_name)` pairs.
+/// The batch is all-or-nothing:
 ///
 /// 1. **Validation** — every path is checked (`validate_input`) *before* any
 ///    shared state is touched. The first invalid input aborts with an error
@@ -192,19 +361,21 @@ pub(crate) fn validate_input(path: &str) -> Result<JobKind, String> {
 ///
 /// Duplicate paths intentionally enqueue as separate jobs — each gets its own
 /// id and its own uniquely reserved output path.
-pub(crate) fn enqueue_core(
+pub(crate) fn enqueue_named_core(
     state: &AppState,
-    paths: &[String],
+    entries: &[(String, Option<String>)],
     preset: Preset,
 ) -> Result<Vec<Job>, String> {
     // Phase 1: validate everything up front (all-or-nothing).
-    let mut specs: Vec<JobSpec> = Vec::with_capacity(paths.len());
-    for path in paths {
+    let mut specs: Vec<JobSpec> = Vec::with_capacity(entries.len());
+    for (path, custom_name) in entries {
         let kind = validate_input(path)?;
-        let file_name = Path::new(path)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| path.clone());
+        let file_name = custom_name.clone().unwrap_or_else(|| {
+            Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.clone())
+        });
         specs.push(JobSpec {
             id: Uuid::new_v4().to_string(),
             input_path: path.clone(),
@@ -231,12 +402,23 @@ pub(crate) fn enqueue_core(
     Ok(created)
 }
 
+#[cfg(test)]
+pub(crate) fn enqueue_core(
+    state: &AppState,
+    paths: &[String],
+    preset: Preset,
+) -> Result<Vec<Job>, String> {
+    let entries: Vec<(String, Option<String>)> = paths.iter().map(|p| (p.clone(), None)).collect();
+    enqueue_named_core(state, &entries, preset)
+}
+
 #[cfg(target_os = "android")]
-fn resolve_android_input(app: &AppHandle, raw: &str) -> Result<String, String> {
+fn resolve_android_input(app: &AppHandle, raw: &str) -> Result<(String, Option<String>), String> {
+    use std::io::Read;
     use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
 
     if !raw.starts_with("content://") {
-        return Ok(raw.to_string());
+        return Ok((raw.to_string(), None));
     }
     let cache_dir = app
         .path()
@@ -255,25 +437,40 @@ fn resolve_android_input(app: &AppHandle, raw: &str) -> Result<String, String> {
         .open(fp, read_opts)
         .map_err(|e| format!("file_not_readable: {raw} ({e})"))?;
 
-    let safe_name = raw
-        .rsplit('/')
-        .next()
-        .unwrap_or("media")
+    let tmp_dest = cache_dir.join(format!("import-{}.tmp", Uuid::new_v4().simple()));
+    {
+        let mut writer = std::fs::File::create(&tmp_dest)
+            .map_err(|e| format!("file_not_readable: {raw} ({e})"))?;
+        std::io::copy(&mut reader, &mut writer).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_dest);
+            format!("file_not_readable: {raw} ({e})")
+        })?;
+    }
+
+    let mut header = [0u8; 256];
+    let sniffed_ext = std::fs::File::open(&tmp_dest)
+        .ok()
+        .and_then(|mut f| f.read(&mut header).ok().map(|n| &header[..n]))
+        .and_then(sniff_media_extension);
+
+    let display_name = derive_content_display_name(raw, sniffed_ext);
+    let ascii_safe: String = display_name
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
                 c
             } else {
                 '_'
             }
         })
-        .collect::<String>();
-    let dest = cache_dir.join(format!("{}-{safe_name}", Uuid::new_v4().simple()));
-    let mut writer =
-        std::fs::File::create(&dest).map_err(|e| format!("file_not_readable: {raw} ({e})"))?;
-    std::io::copy(&mut reader, &mut writer)
-        .map_err(|e| format!("file_not_readable: {raw} ({e})"))?;
-    Ok(dest.to_string_lossy().to_string())
+        .collect();
+    let final_dest = cache_dir.join(format!("{}-{ascii_safe}", Uuid::new_v4().simple()));
+    std::fs::rename(&tmp_dest, &final_dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_dest);
+        format!("file_not_readable: {raw} ({e})")
+    })?;
+
+    Ok((final_dest.to_string_lossy().to_string(), Some(display_name)))
 }
 
 #[tauri::command]
@@ -291,21 +488,55 @@ pub async fn enqueue_files(
     }
 
     #[cfg(target_os = "android")]
-    let paths: Vec<String> = paths
-        .iter()
-        .map(|p| resolve_android_input(&app, p))
-        .collect::<Result<Vec<_>, _>>()?;
+    let entries: Vec<(String, Option<String>)> = {
+        let mut resolved = Vec::with_capacity(paths.len());
+        for p in &paths {
+            match resolve_android_input(&app, p) {
+                Ok(pair) => resolved.push(pair),
+                Err(err) => {
+                    for (imported, _) in &resolved {
+                        if imported != p {
+                            let _ = std::fs::remove_file(imported);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        resolved
+    };
 
-    let created = enqueue_core(state.inner(), &paths, preset)?;
+    #[cfg(not(target_os = "android"))]
+    let entries: Vec<(String, Option<String>)> = paths.into_iter().map(|p| (p, None)).collect();
+
+    let resolved_paths: Vec<String> = entries.iter().map(|(p, _)| p.clone()).collect();
+    let created = match enqueue_named_core(state.inner(), &entries, preset) {
+        Ok(jobs) => jobs,
+        Err(err) => {
+            #[cfg(target_os = "android")]
+            for (imported, custom) in &entries {
+                if custom.is_some() {
+                    let _ = std::fs::remove_file(imported);
+                }
+            }
+            return Err(err);
+        }
+    };
 
     // The preview/diff UI reads these files through the asset protocol —
     // allow exactly these inputs atomically. If granting scope fails for any
     // file in the batch, both newly granted permissions and the registered
     // jobs are rolled back together.
-    if let Err(err) = allow_asset_batch(&app, &paths) {
+    if let Err(err) = allow_asset_batch(&app, &resolved_paths) {
         let mut jobs = state.jobs.lock().unwrap();
         for job in &created {
             jobs.remove(&job.id);
+        }
+        #[cfg(target_os = "android")]
+        for (imported, custom) in &entries {
+            if custom.is_some() {
+                let _ = std::fs::remove_file(imported);
+            }
         }
         return Err(err);
     }
@@ -1205,6 +1436,94 @@ mod tests {
         let err =
             check_and_allow_preview_file(app.handle(), missing.to_str().unwrap()).unwrap_err();
         assert!(err.starts_with("file_not_found:"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sniff_media_extension_detects_gallery_photos_and_videos() {
+        assert_eq!(
+            sniff_media_extension(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]),
+            Some("jpg")
+        );
+        assert_eq!(
+            sniff_media_extension(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
+            Some("png")
+        );
+        assert_eq!(sniff_media_extension(b"GIF89a\x10\x00"), Some("gif"));
+        assert_eq!(
+            sniff_media_extension(b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+            Some("webp")
+        );
+        assert_eq!(
+            sniff_media_extension(b"RIFF\x00\x10\x00\x00AVI LIST"),
+            Some("avi")
+        );
+        assert_eq!(
+            sniff_media_extension(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00"),
+            Some("mp4")
+        );
+        assert_eq!(
+            sniff_media_extension(b"\x00\x00\x00\x14ftypqt  \x20\x05\x03\x00"),
+            Some("mov")
+        );
+        assert_eq!(
+            sniff_media_extension(b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00"),
+            Some("avif")
+        );
+        assert_eq!(
+            sniff_media_extension(b"\x1A\x45\xDF\xA3\x9F\x42\x82\x84webm"),
+            Some("webm")
+        );
+        assert_eq!(
+            sniff_media_extension(b"\x1A\x45\xDF\xA3\x9F\x42\x82\x88matroska"),
+            Some("mkv")
+        );
+        assert_eq!(sniff_media_extension(b"not a media header"), None);
+    }
+
+    #[test]
+    fn derive_content_display_name_handles_android_content_uris() {
+        // Android MediaDocumentsProvider URI without extension:
+        assert_eq!(
+            derive_content_display_name(
+                "content://com.android.providers.media.documents/document/video%3A1000012345",
+                Some("mp4")
+            ),
+            "video-1000012345.mp4"
+        );
+        // Android MediaStore numeric image URI:
+        assert_eq!(
+            derive_content_display_name("content://media/external/images/media/9876", Some("jpg")),
+            "image-9876.jpg"
+        );
+        // ExternalStorageProvider URI with percent-encoded real filename:
+        assert_eq!(
+            derive_content_display_name(
+                "content://com.android.externalstorage.documents/document/primary%3ADCIM%2FCamera%2FVID_20261218.mp4",
+                Some("mp4")
+            ),
+            "VID_20261218.mp4"
+        );
+    }
+
+    #[test]
+    fn enqueue_named_core_preserves_custom_display_filename() {
+        let dir = tempfile_dir("enqueue-named");
+        let imported = dir.join("0123456789abcdef-video-42.mp4");
+        std::fs::write(&imported, b"video").unwrap();
+
+        let state = test_state();
+        let jobs = enqueue_named_core(
+            &state,
+            &[(
+                imported.to_string_lossy().to_string(),
+                Some("VID_20261218.mp4".to_string()),
+            )],
+            Preset::Telegram,
+        )
+        .expect("named import must enqueue");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].file_name, "VID_20261218.mp4");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

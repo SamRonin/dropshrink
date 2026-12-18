@@ -19,7 +19,7 @@ import {
 import type { LucideIcon } from 'lucide-react'
 
 import type { Job, JobStatus } from '../types'
-import { api, isMobilePlatform } from '../lib/tauri'
+import { api, fileExtension, isMobilePlatform } from '../lib/tauri'
 import { STATUS_LABEL_KEYS, jobActions, translateBackendError } from '../lib/jobActions'
 import {
   formatBytes,
@@ -101,11 +101,17 @@ export const FileCard = forwardRef<HTMLLIElement, FileCardProps>(function FileCa
     if (isMobilePlatform() && job.outputPath) {
       try {
         const fileName = job.outputPath.split(/[\\/]/).pop() ?? `ds-${job.fileName}`
-        const destUri = await saveDialog({ defaultPath: fileName })
+        const ext = fileExtension(fileName)
+        const destUri = await saveDialog({
+          defaultPath: fileName,
+          filters: ext ? [{ name: ext.toUpperCase(), extensions: [ext] }] : undefined,
+        })
         if (!destUri) return
         await api.saveOutputToUri(job.outputPath, destUri)
         toast('success', t('toast.saved'))
       } catch (err) {
+        const msg = String(err)
+        if (/cancel/i.test(msg)) return
         showError(err)
       }
       return

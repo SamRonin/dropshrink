@@ -670,7 +670,7 @@ export function PreviewDialog() {
             aria-modal="true"
             aria-label={t('preview.title')}
             tabIndex={-1}
-            className="panel max-h-[calc(100vh-3rem)] w-full max-w-3xl overflow-y-auto p-6 outline-none"
+            className="panel max-h-[calc(100dvh-2rem)] w-full max-w-3xl overflow-y-auto p-4 sm:p-6 outline-none"
             initial={{ opacity: 0, scale: 0.96, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.97, y: 4 }}

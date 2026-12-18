@@ -129,8 +129,8 @@ jobs:
           set -euo pipefail
           VERSION="${TAG#v}"
           # Every artifact the release matrix is expected to attach: Linux
-          # (AppImage + zsync + deb), Windows x64/arm64 (MSI + NSIS setup) and
-          # macOS x64/arm64 (DMG + updater app.tar.gz).
+          # (AppImage + zsync + deb), Windows x64/arm64 (MSI + NSIS setup),
+          # macOS x64/arm64 (DMG + updater app.tar.gz), and Android arm64 APK.
           REQUIRED=(
             "DropShrink_${VERSION}_aarch64.dmg"
             "DropShrink_${VERSION}_x64.dmg"
@@ -143,6 +143,7 @@ jobs:
             "DropShrink_${VERSION}_amd64.deb"
             "DropShrink_aarch64.app.tar.gz"
             "DropShrink_x64.app.tar.gz"
+            "DropShrink_${VERSION}_arm64.apk"
           )
           ASSETS="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
           MISSING=0

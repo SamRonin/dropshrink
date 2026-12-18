@@ -13,12 +13,13 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 JNI_DIR="$REPO_ROOT/src-tauri/gen/android/app/src/main/jniLibs/$ABI"
 mkdir -p "$JNI_DIR"
 
-if [[ -f "$JNI_DIR/libffmpeg.so" && -f "$JNI_DIR/libffprobe.so" ]]; then
+if [[ -s "$JNI_DIR/libffmpeg.so" && -s "$JNI_DIR/libffprobe.so" ]]; then
   echo "✓ Android FFmpeg binaries already present in $JNI_DIR"
+  chmod 755 "$JNI_DIR/libffmpeg.so" "$JNI_DIR/libffprobe.so"
   exit 0
 fi
 
-NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${NDK_HOME:-}}}"
 if [[ -z "$NDK" ]]; then
   echo "ERROR: ANDROID_NDK_HOME is not set" >&2
   exit 1
@@ -33,11 +34,13 @@ case "$ABI" in
     TARGET="aarch64-linux-android"
     ARCH="aarch64"
     CPU="armv8-a"
+    ELF_MACHINE="AArch64"
     ;;
   x86_64)
     TARGET="x86_64-linux-android"
     ARCH="x86_64"
     CPU="x86-64"
+    ELF_MACHINE="Advanced Micro Devices X86-64"
     ;;
   *)
     echo "Unsupported ABI: $ABI" >&2
@@ -48,8 +51,10 @@ esac
 CC="$TOOLCHAIN/bin/${TARGET}${API}-clang"
 CXX="$TOOLCHAIN/bin/${TARGET}${API}-clang++"
 AR="$TOOLCHAIN/bin/llvm-ar"
+NM="$TOOLCHAIN/bin/llvm-nm"
 RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
 STRIP="$TOOLCHAIN/bin/llvm-strip"
+READELF="$TOOLCHAIN/bin/llvm-readelf"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -63,17 +68,18 @@ LIBWEBP_SHA256="e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564
 X264_COMMIT="b35605ace3ddf7c1a5d67a2eb553f034aef41d55"
 
 echo "→ Downloading & verifying libwebp $LIBWEBP_VER…"
-curl -fsSL "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-${LIBWEBP_VER}.tar.gz" -o "$WORK/libwebp.tar.gz"
+curl -fsSL --retry 3 "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-${LIBWEBP_VER}.tar.gz" -o "$WORK/libwebp.tar.gz"
 echo "$LIBWEBP_SHA256  $WORK/libwebp.tar.gz" | sha256sum -c -
 tar -xzf "$WORK/libwebp.tar.gz" -C "$WORK"
 
-echo "→ Building libwebp for $ABI…"
+echo "→ Building libwebp (including libsharpyuv + libwebpmux) for $ABI…"
 mkdir -p "$WORK/build-webp"
 cd "$WORK/build-webp"
-CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
+CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" CFLAGS="-O3 -fPIC" \
   "$WORK/libwebp-${LIBWEBP_VER}/configure" \
   --host="$TARGET" --prefix="$PREFIX" \
   --enable-static --disable-shared \
+  --enable-libwebpmux \
   --disable-gl --disable-sdl --disable-png --disable-jpeg --disable-tiff --disable-gif --disable-wic
 make -j"$(nproc)"
 make install
@@ -88,24 +94,32 @@ CC="$CC" AR="$AR" RANLIB="$RANLIB" STRIP="$STRIP" \
 make -j"$(nproc)"
 make install
 
+echo "→ Verifying static pkg-config resolution for libwebp and x264…"
+export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
+export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+pkg-config --static --exists --print-errors "libwebp >= 0.2.0"
+pkg-config --static --exists --print-errors "x264"
+echo "  libwebp static libs: $(pkg-config --static --libs libwebp)"
+echo "  x264 static libs:    $(pkg-config --static --libs x264)"
+
 echo "→ Downloading & verifying FFmpeg $FFMPEG_VER…"
-curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VER}.tar.xz" -o "$WORK/ffmpeg.tar.xz"
+curl -fsSL --retry 3 "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VER}.tar.xz" -o "$WORK/ffmpeg.tar.xz"
 echo "$FFMPEG_SHA256  $WORK/ffmpeg.tar.xz" | sha256sum -c -
 tar -xJf "$WORK/ffmpeg.tar.xz" -C "$WORK"
 
 echo "→ Building FFmpeg + FFprobe for $ABI…"
 cd "$WORK/ffmpeg-${FFMPEG_VER}"
-export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
-export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
 ./configure \
   --prefix="$PREFIX" \
   --pkg-config=pkg-config \
+  --pkg-config-flags="--static" \
   --target-os=android \
   --arch="$ARCH" \
   --cpu="$CPU" \
   --cc="$CC" \
   --cxx="$CXX" \
   --ar="$AR" \
+  --nm="$NM" \
   --ranlib="$RANLIB" \
   --strip="$STRIP" \
   --enable-cross-compile \
@@ -113,16 +127,44 @@ export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
   --enable-gpl \
   --enable-libx264 \
   --enable-libwebp \
+  --enable-zlib \
+  --disable-vulkan \
+  --disable-avdevice \
+  --disable-network \
+  --disable-ffplay \
   --disable-doc \
   --disable-debug \
   --disable-shared \
   --enable-static \
-  --extra-cflags="-I$PREFIX/include -O3" \
-  --extra-ldflags="-L$PREFIX/lib"
+  --extra-cflags="-I$PREFIX/include -O3 -fPIE" \
+  --extra-ldflags="-L$PREFIX/lib -Wl,-z,max-page-size=16384" \
+  --extra-ldexeflags="-pie" \
+  || {
+    echo "ERROR: FFmpeg ./configure failed — last 120 lines of ffbuild/config.log:" >&2
+    tail -n 120 ffbuild/config.log >&2 || true
+    exit 1
+  }
 
 make -j"$(nproc)" ffmpeg ffprobe
 cp ffmpeg "$JNI_DIR/libffmpeg.so"
 cp ffprobe "$JNI_DIR/libffprobe.so"
 "$STRIP" "$JNI_DIR/libffmpeg.so" "$JNI_DIR/libffprobe.so"
 chmod 755 "$JNI_DIR/libffmpeg.so" "$JNI_DIR/libffprobe.so"
-echo "✓ Built Android sidecars in $JNI_DIR"
+
+for BIN in "$JNI_DIR/libffmpeg.so" "$JNI_DIR/libffprobe.so"; do
+  test -s "$BIN"
+  HDR="$("$READELF" -h "$BIN")"
+  grep -q "Type:[[:space:]]*DYN" <<< "$HDR" || {
+    echo "ERROR: $BIN is not a PIE executable (ET_DYN)!" >&2
+    echo "$HDR" >&2
+    exit 1
+  }
+  grep -q "Machine:[[:space:]]*$ELF_MACHINE" <<< "$HDR" || {
+    echo "ERROR: $BIN has wrong ELF architecture (expected $ELF_MACHINE)!" >&2
+    echo "$HDR" >&2
+    exit 1
+  }
+done
+
+echo "✓ Built and verified Android PIE sidecars in $JNI_DIR:"
+ls -lh "$JNI_DIR/libffmpeg.so" "$JNI_DIR/libffprobe.so"
