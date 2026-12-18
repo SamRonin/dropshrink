@@ -120,9 +120,13 @@ export function DropZone() {
         title: t('drop.filter'),
         filters: [{ name: t('drop.filter'), extensions: ALL_SUPPORTED_EXTENSIONS }],
       })
-      handlePaths(result ?? [])
+      const picked =
+        result == null ? [] : Array.isArray(result) ? result : [result]
+      handlePaths(picked)
     } catch (err) {
-      toast('error', String(err))
+      const msg = String(err)
+      if (/cancel/i.test(msg)) return
+      toast('error', msg)
     }
   }, [handlePaths, t, toast])
 

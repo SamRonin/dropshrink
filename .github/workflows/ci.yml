@@ -175,8 +175,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   android:
-    name: Android — cargo check (aarch64)
-    runs-on: ubuntu-latest
+    name: Android — full APK build & verification (arm64-v8a)
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -207,17 +207,38 @@ jobs:
         with:
           targets: aarch64-linux-android
 
+      - name: Cache Rust Android build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: aarch64-linux-android
+
       - name: Install dependencies
         run: npm ci
 
       - name: Initialize & patch Android project
         run: |
+          mkdir -p src-tauri/binaries
+          touch src-tauri/binaries/ffmpeg-aarch64-linux-android src-tauri/binaries/ffprobe-aarch64-linux-android
           npx tauri android init --ci
           bash scripts/patch-android-project.sh
 
-      - name: Check Android Rust target
-        working-directory: src-tauri
+      - name: Cache Android FFmpeg sidecars
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
+          key: android-ffmpeg-arm64-v8a-${{ hashFiles('scripts/build-android-ffmpeg.sh') }}
+
+      - name: Build Android FFmpeg & FFprobe sidecars
+        run: bash scripts/build-android-ffmpeg.sh arm64-v8a
+
+      - name: Build Android APK
+        run: npx tauri android build --apk --target aarch64
+
+      - name: Sign & verify Android APK
         run: |
-          mkdir -p binaries
-          touch binaries/ffmpeg-aarch64-linux-android binaries/ffprobe-aarch64-linux-android
-          cargo check --target aarch64-linux-android
+          set -euo pipefail
+          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | sort | head -n1)
+          test -f "$APK"
+          bash scripts/sign-and-verify-apk.sh "$APK" "DropShrink_${VERSION}_arm64.apk"

@@ -40,6 +40,25 @@ jobs:
             exit 1
           fi
 
+      - name: Ensure draft release exists with release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          NOTES_FILE=".github/release-notes/${TAG}.md"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ -f "$NOTES_FILE" ]; then
+              gh release edit "$TAG" --title "DropShrink $TAG" --notes-file "$NOTES_FILE" --repo "$GITHUB_REPOSITORY"
+            fi
+          else
+            if [ -f "$NOTES_FILE" ]; then
+              gh release create "$TAG" --draft --title "DropShrink $TAG" --notes-file "$NOTES_FILE" --repo "$GITHUB_REPOSITORY"
+            else
+              gh release create "$TAG" --draft --title "DropShrink $TAG" --notes "Fast, offline video & image compressor — فشرده‌ساز سریع و آفلاین ویدیو و تصویر" --repo "$GITHUB_REPOSITORY"
+            fi
+          fi
+
   build:
     name: Build (${{ matrix.os }} / ${{ matrix.target }})
     needs: verify
@@ -226,19 +245,35 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
           echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" >> "$GITHUB_ENV"
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
 
+      - name: Cache Rust Android build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: aarch64-linux-android
+
       - name: Install dependencies
         run: npm ci
 
       - name: Initialize & patch Android project
         run: |
+          mkdir -p src-tauri/binaries
+          touch src-tauri/binaries/ffmpeg-aarch64-linux-android src-tauri/binaries/ffprobe-aarch64-linux-android
           npx tauri android init --ci
           bash scripts/patch-android-project.sh
+
+      - name: Cache Android FFmpeg sidecars
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
+          key: android-ffmpeg-arm64-v8a-${{ hashFiles('scripts/build-android-ffmpeg.sh') }}
 
       - name: Build Android FFmpeg & FFprobe sidecars
         run: bash scripts/build-android-ffmpeg.sh arm64-v8a
@@ -246,14 +281,18 @@ jobs:
       - name: Build Android APK
         run: npx tauri android build --apk --target aarch64
 
-      - name: Upload Android APK to draft release
+      - name: Sign, verify & upload Android APK to draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n1)
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | sort | head -n1)
           test -f "$APK"
           OUT="DropShrink_${VERSION}_arm64.apk"
-          cp "$APK" "$OUT"
+          bash scripts/sign-and-verify-apk.sh "$APK" "$OUT"
           gh release upload "v$VERSION" "$OUT" --clobber --repo "$GITHUB_REPOSITORY"
