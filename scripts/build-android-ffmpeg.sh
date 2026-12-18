@@ -95,8 +95,9 @@ tar -xJf "$WORK/ffmpeg.tar.xz" -C "$WORK"
 
 echo "→ Building FFmpeg + FFprobe for $ABI…"
 cd "$WORK/ffmpeg-${FFMPEG_VER}"
-PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" ./configure \
+PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig" PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" ./configure \
   --prefix="$PREFIX" \
+  --pkg-config=pkg-config \
   --target-os=android \
   --arch="$ARCH" \
   --cpu="$CPU" \
