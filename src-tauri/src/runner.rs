@@ -409,21 +409,8 @@ async fn run_attempt<R: Runtime>(
 
     // --- FFmpeg availability -------------------------------------------------
     let ffmpeg_status = {
-        let cached = state.ffmpeg.read().unwrap().clone();
-        if cached.is_some() {
-            cached
-        } else {
-            let _detect_guard = state.detect_lock.lock().await;
-            let recheck = state.ffmpeg.read().unwrap().clone();
-            if recheck.is_some() {
-                recheck
-            } else {
-                let custom = state.settings.lock().unwrap().custom_ffmpeg_dir.clone();
-                let status = crate::detect::detect(app, custom.as_deref()).await;
-                *state.ffmpeg.write().unwrap() = Some(status.clone());
-                Some(status)
-            }
-        }
+        let guard = state.ffmpeg.read().unwrap();
+        guard.clone()
     };
     let Some(ffmpeg_status) = ffmpeg_status.filter(|s| s.ffmpeg_path.is_some()) else {
         return Some(error_update(id, ERROR_FFMPEG_MISSING));

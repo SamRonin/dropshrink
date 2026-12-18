@@ -90,11 +90,11 @@ impl JobControl {
     }
 
     /// The attempt really ended: terminal status **and** the worker exited
-    /// after stopping its process and finishing cleanup, OR the job is still
-    /// unstarted in `Ready` state. Only this clears a job for removal.
+    /// after stopping its process and finishing cleanup. Only this clears a
+    /// job for retry/removal — a bare terminal status is not enough (a
+    /// canceled encode may still be shutting down).
     pub fn is_fully_finished(&self) -> bool {
-        (self.status == JobStatus::Ready && !self.started)
-            || (self.status.is_terminal() && self.worker_done)
+        self.status.is_terminal() && self.worker_done
     }
 }
 
@@ -128,6 +128,13 @@ impl SlotState {
     }
 }
 
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone)]
+pub struct IntentMeta {
+    pub display_name: Option<String>,
+    pub size: Option<u64>,
+}
+
 /// Global application state managed by Tauri. All mutable fields use interior
 /// mutability; std mutex guards must never be held across `.await` points.
 pub struct AppState {
@@ -145,7 +152,8 @@ pub struct AppState {
     /// Files received from the OS before the frontend drained them.
     pub pending_open: Mutex<Vec<String>>,
     /// Optional `(displayName, size)` metadata from Android `Intent`s keyed by URI.
-    pub pending_intent_meta: Mutex<HashMap<String, (Option<String>, Option<u64>)>>,
+    #[cfg(target_os = "android")]
+    pub pending_intent_meta: Mutex<HashMap<String, IntentMeta>>,
 }
 
 impl AppState {
@@ -160,6 +168,7 @@ impl AppState {
             jobs: Mutex::new(HashMap::new()),
             settings_path: None,
             pending_open: Mutex::new(Vec::new()),
+            #[cfg(target_os = "android")]
             pending_intent_meta: Mutex::new(HashMap::new()),
         }
     }
@@ -295,7 +304,9 @@ impl AppState {
         let Some(control) = jobs.get(id) else {
             return Ok(None);
         };
-        if !control.is_fully_finished() {
+        let removable =
+            control.is_fully_finished() || (control.status == JobStatus::Ready && !control.started);
+        if !removable {
             return Err(());
         }
         let control = jobs.remove(id).expect("job checked above");
@@ -601,7 +612,7 @@ mod tests {
         assert!(state.apply_update("j1", 0, progress_only).is_none());
         assert!(matches!(
             state.jobs.lock().unwrap()["j1"].status,
-            JobStatus::Queued
+            JobStatus::Ready
         ));
     }
 

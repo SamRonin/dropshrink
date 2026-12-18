@@ -459,8 +459,13 @@ fn prepare_android_import(
         .map_err(|e| format!("file_not_readable: {raw} ({e})"))?;
     let sniffed_ext = sniff_media_extension(&header[..n]);
 
-    let meta = state.pending_intent_meta.lock().unwrap().remove(raw);
-    let (meta_name, meta_size) = meta.unwrap_or((None, None));
+    let (meta_name, meta_size) = state
+        .pending_intent_meta
+        .lock()
+        .unwrap()
+        .remove(raw)
+        .map(|m| (m.display_name, m.size))
+        .unwrap_or((None, None));
     let total_size = meta_size
         .or_else(|| reader.metadata().ok().map(|m| m.len()))
         .or_else(|| reader.seek(SeekFrom::End(0)).ok())
@@ -788,11 +793,19 @@ pub(crate) fn start_jobs_with_app<R: Runtime>(
 }
 
 #[tauri::command]
-pub fn start_jobs(
+pub async fn start_jobs(
     app: AppHandle,
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<(), String> {
+    if state.ffmpeg.read().unwrap().is_none() {
+        let _guard = state.detect_lock.lock().await;
+        if state.ffmpeg.read().unwrap().is_none() {
+            let custom = state.settings.lock().unwrap().custom_ffmpeg_dir.clone();
+            let status = detect::detect(&app, custom.as_deref()).await;
+            *state.ffmpeg.write().unwrap() = Some(status);
+        }
+    }
     start_jobs_with_app(&app, state.inner(), &ids)
 }
 
@@ -1073,7 +1086,13 @@ pub fn take_pending_open(app: AppHandle, state: State<'_, AppState>) -> Vec<Stri
                                 .and_then(|v| v.as_str())
                                 .map(String::from);
                             let size = item.get("size").and_then(|v| v.as_u64());
-                            meta_map.insert(uri.to_string(), (name, size));
+                            meta_map.insert(
+                                uri.to_string(),
+                                crate::state::IntentMeta {
+                                    display_name: name,
+                                    size,
+                                },
+                            );
                             out.push(uri.to_string());
                         }
                     }
