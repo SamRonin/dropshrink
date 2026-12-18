@@ -63,19 +63,23 @@ pub struct JobControl {
     /// `start_jobs`/`retry_job` against spawning a second worker for the same
     /// attempt; reset when a new generation starts.
     pub started: bool,
+    /// `true` if the user clicked Start while an Android `content://` import
+    /// was still streaming; the import task will auto-start the worker once done.
+    pub auto_start_after_import: bool,
 }
 
 impl JobControl {
     pub fn new(spec: JobSpec) -> Self {
         Self {
             spec,
-            status: JobStatus::Queued,
+            status: JobStatus::Ready,
             cancel: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(Notify::new()),
             kill: None,
             generation: 0,
             worker_done: false,
             started: false,
+            auto_start_after_import: false,
         }
     }
 
@@ -124,10 +128,20 @@ impl SlotState {
     }
 }
 
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone)]
+pub struct IntentMeta {
+    pub display_name: Option<String>,
+    pub size: Option<u64>,
+}
+
 /// Global application state managed by Tauri. All mutable fields use interior
 /// mutability; std mutex guards must never be held across `.await` points.
 pub struct AppState {
     pub ffmpeg: RwLock<Option<FfmpegStatus>>,
+    /// Serializes FFmpeg detection so concurrent callers never probe GPU
+    /// encoders twice in parallel.
+    pub detect_lock: tokio::sync::Mutex<()>,
     pub settings: Mutex<Settings>,
     /// Serializes the entire `update_settings` transaction (disk write +
     /// in-memory settings and slot update) so concurrent calls cannot diverge.
@@ -137,6 +151,9 @@ pub struct AppState {
     pub settings_path: Option<PathBuf>,
     /// Files received from the OS before the frontend drained them.
     pub pending_open: Mutex<Vec<String>>,
+    /// Optional `(displayName, size)` metadata from Android `Intent`s keyed by URI.
+    #[cfg(target_os = "android")]
+    pub pending_intent_meta: Mutex<HashMap<String, IntentMeta>>,
 }
 
 impl AppState {
@@ -144,12 +161,15 @@ impl AppState {
         let max = settings.max_concurrent;
         Self {
             ffmpeg: RwLock::new(None),
+            detect_lock: tokio::sync::Mutex::new(()),
             settings: Mutex::new(settings),
             settings_update_lock: Mutex::new(()),
             slot: Mutex::new(SlotState::new(max)),
             jobs: Mutex::new(HashMap::new()),
             settings_path: None,
             pending_open: Mutex::new(Vec::new()),
+            #[cfg(target_os = "android")]
+            pending_intent_meta: Mutex::new(HashMap::new()),
         }
     }
 
@@ -284,7 +304,9 @@ impl AppState {
         let Some(control) = jobs.get(id) else {
             return Ok(None);
         };
-        if !control.is_fully_finished() {
+        let removable =
+            control.is_fully_finished() || (control.status == JobStatus::Ready && !control.started);
+        if !removable {
             return Err(());
         }
         let control = jobs.remove(id).expect("job checked above");
@@ -590,7 +612,7 @@ mod tests {
         assert!(state.apply_update("j1", 0, progress_only).is_none());
         assert!(matches!(
             state.jobs.lock().unwrap()["j1"].status,
-            JobStatus::Queued
+            JobStatus::Ready
         ));
     }
 

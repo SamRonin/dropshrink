@@ -10,6 +10,7 @@ import { FolderOpen, UploadCloud } from 'lucide-react'
 
 import { PICK_FILES_EVENT } from '../hooks/useHotkeys'
 import { ALL_SUPPORTED_EXTENSIONS, api, fileExtension, isMobilePlatform } from '../lib/tauri'
+import { hapticTap } from '../lib/haptics'
 import { translateBackendError } from '../lib/jobActions'
 import { formatNumber } from '../lib/format'
 import { useI18n } from '../i18n'
@@ -22,13 +23,12 @@ import { useAppStore } from '../store/useAppStore'
 export function DropZone() {
   const { t, lang } = useI18n()
   const preset = useAppStore((s) => s.preset)
-  const jobs = useAppStore((s) => s.jobs)
+  const isEmpty = useAppStore((s) => s.jobs.length === 0)
   const isDragging = useAppStore((s) => s.isDragging)
   const setDragging = useAppStore((s) => s.setDragging)
   const addJobs = useAppStore((s) => s.addJobs)
   const toast = useAppStore((s) => s.toast)
 
-  const isEmpty = jobs.length === 0
   const isMobile = isMobilePlatform()
 
   const handlePaths = useCallback(
@@ -48,24 +48,12 @@ export function DropZone() {
       api
         .enqueueFiles(validPaths, preset)
         .then((newJobs) => {
-          // Register the jobs in the store first — the workers only start
-          // after that, so even an instantly finished job cannot emit its
-          // final event before the card exists.
           addJobs(newJobs)
-          return api
-            .startJobs(newJobs.map((job) => job.id))
-            .then(() => {
-              toast(
-                'success',
-                t('toast.enqueued', { count: formatNumber(newJobs.length, lang) }),
-              )
-            })
-            .catch((err: unknown) => {
-              // A failed start must not leave dangling cards the backend will
-              // never update — drop them and report the error.
-              useAppStore.getState().removeJobs(newJobs.map((job) => job.id))
-              toast('error', translateBackendError(String(err), t))
-            })
+          hapticTap()
+          toast(
+            'success',
+            t('toast.enqueued', { count: formatNumber(newJobs.length, lang) }),
+          )
         })
         .catch((err: unknown) => {
           const message = String(err)
@@ -163,8 +151,7 @@ export function DropZone() {
 
   return (
     <motion.div
-      layout
-      transition={{ type: 'spring', stiffness: 320, damping: 34 }}
+      transition={{ type: 'spring', stiffness: 360, damping: 32 }}
       animate={{ scale: isDragging ? 1.01 : 1 }}
       role="button"
       tabIndex={0}

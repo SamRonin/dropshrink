@@ -5,7 +5,8 @@ import type { Job, JobStatus } from '../types'
  * Extracted from the component so the queue UX rules stay unit-testable.
  */
 export interface JobActions {
-  /** Cancel is offered for every non-terminal state, including probing. */
+  canStart: boolean
+  /** Cancel is offered for every non-terminal active state, including importing & probing. */
   canCancel: boolean
   canCompare: boolean
   canReveal: boolean
@@ -21,19 +22,23 @@ export function jobActions(
   // A "done" job without outputSize had its oversized output removed.
   const hasOutput = job.status === 'done' && job.outputSize != null
   return {
+    canStart: job.status === 'ready',
     canCancel:
+      job.status === 'importing' ||
       job.status === 'queued' ||
       job.status === 'probing' ||
       job.status === 'processing',
     canCompare: hasOutput && job.outputPath != null,
     canReveal: hasOutput && job.outputPath != null,
     canRetry: job.status === 'error' || job.status === 'canceled',
-    canRemove: isFinished,
+    canRemove: isFinished || job.status === 'ready',
   }
 }
 
 /** Human-facing i18n keys per job status (kept in sync with the backend). */
 export const STATUS_LABEL_KEYS: Record<JobStatus, string> = {
+  importing: 'status.importing',
+  ready: 'status.ready',
   queued: 'status.queued',
   probing: 'status.probing',
   processing: 'status.processing',

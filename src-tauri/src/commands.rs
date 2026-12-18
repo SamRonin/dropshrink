@@ -35,7 +35,7 @@ pub(crate) fn extension_kind(path: &str) -> Option<JobKind> {
     }
 }
 
-fn job_from_spec(spec: &JobSpec, generation: u64) -> Job {
+fn job_from_spec(spec: &JobSpec, generation: u64, status: JobStatus) -> Job {
     Job {
         id: spec.id.clone(),
         input_path: spec.input_path.clone(),
@@ -44,8 +44,12 @@ fn job_from_spec(spec: &JobSpec, generation: u64) -> Job {
         kind: spec.kind,
         preset: spec.preset,
         input_size: spec.input_size,
-        status: JobStatus::Queued,
-        progress: None,
+        status,
+        progress: if status == JobStatus::Importing {
+            Some(0.0)
+        } else {
+            None
+        },
         eta_secs: None,
         fps: None,
         kbps: None,
@@ -129,11 +133,12 @@ pub async fn detect_ffmpeg(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<FfmpegStatus, String> {
-    {
-        let cached = state.ffmpeg.read().unwrap();
-        if let Some(status) = cached.as_ref() {
-            return Ok(status.clone());
-        }
+    if let Some(status) = state.ffmpeg.read().unwrap().as_ref() {
+        return Ok(status.clone());
+    }
+    let _guard = state.detect_lock.lock().await;
+    if let Some(status) = state.ffmpeg.read().unwrap().as_ref() {
+        return Ok(status.clone());
     }
     let custom = state.settings.lock().unwrap().custom_ffmpeg_dir.clone();
     let status = detect::detect(&app, custom.as_deref()).await;
@@ -148,6 +153,7 @@ pub async fn redetect_ffmpeg(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<FfmpegStatus, String> {
+    let _guard = state.detect_lock.lock().await;
     let custom = state.settings.lock().unwrap().custom_ffmpeg_dir.clone();
     let status = detect::detect(&app, custom.as_deref()).await;
     *state.ffmpeg.write().unwrap() = Some(status.clone());
@@ -395,7 +401,7 @@ pub(crate) fn enqueue_named_core(
             .iter()
             .map(|spec| {
                 jobs.insert(spec.id.clone(), JobControl::new(spec.clone()));
-                job_from_spec(spec, 0)
+                job_from_spec(spec, 0, JobStatus::Ready)
             })
             .collect()
     };
@@ -413,13 +419,23 @@ pub(crate) fn enqueue_core(
 }
 
 #[cfg(target_os = "android")]
-fn resolve_android_input(app: &AppHandle, raw: &str) -> Result<(String, Option<String>), String> {
-    use std::io::Read;
+struct AndroidImportSpec {
+    raw_uri: String,
+    dest_path: PathBuf,
+    display_name: String,
+    kind: JobKind,
+    total_size: u64,
+}
+
+#[cfg(target_os = "android")]
+fn prepare_android_import(
+    app: &AppHandle,
+    state: &AppState,
+    raw: &str,
+) -> Result<AndroidImportSpec, String> {
+    use std::io::{Read, Seek, SeekFrom};
     use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
 
-    if !raw.starts_with("content://") {
-        return Ok((raw.to_string(), None));
-    }
     let cache_dir = app
         .path()
         .app_cache_dir()
@@ -437,23 +453,36 @@ fn resolve_android_input(app: &AppHandle, raw: &str) -> Result<(String, Option<S
         .open(fp, read_opts)
         .map_err(|e| format!("file_not_readable: {raw} ({e})"))?;
 
-    let tmp_dest = cache_dir.join(format!("import-{}.tmp", Uuid::new_v4().simple()));
-    {
-        let mut writer = std::fs::File::create(&tmp_dest)
-            .map_err(|e| format!("file_not_readable: {raw} ({e})"))?;
-        std::io::copy(&mut reader, &mut writer).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_dest);
-            format!("file_not_readable: {raw} ({e})")
-        })?;
-    }
-
     let mut header = [0u8; 256];
-    let sniffed_ext = std::fs::File::open(&tmp_dest)
-        .ok()
-        .and_then(|mut f| f.read(&mut header).ok().map(|n| &header[..n]))
-        .and_then(sniff_media_extension);
+    let n = reader
+        .read(&mut header)
+        .map_err(|e| format!("file_not_readable: {raw} ({e})"))?;
+    let sniffed_ext = sniff_media_extension(&header[..n]);
 
-    let display_name = derive_content_display_name(raw, sniffed_ext);
+    let (meta_name, meta_size) = state
+        .pending_intent_meta
+        .lock()
+        .unwrap()
+        .remove(raw)
+        .map(|m| (m.display_name, m.size))
+        .unwrap_or((None, None));
+    let total_size = meta_size
+        .or_else(|| reader.metadata().ok().map(|m| m.len()))
+        .or_else(|| reader.seek(SeekFrom::End(0)).ok())
+        .unwrap_or(0);
+
+    let display_name = match meta_name {
+        Some(name) if extension_kind(&name).is_some() => name,
+        Some(name) => match sniffed_ext {
+            Some(ext) => format!("{name}.{ext}"),
+            None => name,
+        },
+        None => derive_content_display_name(raw, sniffed_ext),
+    };
+
+    let kind =
+        extension_kind(&display_name).ok_or_else(|| format!("unsupported_file: {display_name}"))?;
+
     let ascii_safe: String = display_name
         .chars()
         .map(|c| {
@@ -464,13 +493,164 @@ fn resolve_android_input(app: &AppHandle, raw: &str) -> Result<(String, Option<S
             }
         })
         .collect();
-    let final_dest = cache_dir.join(format!("{}-{ascii_safe}", Uuid::new_v4().simple()));
-    std::fs::rename(&tmp_dest, &final_dest).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_dest);
-        format!("file_not_readable: {raw} ({e})")
-    })?;
+    let dest_path = cache_dir.join(format!("{}-{ascii_safe}", Uuid::new_v4().simple()));
 
-    Ok((final_dest.to_string_lossy().to_string(), Some(display_name)))
+    Ok(AndroidImportSpec {
+        raw_uri: raw.to_string(),
+        dest_path,
+        display_name,
+        kind,
+        total_size,
+    })
+}
+
+#[cfg(target_os = "android")]
+fn spawn_android_import(app: AppHandle, spec: AndroidImportSpec, job_id: String, generation: u64) {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+    use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
+
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let cancel = {
+            let jobs = state.jobs.lock().unwrap();
+            match jobs.get(&job_id) {
+                Some(c) if c.generation == generation => Arc::clone(&c.cancel),
+                _ => return,
+            }
+        };
+
+        let app_clone = app.clone();
+        let raw_uri = spec.raw_uri.clone();
+        let dest_path = spec.dest_path.clone();
+        let total_size = spec.total_size;
+        let job_id_clone = job_id.clone();
+
+        let copy_res = tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
+            let fp: FilePath = raw_uri
+                .parse()
+                .map_err(|e| format!("file_not_readable: {raw_uri} ({e})"))?;
+            let mut read_opts = OpenOptions::new();
+            read_opts.read(true);
+            let mut reader = app_clone
+                .fs()
+                .open(fp, read_opts)
+                .map_err(|e| format!("file_not_readable: {raw_uri} ({e})"))?;
+
+            let mut writer = std::fs::File::create(&dest_path)
+                .map_err(|e| format!("file_not_readable: {raw_uri} ({e})"))?;
+
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut copied: u64 = 0;
+            let mut last_emit = Instant::now();
+
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = std::fs::remove_file(&dest_path);
+                    return Err("error.canceled".to_string());
+                }
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| format!("file_not_readable: {raw_uri} ({e})"))?;
+                if n == 0 {
+                    break;
+                }
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|e| format!("file_not_readable: {raw_uri} ({e})"))?;
+                copied += n as u64;
+
+                if total_size > 0 && last_emit.elapsed() >= Duration::from_millis(120) {
+                    last_emit = Instant::now();
+                    let pct = ((copied as f64 / total_size as f64) * 99.0).clamp(0.0, 99.0) as f32;
+                    runner::apply_emit(
+                        &app_clone,
+                        &job_id_clone,
+                        generation,
+                        JobUpdate {
+                            progress: Some(Some(pct)),
+                            ..JobUpdate::new(&job_id_clone)
+                        },
+                    );
+                }
+            }
+            Ok(copied)
+        })
+        .await
+        .map_err(|e| format!("import_join_failed: {e}"))
+        .and_then(|r| r);
+
+        match copy_res {
+            Ok(final_size) => {
+                let _ = allow_asset_file(&app, &spec.dest_path);
+                let should_start = {
+                    let mut jobs = state.jobs.lock().unwrap();
+                    let Some(control) = jobs.get_mut(&job_id) else {
+                        let _ = std::fs::remove_file(&spec.dest_path);
+                        return;
+                    };
+                    if control.generation != generation || control.cancel.load(Ordering::SeqCst) {
+                        let _ = std::fs::remove_file(&spec.dest_path);
+                        return;
+                    }
+                    control.spec.input_size = final_size;
+                    if control.auto_start_after_import {
+                        control.status = JobStatus::Queued;
+                        true
+                    } else {
+                        control.status = JobStatus::Ready;
+                        false
+                    }
+                };
+                runner::apply_emit(
+                    &app,
+                    &job_id,
+                    generation,
+                    JobUpdate {
+                        status: Some(if should_start {
+                            JobStatus::Queued
+                        } else {
+                            JobStatus::Ready
+                        }),
+                        progress: Some(None),
+                        input_size: Some(final_size),
+                        ..JobUpdate::new(&job_id)
+                    },
+                );
+                if should_start {
+                    runner::spawn_job(app.clone(), state.inner(), &job_id);
+                }
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&spec.dest_path);
+                let (status, msg) = if err == "error.canceled" {
+                    (JobStatus::Canceled, "error.canceled".to_string())
+                } else {
+                    (JobStatus::Error, err)
+                };
+                {
+                    let mut jobs = state.jobs.lock().unwrap();
+                    if let Some(control) = jobs.get_mut(&job_id) {
+                        if control.generation == generation {
+                            control.status = status;
+                            control.worker_done = true;
+                        }
+                    }
+                }
+                runner::apply_emit(
+                    &app,
+                    &job_id,
+                    generation,
+                    JobUpdate {
+                        status: Some(status),
+                        progress: Some(None),
+                        error: Some(Some(msg)),
+                        ..JobUpdate::new(&job_id)
+                    },
+                );
+            }
+        }
+    });
 }
 
 #[tauri::command]
@@ -480,67 +660,70 @@ pub async fn enqueue_files(
     paths: Vec<String>,
     preset: Preset,
 ) -> Result<Vec<Job>, String> {
-    // Make sure FFmpeg is detected at least once before any job runs.
-    if state.ffmpeg.read().unwrap().is_none() {
-        let custom = state.settings.lock().unwrap().custom_ffmpeg_dir.clone();
-        let status = detect::detect(&app, custom.as_deref()).await;
-        *state.ffmpeg.write().unwrap() = Some(status);
-    }
-
     #[cfg(target_os = "android")]
-    let entries: Vec<(String, Option<String>)> = {
-        let mut resolved = Vec::with_capacity(paths.len());
+    {
+        let mut normal_entries: Vec<(String, Option<String>)> = Vec::new();
+        let mut android_imports: Vec<AndroidImportSpec> = Vec::new();
         for p in &paths {
-            match resolve_android_input(&app, p) {
-                Ok(pair) => resolved.push(pair),
-                Err(err) => {
-                    for (imported, _) in &resolved {
-                        if imported != p {
-                            let _ = std::fs::remove_file(imported);
-                        }
-                    }
-                    return Err(err);
-                }
+            if p.starts_with("content://") {
+                android_imports.push(prepare_android_import(&app, state.inner(), p)?);
+            } else {
+                normal_entries.push((p.clone(), None));
             }
         }
-        resolved
-    };
+
+        let mut created = if normal_entries.is_empty() {
+            Vec::new()
+        } else {
+            let jobs = enqueue_named_core(state.inner(), &normal_entries, preset)?;
+            let normal_paths: Vec<String> = normal_entries.iter().map(|(p, _)| p.clone()).collect();
+            if let Err(err) = allow_asset_batch(&app, &normal_paths) {
+                let mut reg = state.jobs.lock().unwrap();
+                for j in &jobs {
+                    reg.remove(&j.id);
+                }
+                return Err(err);
+            }
+            jobs
+        };
+
+        for spec in android_imports {
+            let id = Uuid::new_v4().to_string();
+            let job_spec = JobSpec {
+                id: id.clone(),
+                input_path: spec.dest_path.to_string_lossy().to_string(),
+                file_name: spec.display_name.clone(),
+                kind: spec.kind,
+                preset,
+                input_size: spec.total_size,
+            };
+            let mut control = JobControl::new(job_spec.clone());
+            control.status = JobStatus::Importing;
+            {
+                let mut reg = state.jobs.lock().unwrap();
+                reg.insert(id.clone(), control);
+            }
+            created.push(job_from_spec(&job_spec, 0, JobStatus::Importing));
+            spawn_android_import(app.clone(), spec, id, 0);
+        }
+        return Ok(created);
+    }
 
     #[cfg(not(target_os = "android"))]
-    let entries: Vec<(String, Option<String>)> = paths.into_iter().map(|p| (p, None)).collect();
+    {
+        let entries: Vec<(String, Option<String>)> = paths.into_iter().map(|p| (p, None)).collect();
+        let resolved_paths: Vec<String> = entries.iter().map(|(p, _)| p.clone()).collect();
+        let created = enqueue_named_core(state.inner(), &entries, preset)?;
 
-    let resolved_paths: Vec<String> = entries.iter().map(|(p, _)| p.clone()).collect();
-    let created = match enqueue_named_core(state.inner(), &entries, preset) {
-        Ok(jobs) => jobs,
-        Err(err) => {
-            #[cfg(target_os = "android")]
-            for (imported, custom) in &entries {
-                if custom.is_some() {
-                    let _ = std::fs::remove_file(imported);
-                }
+        if let Err(err) = allow_asset_batch(&app, &resolved_paths) {
+            let mut jobs = state.jobs.lock().unwrap();
+            for job in &created {
+                jobs.remove(&job.id);
             }
             return Err(err);
         }
-    };
-
-    // The preview/diff UI reads these files through the asset protocol —
-    // allow exactly these inputs atomically. If granting scope fails for any
-    // file in the batch, both newly granted permissions and the registered
-    // jobs are rolled back together.
-    if let Err(err) = allow_asset_batch(&app, &resolved_paths) {
-        let mut jobs = state.jobs.lock().unwrap();
-        for job in &created {
-            jobs.remove(&job.id);
-        }
-        #[cfg(target_os = "android")]
-        for (imported, custom) in &entries {
-            if custom.is_some() {
-                let _ = std::fs::remove_file(imported);
-            }
-        }
-        return Err(err);
+        Ok(created)
     }
-    Ok(created)
 }
 
 /// Start the workers of previously enqueued jobs. Called by the frontend right
@@ -567,13 +750,20 @@ pub(crate) fn start_jobs_core(state: &AppState, ids: &[String]) -> Result<Vec<St
     }
     let mut to_start = Vec::with_capacity(ids.len());
     for id in ids {
-        if let Some(control) = jobs.get(id) {
+        if let Some(control) = jobs.get_mut(id) {
+            if control.status == JobStatus::Importing {
+                control.auto_start_after_import = true;
+                continue;
+            }
             // Already started for this generation (e.g. a duplicated request)
             // → skip instead of spawning a second worker.
             // Note: `spawn_job` claims `control.started = true` under the lock
             // when it actually spawns the worker.
             if control.started || to_start.contains(id) {
                 continue;
+            }
+            if control.status == JobStatus::Ready {
+                control.status = JobStatus::Queued;
             }
             to_start.push(id.clone());
         }
@@ -588,6 +778,13 @@ pub(crate) fn start_jobs_with_app<R: Runtime>(
 ) -> Result<(), String> {
     let to_start = start_jobs_core(state, ids)?;
     for id in &to_start {
+        runner::emit(
+            app,
+            JobUpdate {
+                status: Some(JobStatus::Queued),
+                ..JobUpdate::new(id)
+            },
+        );
         // `spawn_job` claims `started` under the lock, so this stays
         // idempotent even if a duplicate request or retry raced in between.
         runner::spawn_job(app.clone(), state, id);
@@ -596,12 +793,40 @@ pub(crate) fn start_jobs_with_app<R: Runtime>(
 }
 
 #[tauri::command]
-pub fn start_jobs(
+pub async fn start_jobs(
     app: AppHandle,
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<(), String> {
+    if state.ffmpeg.read().unwrap().is_none() {
+        let _guard = state.detect_lock.lock().await;
+        if state.ffmpeg.read().unwrap().is_none() {
+            let custom = state.settings.lock().unwrap().custom_ffmpeg_dir.clone();
+            let status = detect::detect(&app, custom.as_deref()).await;
+            *state.ffmpeg.write().unwrap() = Some(status);
+        }
+    }
     start_jobs_with_app(&app, state.inner(), &ids)
+}
+
+/// Update the preset on all unstarted (`Ready` or `Importing`) jobs so
+/// picking a preset after adding files applies before clicking Start.
+#[tauri::command]
+pub fn set_ready_preset(state: State<'_, AppState>, preset: Preset) {
+    let mut jobs = state.jobs.lock().unwrap();
+    for control in jobs.values_mut() {
+        if !control.started && matches!(control.status, JobStatus::Ready | JobStatus::Importing) {
+            control.spec.preset = preset;
+        }
+    }
+}
+
+/// Returns `true` only when launched by automated packaged smoke tests
+/// (`DROPSHRINK_SMOKE_AUTOSTART=1`) so headless tests auto-start without
+/// affecting real users.
+#[tauri::command]
+pub fn should_autostart() -> bool {
+    std::env::var("DROPSHRINK_SMOKE_AUTOSTART").as_deref() == Ok("1")
 }
 
 /// Core of `cancel_job` — pure registry logic, shared with tests. Returns the
@@ -707,7 +932,11 @@ pub(crate) fn retry_core(state: &AppState, id: &str) -> Result<Option<Job>, Stri
     control.worker_done = false;
     control.started = false;
     let generation = control.generation;
-    Ok(Some(job_from_spec(&control.spec, generation)))
+    Ok(Some(job_from_spec(
+        &control.spec,
+        generation,
+        JobStatus::Queued,
+    )))
 }
 
 #[tauri::command]
@@ -836,11 +1065,44 @@ pub async fn save_output_to_uri(
 }
 
 /// Returns (and clears) files that were handed to the app by the OS
-/// ("Open with", drag onto the icon, or a file argument) before the UI was
-/// ready to receive them.
+/// ("Open with", drag onto the icon, Android `ACTION_VIEW`/`ACTION_SEND`,
+/// or a file argument) before the UI was ready to receive them.
 #[tauri::command]
-pub fn take_pending_open(state: State<'_, AppState>) -> Vec<String> {
-    std::mem::take(&mut *state.pending_open.lock().unwrap())
+pub fn take_pending_open(app: AppHandle, state: State<'_, AppState>) -> Vec<String> {
+    #[allow(unused_mut)]
+    let mut out = std::mem::take(&mut *state.pending_open.lock().unwrap());
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(cache_dir) = app.path().app_cache_dir() {
+            let pending_file = cache_dir.join("pending_intents.json");
+            if let Ok(raw) = std::fs::read_to_string(&pending_file) {
+                let _ = std::fs::remove_file(&pending_file);
+                if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+                    let mut meta_map = state.pending_intent_meta.lock().unwrap();
+                    for item in items {
+                        if let Some(uri) = item.get("uri").and_then(|v| v.as_str()) {
+                            let name = item
+                                .get("displayName")
+                                .and_then(|v| v.as_str())
+                                .map(String::from);
+                            let size = item.get("size").and_then(|v| v.as_u64());
+                            meta_map.insert(
+                                uri.to_string(),
+                                crate::state::IntentMeta {
+                                    display_name: name,
+                                    size,
+                                },
+                            );
+                            out.push(uri.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
+    out
 }
 
 /// Frames + metadata for the preview & diff modal (videos only).
@@ -1117,7 +1379,7 @@ mod tests {
             .expect("valid batch must enqueue");
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].generation, 0);
-        assert!(matches!(jobs[0].status, JobStatus::Queued));
+        assert!(matches!(jobs[0].status, JobStatus::Ready));
         {
             let registry = state.jobs.lock().unwrap();
             let control = registry.get(&jobs[0].id).unwrap();

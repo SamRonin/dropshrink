@@ -1,3 +1,5 @@
+import { useEffect } from 'react'
+
 import { DropZone } from './components/DropZone'
 import { Footer } from './components/Footer'
 import { Header } from './components/Header'
@@ -14,6 +16,20 @@ export default function App() {
   useTauriEvents()
   useHotkeys()
   useTheme()
+
+  // Suppress native browser context menu outside editable fields so long-press
+  // on mobile or right-click on desktop feels like a native app, not a webpage.
+  useEffect(() => {
+    const onContextMenu = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+        return
+      }
+      event.preventDefault()
+    }
+    window.addEventListener('contextmenu', onContextMenu)
+    return () => window.removeEventListener('contextmenu', onContextMenu)
+  }, [])
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-ink-950">

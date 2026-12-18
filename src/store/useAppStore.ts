@@ -39,6 +39,8 @@ interface AppState {
   jobs: Job[]
   addJobs: (jobs: Job[]) => void
   applyUpdate: (update: JobUpdate) => void
+  /** Update preset on all unstarted (ready/importing) jobs. */
+  setReadyPreset: (preset: Preset) => void
   /** Reset a finished job to the queued state (retry initiated by the user). */
   resetJob: (id: string) => void
   removeJob: (id: string) => void
@@ -126,6 +128,8 @@ export const useAppStore = create<AppState>((set) => ({
                   update.etaSecs === undefined ? job.etaSecs : update.etaSecs,
                 fps: update.fps === undefined ? job.fps : update.fps,
                 kbps: update.kbps === undefined ? job.kbps : update.kbps,
+                inputSize:
+                  update.inputSize === undefined ? job.inputSize : update.inputSize,
                 outputPath:
                   update.outputPath === undefined
                     ? job.outputPath
@@ -142,6 +146,14 @@ export const useAppStore = create<AppState>((set) => ({
         ),
       }
     }),
+  setReadyPreset: (preset) =>
+    set((state) => ({
+      jobs: state.jobs.map((job) =>
+        job.status === 'ready' || job.status === 'importing'
+          ? { ...job, preset }
+          : job,
+      ),
+    })),
   resetJob: (id) =>
     set((state) => ({
       jobs: state.jobs.map((job) =>
@@ -189,6 +201,11 @@ export function activeJobCount(jobs: Job[]): number {
       j.status === 'processing' ||
       j.status === 'canceling',
   ).length
+}
+
+/** Selector helper: number of jobs ready for the user to start. */
+export function readyJobCount(jobs: Job[]): number {
+  return jobs.filter((j) => j.status === 'ready').length
 }
 
 /** Selector helper: number of finished jobs (done/error/canceled). */

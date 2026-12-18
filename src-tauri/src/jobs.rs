@@ -19,6 +19,10 @@ pub enum JobKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JobStatus {
+    /// Android `content://` URI is currently streaming into app cache.
+    Importing,
+    /// Validated and waiting in the queue for the user to click Start.
+    Ready,
     Queued,
     Probing,
     Processing,
@@ -90,6 +94,8 @@ pub struct JobUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kbps: Option<Option<u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub output_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_size: Option<Option<u64>>,
@@ -111,6 +117,7 @@ impl JobUpdate {
             eta_secs: None,
             fps: None,
             kbps: None,
+            input_size: None,
             output_path: None,
             output_size: None,
             warning: None,

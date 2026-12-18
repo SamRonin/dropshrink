@@ -7,10 +7,12 @@ import { useAppStore } from '../store/useAppStore'
 export function Footer() {
   const { t, lang } = useI18n()
   const ffmpeg = useAppStore((s) => s.ffmpeg)
-  const jobs = useAppStore((s) => s.jobs)
+  const totalCount = useAppStore((s) => s.jobs.length)
+  const doneCount = useAppStore((s) =>
+    s.jobs.reduce((acc, j) => acc + (j.status === 'done' ? 1 : 0), 0),
+  )
 
   const healthy = ffmpeg != null && ffmpeg.source !== 'none'
-  const done = jobs.filter((j) => j.status === 'done').length
 
   const engineLabel =
     ffmpeg != null && ffmpeg.version != null && ffmpeg.source !== 'none'
@@ -49,8 +51,8 @@ export function Footer() {
       <div className="flex shrink-0 items-center gap-3">
         <span className="hidden sm:inline">
           {t('footer.jobs', {
-            done: formatNumber(done, lang),
-            total: formatNumber(jobs.length, lang),
+            done: formatNumber(doneCount, lang),
+            total: formatNumber(totalCount, lang),
           })}
         </span>
         <span className="inline-flex items-center gap-1.5 text-emerald-300/80">

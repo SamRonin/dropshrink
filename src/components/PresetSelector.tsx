@@ -2,6 +2,8 @@ import { Archive, Check, Globe, Send } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 
 import type { Preset } from '../types'
+import { api } from '../lib/tauri'
+import { hapticTap } from '../lib/haptics'
 import { useI18n } from '../i18n'
 import { useAppStore } from '../store/useAppStore'
 
@@ -37,6 +39,14 @@ export function PresetSelector() {
   const { t } = useI18n()
   const preset = useAppStore((s) => s.preset)
   const setPreset = useAppStore((s) => s.setPreset)
+  const setReadyPreset = useAppStore((s) => s.setReadyPreset)
+
+  const selectPreset = (id: Preset) => {
+    hapticTap()
+    setPreset(id)
+    setReadyPreset(id)
+    api.setReadyPreset(id).catch(() => undefined)
+  }
 
   return (
     <section aria-label={t('preset.title')} className="flex flex-col gap-3">
@@ -49,7 +59,7 @@ export function PresetSelector() {
             <button
               key={option.id}
               type="button"
-              onClick={() => setPreset(option.id)}
+              onClick={() => selectPreset(option.id)}
               aria-pressed={selected}
               className={`relative rounded-2xl border p-4 text-start transition-colors duration-150 ${
                 selected

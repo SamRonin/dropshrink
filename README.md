@@ -1,8 +1,6 @@
 <p align="center">
-  <img src="assets/icon.png" alt="DropShrink" width="128" />
+  <img src="assets/logo-full.svg" alt="DropShrink" width="240" />
 </p>
-
-<h1 align="center">DropShrink</h1>
 
 <p align="center">
   <strong>فشرده‌ساز سریع و آفلاینِ ویدیو و تصویر</strong><br />
@@ -10,10 +8,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SamRonin/dropshrink/actions/workflows/build.yml"><img src="https://github.com/SamRonin/dropshrink/actions/workflows/build.yml/badge.svg" alt="Build &amp; Release" /></a>
+  <a href="https://github.com/SamRonin/dropshrink/actions/workflows/ci.yml"><img src="https://github.com/SamRonin/dropshrink/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/SamRonin/dropshrink/releases"><img src="https://img.shields.io/github/v/release/SamRonin/dropshrink" alt="Release" /></a>
   <a href="https://github.com/SamRonin/dropshrink/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-2dd4bf" alt="License: MIT" /></a>
-  <img src="https://img.shields.io/badge/Windows%20%7C%20macOS%20%7C%20Linux-2dd4bf" alt="Windows | macOS | Linux" />
+  <img src="https://img.shields.io/badge/Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-2dd4bf" alt="Windows | macOS | Linux | Android" />
   <img src="https://img.shields.io/badge/Tauri-v2-24C8DB" alt="Tauri v2" />
 </p>
 
@@ -25,7 +23,7 @@
 
 ## 📦 معرفی
 
-**DropShrink** یک برنامه دسکتاپ برای **ویندوز، مک و لینوکس** است که فشرده‌سازی ویدیو و تصویر را به یک «بکشید و رها کنید» ساده تبدیل می‌کند. موتور پردازش آن **FFmpeg** است که کاملاً روی سیستم خودتان اجرا می‌شود؛ یعنی هیچ فایلی هیچ‌وقت از کامپیوتر شما خارج نمی‌شود.
+**DropShrink** یک برنامه دسکتاپ و موبایل برای **ویندوز، مک، لینوکس و اندروید** است که فشرده‌سازی ویدیو و تصویر را به یک «بکشید و رها کنید» یا انتخاب ساده تبدیل می‌کند. موتور پردازش آن **FFmpeg** است که کاملاً روی دستگاه خودتان اجرا می‌شود؛ یعنی هیچ فایلی هیچ‌وقت از سیستم یا گوشی شما خارج نمی‌شود.
 
 کافی است فایل حجیم را در پنجره رها کنید، یک پریست انتخاب کنید (مثلاً «مخصوص تلگرام») و چند لحظه بعد خروجی سبک‌شده را تحویل بگیرید — همراه با نوار پیشرفت زنده، برآورد زمان باقی‌مانده و امکان لغو یا تلاش دوباره برای هر فایل.
 
@@ -116,6 +114,7 @@
 | 🍎 مک (Apple Silicon) | DMG |
 | 🍎 مک (Intel) | DMG |
 | 🐧 لینوکس | AppImage / DEB |
+| 🤖 اندروید | APK (`arm64-v8a`) |
 
 نسخه AppImage اطلاعات به‌روزرسانی دارد: ابزارهایی مانند [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) یا AppManager می‌توانند نسخهٔ جدید را از صفحهٔ ریلیزها پیدا کنند و فقط تغییرات را دانلود کنند.
 
@@ -149,9 +148,9 @@ sudo apt install ffmpeg
 
 ## 💡 نحوه استفاده
 
-1. فایل‌های ویدیو یا تصویر را بکشید و در پنجره رها کنید (یا `Ctrl/Cmd+O`).
-2. پریست مناسب را انتخاب کنید — «تلگرام»، «وب» یا «حداکثر فشرده‌سازی».
-3. پیشرفت هر فایل را دنبال کنید؛ در میانه راه می‌توانید پردازش را لغو کنید، فایل خطاداده را دوباره اجرا کنید یا خروجی را در پوشه نمایش دهید.
+1. فایل‌های ویدیو یا تصویر را بکشید و در پنجره رها کنید (یا `Ctrl/Cmd+O` یا دکمه انتخاب فایل در موبایل، یا از منوی «بازکردن با…» / اشتراک‌گذاری گوشی).
+2. فایل‌ها بلافاصله در صف قرار می‌گیرند؛ پریست مناسب را انتخاب کنید — «تلگرام»، «وب» یا «حداکثر فشرده‌سازی» — و روی **شروع** (یا **شروع همه**) بزنید.
+3. پیشرفت هر فایل را دنبال کنید؛ در میانه راه می‌توانید پردازش را لغو کنید، فایل خطاداده را دوباره اجرا کنید یا خروجی را ذخیره/نمایش دهید.
 4. خروجی با نام `ds-<نام-فایل>` کنار فایل اصلی (یا در پوشه خروجی انتخابی شما) ذخیره می‌شود.
 
 فرمت‌های رایج پشتیبانی می‌شوند: MP4، MKV، MOV، WebM برای ویدیو؛ JPG، PNG، WebP برای تصویر.
@@ -234,6 +233,7 @@ dropshrink/
 ## 🗺 نقشه راه
 
 - [x] تم روشن
+- [x] نسخه اندروید (APK)
 - [ ] زبان‌های بیشتر
 - [ ] پریست صوتی
 - [ ] رابط سفارشی‌سازی پریست‌ها

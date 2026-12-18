@@ -30,6 +30,12 @@ export const api = {
    */
   startJobs: (ids: string[]) => invoke<void>('start_jobs', { ids }),
 
+  /** Update preset on all unstarted (ready/importing) jobs. */
+  setReadyPreset: (preset: Preset) => invoke<void>('set_ready_preset', { preset }),
+
+  /** True only in headless packaged smoke tests (`DROPSHRINK_SMOKE_AUTOSTART=1`). */
+  shouldAutostart: () => invoke<boolean>('should_autostart'),
+
   /** Files the OS handed to the app ("Open with") that are not queued yet. */
   takePendingOpen: () => invoke<string[]>('take_pending_open'),
 
