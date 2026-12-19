@@ -28,6 +28,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      # Fail before any build or draft is created: a release APK signed with a
+      # temporary key cannot update existing installs (Android requires the same
+      # signing certificate), so the release keystore secrets are mandatory.
+      - name: Release signing keystore secrets must be configured
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Secret $name is empty. Configure the Android release keystore before tagging a release."
+              exit 1
+            fi
+          done
+
       - name: Tag must equal tauri.conf.json, package.json and Cargo.toml versions
         run: |
           TAG="${GITHUB_REF_NAME#v}"

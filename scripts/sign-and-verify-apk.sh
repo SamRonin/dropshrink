@@ -5,15 +5,18 @@
 # aligns and signs it with v1+v2+v3 APK signatures so Android Package Installer
 # accepts it on real devices, and verifies the resulting APK with `apksigner`.
 #
-# Optional environment variables for production signing:
-#   ANDROID_KEYSTORE_BASE64   — base64-encoded JKS/PKCS12 keystore
-#   ANDROID_KEYSTORE_PASSWORD — keystore password
-#   ANDROID_KEY_ALIAS         — key alias
+# The release signing key is REQUIRED. Android only installs an update over an
+# existing app when it is signed with the same certificate, so every release
+# must use the same keystore. Set these (repository secrets in release.yml):
+#   ANDROID_KEYSTORE_BASE64   — base64-encoded JKS/PKCS12 keystore (required)
+#   ANDROID_KEYSTORE_PASSWORD — keystore password (required)
+#   ANDROID_KEY_ALIAS         — key alias (required)
 #   ANDROID_KEY_PASSWORD      — key password (defaults to ANDROID_KEYSTORE_PASSWORD)
 #
-# When those secrets are absent (CI / preview draft builds), a valid self-signed
-# PKCS12 keystore is generated automatically so the APK is still properly signed
-# and installable out of the box.
+# Without ANDROID_KEYSTORE_BASE64 the script stops with an error. Only the
+# throwaway CI check (ci.yml) may sign with a temporary self-signed key, and it
+# has to opt in explicitly with DROPSHRINK_ALLOW_EPHEMERAL_KEY=1. Such an APK
+# is never a release artifact.
 #
 # Usage: bash scripts/sign-and-verify-apk.sh <input.apk> <output.apk>
 set -euo pipefail
@@ -66,10 +69,10 @@ if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
   KS_PASS="${ANDROID_KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD required with ANDROID_KEYSTORE_BASE64}"
   KEY_ALIAS="${ANDROID_KEY_ALIAS:?ANDROID_KEY_ALIAS required with ANDROID_KEYSTORE_BASE64}"
   KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
-else
-  echo "→ Generating release signing keystore via keytool…"
-  KS_PASS="dropshrink-release-key"
-  KEY_ALIAS="dropshrink"
+elif [[ "${DROPSHRINK_ALLOW_EPHEMERAL_KEY:-0}" == "1" ]]; then
+  echo "→ DROPSHRINK_ALLOW_EPHEMERAL_KEY=1: generating a TEMPORARY keystore (CI check only, not for release)…"
+  KS_PASS="$(head -c 24 /dev/urandom | base64)"
+  KEY_ALIAS="dropshrink-ephemeral"
   KEY_PASS="$KS_PASS"
   keytool -genkeypair -v \
     -keystore "$KEYSTORE" \
@@ -80,8 +83,12 @@ else
     -validity 10000 \
     -storepass "$KS_PASS" \
     -keypass "$KEY_PASS" \
-    -dname "CN=DropShrink, OU=Mobile, O=DropShrink, L=Tehran, S=Tehran, C=IR" \
+    -dname "CN=DropShrink CI, OU=CI, O=DropShrink, C=IR" \
     >/dev/null 2>&1
+else
+  echo "ERROR: ANDROID_KEYSTORE_BASE64 is not set. Refusing to sign with a temporary key:" >&2
+  echo "       every update must be signed with the same release keystore." >&2
+  exit 1
 fi
 
 ALIGNED_APK="$WORK/aligned.apk"
