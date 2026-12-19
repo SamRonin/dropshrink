@@ -135,6 +135,17 @@ pub struct IntentMeta {
     pub size: Option<u64>,
 }
 
+/// An Android `content://` import that is registered but whose byte copy has
+/// not started yet (it starts when the frontend calls `begin_imports`).
+#[cfg(target_os = "android")]
+pub struct AndroidImportSpec {
+    pub raw_uri: String,
+    pub dest_path: PathBuf,
+    pub display_name: String,
+    pub kind: JobKind,
+    pub total_size: u64,
+}
+
 /// Global application state managed by Tauri. All mutable fields use interior
 /// mutability; std mutex guards must never be held across `.await` points.
 pub struct AppState {
@@ -154,6 +165,8 @@ pub struct AppState {
     /// Optional `(displayName, size)` metadata from Android `Intent`s keyed by URI.
     #[cfg(target_os = "android")]
     pub pending_intent_meta: Mutex<HashMap<String, IntentMeta>>,
+    #[cfg(target_os = "android")]
+    pub pending_imports: Mutex<HashMap<String, AndroidImportSpec>>,
 }
 
 impl AppState {
@@ -170,6 +183,8 @@ impl AppState {
             pending_open: Mutex::new(Vec::new()),
             #[cfg(target_os = "android")]
             pending_intent_meta: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "android")]
+            pending_imports: Mutex::new(HashMap::new()),
         }
     }
 

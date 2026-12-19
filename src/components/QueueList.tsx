@@ -7,7 +7,7 @@ import { hapticTap } from '../lib/haptics'
 import { translateBackendError } from '../lib/jobActions'
 import { formatNumber } from '../lib/format'
 import { useI18n } from '../i18n'
-import { finishedJobCount, readyJobCount, useAppStore } from '../store/useAppStore'
+import { finishedJobCount, startableJobCount, useAppStore } from '../store/useAppStore'
 
 export function QueueList() {
   const { t, lang } = useI18n()
@@ -15,10 +15,12 @@ export function QueueList() {
   const clearFinished = useAppStore((s) => s.clearFinished)
   const toast = useAppStore((s) => s.toast)
   const finished = finishedJobCount(jobs)
-  const ready = readyJobCount(jobs)
+  const ready = startableJobCount(jobs)
 
   const onStartAll = () => {
-    const readyIds = jobs.filter((j) => j.status === 'ready').map((j) => j.id)
+    const readyIds = jobs
+      .filter((j) => j.status === 'ready' || j.status === 'importing')
+      .map((j) => j.id)
     if (readyIds.length === 0) return
     hapticTap()
     api

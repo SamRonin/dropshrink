@@ -1,6 +1,11 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 
-import { activeJobCount, finishedJobCount, useAppStore } from './useAppStore'
+import {
+  activeJobCount,
+  finishedJobCount,
+  startableJobCount,
+  useAppStore,
+} from './useAppStore'
 import type { Job } from '../types'
 
 function job(overrides: Partial<Job> = {}): Job {
@@ -209,6 +214,19 @@ describe('useAppStore — queue', () => {
 
 describe('useAppStore — selectors', () => {
   beforeEach(() => resetStore())
+
+  it('startableJobCount counts both ready and importing jobs', () => {
+    resetStore([
+      job({ id: '1', status: 'ready' }),
+      job({ id: '2', status: 'importing' }),
+      job({ id: '3', status: 'queued' }),
+      job({ id: '4', status: 'processing' }),
+      job({ id: '5', status: 'done', outputSize: 10 }),
+      job({ id: '6', status: 'canceled' }),
+    ])
+    const jobs = useAppStore.getState().jobs
+    expect(startableJobCount(jobs)).toBe(2)
+  })
 
   it('activeJobCount counts queued, probing and processing', () => {
     resetStore([

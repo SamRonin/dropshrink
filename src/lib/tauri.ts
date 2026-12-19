@@ -30,6 +30,10 @@ export const api = {
    */
   startJobs: (ids: string[]) => invoke<void>('start_jobs', { ids }),
 
+  /** Starts the byte copy of Android `content://` imports (no-op on desktop)
+   *  — call it only after the returned cards were added to the store. */
+  beginImports: (ids: string[]) => invoke<void>('begin_imports', { ids }),
+
   /** Update preset on all unstarted (ready/importing) jobs. */
   setReadyPreset: (preset: Preset) => invoke<void>('set_ready_preset', { preset }),
 

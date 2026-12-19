@@ -270,7 +270,8 @@ dropshrink/
 
 ## 📄 مجوز
 
-این پروژه تحت مجوز **MIT** منتشر می‌شود — جزئیات در [LICENSE](LICENSE).
+کد منبع DropShrink تحت مجوز **MIT** منتشر می‌شود — جزئیات در [LICENSE](LICENSE).
+باینری‌های همراه `ffmpeg` و `ffprobe` (شامل `x264` در اندروید و دسکتاپ، که به‌صورت فرایند مستقل اجرا می‌شوند) تحت مجوزهای متن‌باز مربوطه (**GPL v2+ / GPL v3+ / BSD-3-Clause**) توزیع می‌شوند. جزئیات کامل مجوزها و نحوهٔ دریافت سورس متناظر در [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) و [docs/ffmpeg-binaries.md](docs/ffmpeg-binaries.md) آمده است.
 
 ## ❤️ قدردانی
 
