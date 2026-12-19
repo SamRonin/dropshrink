@@ -419,13 +419,7 @@ pub(crate) fn enqueue_core(
 }
 
 #[cfg(target_os = "android")]
-struct AndroidImportSpec {
-    raw_uri: String,
-    dest_path: PathBuf,
-    display_name: String,
-    kind: JobKind,
-    total_size: u64,
-}
+use crate::state::AndroidImportSpec;
 
 #[cfg(target_os = "android")]
 fn prepare_android_import(
@@ -704,7 +698,10 @@ pub async fn enqueue_files(
                 reg.insert(id.clone(), control);
             }
             created.push(job_from_spec(&job_spec, 0, JobStatus::Importing));
-            spawn_android_import(app.clone(), spec, id, 0);
+            // The copy only starts once the frontend registered the card and
+            // called `begin_imports` (same two-phase contract as `start_jobs`),
+            // so no progress/final event can outrun the UI.
+            state.pending_imports.lock().unwrap().insert(id, spec);
         }
         return Ok(created);
     }
@@ -724,6 +721,32 @@ pub async fn enqueue_files(
         }
         Ok(created)
     }
+}
+
+/// Second phase of an Android `content://` import: the frontend calls this
+/// right after it registered the returned `importing` cards, and only then
+/// does the byte copy (and its progress events) begin. No-op on desktop.
+#[tauri::command]
+pub fn begin_imports(app: AppHandle, state: State<'_, AppState>, ids: Vec<String>) {
+    #[cfg(target_os = "android")]
+    for id in ids {
+        let Some(spec) = state.pending_imports.lock().unwrap().remove(&id) else {
+            continue;
+        };
+        let generation = {
+            let jobs = state.jobs.lock().unwrap();
+            match jobs.get(&id) {
+                Some(c) if c.status == JobStatus::Importing => Some(c.generation),
+                _ => None,
+            }
+        };
+        // Removed or canceled before the copy began: nothing to clean up.
+        if let Some(generation) = generation {
+            spawn_android_import(app.clone(), spec, id, generation);
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (app, state, ids);
 }
 
 /// Start the workers of previously enqueued jobs. Called by the frontend right
@@ -875,6 +898,9 @@ pub async fn cancel_job(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    state.pending_imports.lock().unwrap().remove(&id);
+
     let Some((kill, generation, next_status)) = cancel_core(state.inner(), &id) else {
         return Ok(());
     };
@@ -1407,6 +1433,29 @@ mod tests {
         // The unstarted job of the failed batch was removed again — no dangling
         // entry that could never run.
         assert_eq!(state.jobs.lock().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_jobs_core_marks_importing_job_for_auto_start_without_spawning() {
+        let dir = tempfile_dir("start-importing");
+        let file = dir.join("clip.mp4");
+        std::fs::write(&file, b"v").unwrap();
+
+        let state = test_state();
+        let jobs =
+            enqueue_core(&state, &[file.to_string_lossy().to_string()], Preset::Web).unwrap();
+        let id = jobs[0].id.clone();
+        state.jobs.lock().unwrap().get_mut(&id).unwrap().status = JobStatus::Importing;
+
+        let to_start = start_jobs_core(&state, std::slice::from_ref(&id)).unwrap();
+        assert!(
+            to_start.is_empty(),
+            "importing job must not spawn a worker before copy finishes"
+        );
+        let control = &state.jobs.lock().unwrap()[&id];
+        assert!(control.auto_start_after_import);
+        assert!(matches!(control.status, JobStatus::Importing));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

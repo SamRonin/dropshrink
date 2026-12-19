@@ -113,7 +113,7 @@ jobs:
 
   publish-release:
     name: Publish draft release when complete
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch != 'v0.6.0'
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch != 'v0.6.1'
     runs-on: ubuntu-latest
     permissions:
       # Least privilege: publishing the draft release is all this job needs.

@@ -59,6 +59,9 @@ export function useTauriEvents(): void {
             .then((newJobs) => {
               return api.shouldAutostart().catch(() => false).then((autostart) => {
                 store.addJobs(newJobs)
+                void api.beginImports(
+                  newJobs.filter((job) => job.status === 'importing').map((job) => job.id),
+                )
                 if (autostart) {
                   return api.startJobs(newJobs.map((job) => job.id))
                 }

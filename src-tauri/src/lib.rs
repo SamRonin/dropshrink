@@ -43,6 +43,7 @@ pub fn run() {
             commands::redetect_ffmpeg,
             commands::enqueue_files,
             commands::start_jobs,
+            commands::begin_imports,
             commands::set_ready_preset,
             commands::should_autostart,
             commands::take_pending_open,

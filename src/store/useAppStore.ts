@@ -208,6 +208,12 @@ export function readyJobCount(jobs: Job[]): number {
   return jobs.filter((j) => j.status === 'ready').length
 }
 
+/** Selector helper: jobs the user can start (ready, or still importing and
+ *  auto-starting once the import finishes). */
+export function startableJobCount(jobs: Job[]): number {
+  return jobs.filter((j) => j.status === 'ready' || j.status === 'importing').length
+}
+
 /** Selector helper: number of finished jobs (done/error/canceled). */
 export function finishedJobCount(jobs: Job[]): number {
   return jobs.filter((j) => isFinished(j.status)).length

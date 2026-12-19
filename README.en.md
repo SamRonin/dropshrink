@@ -272,7 +272,8 @@ Contributions are welcome! 🎉 See [CONTRIBUTING.md](CONTRIBUTING.md) for full 
 
 ## 📄 License
 
-Released under the **MIT** license — see [LICENSE](LICENSE).
+DropShrink's source code is released under the **MIT** license — see [LICENSE](LICENSE).
+Bundled `ffmpeg` and `ffprobe` executables (including `x264` on Android and desktop, invoked strictly as separate command-line processes) are distributed under their respective open-source licenses (**GPL v2+ / GPL v3+ / BSD-3-Clause**). Full third-party notices and Corresponding Source details live in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [docs/ffmpeg-binaries.md](docs/ffmpeg-binaries.md).
 
 ## ❤️ Credits
 

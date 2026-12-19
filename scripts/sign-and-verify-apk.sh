@@ -66,8 +66,12 @@ if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
   KS_PASS="${ANDROID_KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD required with ANDROID_KEYSTORE_BASE64}"
   KEY_ALIAS="${ANDROID_KEY_ALIAS:?ANDROID_KEY_ALIAS required with ANDROID_KEYSTORE_BASE64}"
   KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
+elif [[ "${REQUIRE_RELEASE_KEYSTORE:-0}" == "1" ]]; then
+  echo "ERROR: REQUIRE_RELEASE_KEYSTORE=1 but ANDROID_KEYSTORE_BASE64 is missing!" >&2
+  echo "Refusing to sign a release APK with a temporary throwaway keystore." >&2
+  exit 1
 else
-  echo "→ Generating release signing keystore via keytool…"
+  echo "→ Generating temporary CI signing keystore via keytool…"
   KS_PASS="dropshrink-release-key"
   KEY_ALIAS="dropshrink"
   KEY_PASS="$KS_PASS"
@@ -102,7 +106,7 @@ echo "→ Signing APK (v1 + v2 + v3 schemes) -> $OUT_APK…"
   "$ALIGNED_APK"
 
 echo "→ Verifying APK signature and zip alignment…"
-"$APKSIGNER" verify --verbose "$OUT_APK"
+"$APKSIGNER" verify --verbose --print-certs "$OUT_APK"
 "$ZIPALIGN" -c 4 "$OUT_APK"
 
 echo "✓ Signed & verified installable APK: $OUT_APK ($(du -h "$OUT_APK" | cut -f1))"

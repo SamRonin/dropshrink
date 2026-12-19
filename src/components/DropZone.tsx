@@ -49,6 +49,9 @@ export function DropZone() {
         .enqueueFiles(validPaths, preset)
         .then((newJobs) => {
           addJobs(newJobs)
+          void api.beginImports(
+            newJobs.filter((job) => job.status === 'importing').map((job) => job.id),
+          )
           hapticTap()
           toast(
             'success',
