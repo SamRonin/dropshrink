@@ -36,6 +36,7 @@ runs in CI.
 | Windows ARM64 | `aarch64-pc-windows-msvc` | Same BtbN artifact as x64 — the x64 build runs under Windows' built-in x64 emulation | (as above) | (as above) |
 | macOS Apple Silicon (native arm64) | `aarch64-apple-darwin` | [ffmpeg.martin-riedl.de](https://ffmpeg.martin-riedl.de) (listed on ffmpeg.org/download.html), release `9.1`, immutable dir `1795207104_9.1` — binaries are signed (installer notarized), x264/x265/vpx included | `ffmpeg.zip` / `ffprobe.zip` | ffmpeg: `1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1` · ffprobe: `6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd` |
 | macOS Intel | `x86_64-apple-darwin` | [evermeet.cx](https://evermeet.cx/ffmpeg/), version `9.1` (`9.1-tessus`, `--enable-gpl --enable-version3`, includes libx264/libx265/libvpx) | `ffmpeg-9.1.zip` / `ffprobe-9.1.zip` | ffmpeg: `9962f7b3c01af9ac89673c91df9ef998343a280ac0857c295e2d2a301820598a` · ffprobe: `fe81b028c213d6387a5c6b315692b3ceddcd31eb6dae55bbcae257a862573918` |
+| Android arm64-v8a | `aarch64-linux-android` | Built from source by `scripts/build-android-ffmpeg.sh`: FFmpeg `9.1`, libwebp `1.6.0`, x264 commit `b35605a` (see the license section) | `libffmpeg.so` / `libffprobe.so` (source build, not a download) | source-verified: FFmpeg and libwebp archive SHA256 checked in the script |
 
 Notes:
 
@@ -75,14 +76,53 @@ Notes:
 
 ## License considerations
 
-All pinned artifacts are GPL builds (BtbN: GPL v3, evermeet: GPL v3+, see
-`--enable-gpl --enable-version3`, martin-riedl: built with `--enable-gpl`).
-Distributing DropShrink together with
-these binaries means the bundled FFmpeg binaries remain under the GPL and
-their source must be offered to recipients (the app itself stays MIT;
-the two licenses are kept separate). The FFmpeg project requires an
-acknowledgement in the documentation — a "FFmpeg" mention with a link to
-<https://ffmpeg.org> satisfies this; the README already credits FFmpeg.
+DropShrink's own source code is MIT-licensed (see `LICENSE`). The FFmpeg,
+FFprobe, and x264 binaries that ship with the app are **separate programs**
+under their own licenses, and the app runs them as external processes. Those
+binaries are GPL-licensed, so the GPL terms apply to them, not to the MIT code.
+
+| Build | Binary | License of the binary | Why |
+| --- | --- | --- | --- |
+| Desktop (Linux, Windows) | BtbN `*-gpl` builds | GPL v3 | the `gpl` variant of BtbN's pinned builds (see the pin table) |
+| Desktop (macOS arm64) | martin-riedl build | GPL | see the pin table |
+| Desktop (macOS Intel) | evermeet.cx `9.1-tessus` | GPL v3+ | `--enable-gpl --enable-version3` |
+| Android arm64-v8a | `scripts/build-android-ffmpeg.sh` | **GPL v2 or later** | `--enable-gpl` without `--enable-version3`, `--enable-libx264` |
+
+The Android build is GPL v2 or later, not v3, because it does not pass
+`--enable-version3`. Its GPL component is **libx264**, which upstream
+licenses as GPL-2+ (a commercial license is also offered by the x264 project).
+**libwebp** is BSD-3-Clause and **zlib** has the zlib license. Those are
+permissive and don't change the GPL status of the combined binary.
+
+### Corresponding source (what must be offered)
+
+Anyone who receives a DropShrink build that contains these binaries can get
+the matching source from the locations below. They are pinned and
+checksum-verified, so the offer does not depend on a moving target:
+
+- **DropShrink (this repository, MIT):** the tag of the release, for example
+  `v0.6.1`. It includes the build scripts and patches used for the Android
+  binaries.
+- **FFmpeg 9.1** (Android, and the source of the desktop builds):
+  `https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz`, SHA256
+  `1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433`.
+- **x264** (Android): commit `b35605ace3ddf7c1a5d67a2eb553f034aef41d55` of
+  `https://code.videolan.org/videolan/x264.git`.
+- **libwebp 1.6.0** (Android): `https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz`,
+  SHA256 `e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564`.
+- **Desktop sidecars:** the BtbN and evermeet/martin-riedl artifacts listed
+  in the pin table above. Each one has a stable, versioned URL.
+
+The Android APK ships `libffmpeg.so` and `libffprobe.so`, which are native
+executables. Their GPL obligations apply to the binaries themselves: they
+must stay available with the corresponding source, and the license texts
+must be provided. The FFmpeg project asks for an acknowledgement, and the
+README credits FFmpeg with a link to <https://ffmpeg.org>.
+
+This section documents the licensing for maintainers. It is not legal
+advice. Changing the GPL build options (`--enable-gpl`, `--enable-version3`,
+`--enable-libx264`) or the pinned versions changes these obligations, so
+update this section in the same change.
 
 ## How to bump a pin (deliberate, auditable change)
 

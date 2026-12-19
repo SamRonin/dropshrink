@@ -274,6 +274,8 @@ Contributions are welcome! 🎉 See [CONTRIBUTING.md](CONTRIBUTING.md) for full 
 
 Released under the **MIT** license — see [LICENSE](LICENSE).
 
+The bundled FFmpeg/FFprobe binaries (and libx264 in the Android build) are **GPL**-licensed separate programs that DropShrink runs as external processes. Their corresponding source and license details are in [`docs/ffmpeg-binaries.md`](docs/ffmpeg-binaries.md).
+
 ## ❤️ Credits
 
 Built on the shoulders of giants:
