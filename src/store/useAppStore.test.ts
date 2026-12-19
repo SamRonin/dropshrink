@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 
-import { activeJobCount, finishedJobCount, useAppStore } from './useAppStore'
+import { activeJobCount, finishedJobCount, startableJobCount, useAppStore } from './useAppStore'
 import type { Job } from '../types'
 
 function job(overrides: Partial<Job> = {}): Job {
@@ -34,6 +34,7 @@ function resetStore(jobs: Job[] = []) {
     settings: null,
     ffmpeg: null,
     toasts: [],
+    earlyUpdates: {},
   })
 }
 
@@ -159,6 +160,42 @@ describe('useAppStore — queue', () => {
     expect(current.outputSize).toBe(200)
   })
 
+  it('an update that races ahead of registration is replayed by addJobs (Android import)', () => {
+    // Regression: the import copy can finish before the UI has the job. The
+    // final event must not be dropped, or the card stays "importing" forever.
+    resetStore([])
+    const store = useAppStore.getState()
+    store.applyUpdate({ id: 'imp', status: 'ready', progress: null, inputSize: 42 })
+    expect(useAppStore.getState().jobs).toHaveLength(0)
+
+    store.addJobs([job({ id: 'imp', status: 'importing', progress: 0 })])
+    const current = useAppStore.getState().jobs[0]
+    expect(current.status).toBe('ready')
+    expect(current.inputSize).toBe(42)
+    expect(useAppStore.getState().earlyUpdates).not.toHaveProperty('imp')
+  })
+
+  it('replayed early updates still obey the generation and finished-job guards', () => {
+    resetStore([])
+    const store = useAppStore.getState()
+    store.applyUpdate({ id: 'g', status: 'done', generation: 1, outputSize: 5 })
+    store.applyUpdate({ id: 'g', status: 'processing', generation: 0 })
+    store.addJobs([job({ id: 'g', status: 'importing', generation: 0 })])
+    const current = useAppStore.getState().jobs[0]
+    expect(current.status).toBe('done')
+    expect(current.generation).toBe(1)
+  })
+
+  it('early updates for ids that never register stay bounded', () => {
+    resetStore([])
+    const store = useAppStore.getState()
+    for (let i = 0; i < 300; i++) {
+      store.applyUpdate({ id: `ghost-${i}`, status: 'processing' })
+    }
+    expect(Object.keys(useAppStore.getState().earlyUpdates).length).toBeLessThanOrEqual(256)
+    expect(useAppStore.getState().jobs).toHaveLength(0)
+  })
+
   it('canceling keeps the card active and is not finished', () => {
     resetStore([job({ id: 'a', status: 'canceling' })])
     const jobs = useAppStore.getState().jobs
@@ -221,6 +258,18 @@ describe('useAppStore — selectors', () => {
     const jobs = useAppStore.getState().jobs
     expect(activeJobCount(jobs)).toBe(3)
     expect(finishedJobCount(jobs)).toBe(2)
+  })
+})
+
+describe('useAppStore — start all', () => {
+  it('startableJobCount includes ready and importing jobs only', () => {
+    const jobs = [
+      job({ id: 'a', status: 'ready' }),
+      job({ id: 'b', status: 'importing' }),
+      job({ id: 'c', status: 'queued' }),
+      job({ id: 'd', status: 'done' }),
+    ]
+    expect(startableJobCount(jobs)).toBe(2)
   })
 })
 

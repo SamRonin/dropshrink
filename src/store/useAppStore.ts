@@ -37,6 +37,12 @@ interface AppState {
 
   // Queue
   jobs: Job[]
+  /**
+   * Job updates that arrived before the UI registered their job (an Android
+   * import can finish before `enqueue_files` returns to the frontend). They are
+   * replayed by `addJobs` instead of being dropped. Bounded, see EARLY_UPDATE_IDS_MAX.
+   */
+  earlyUpdates: Record<string, JobUpdate[]>
   addJobs: (jobs: Job[]) => void
   applyUpdate: (update: JobUpdate) => void
   /** Update preset on all unstarted (ready/importing) jobs. */
@@ -61,6 +67,53 @@ interface AppState {
 const isFinished = (status: Job['status']) =>
   status === 'done' || status === 'error' || status === 'canceled'
 
+/** Memory guards for updates that wait for their job to be registered. */
+const EARLY_UPDATE_IDS_MAX = 256
+const EARLY_UPDATES_PER_ID_MAX = 64
+
+/**
+ * Merge one backend update into a job. Returns `null` when the update must be
+ * ignored (superseded generation, or a non-terminal event for a finished job).
+ */
+function mergeUpdate(job: Job, update: JobUpdate): Job | null {
+  // Events from a superseded attempt (older generation than the one the
+  // job is on) must be ignored entirely — a stale worker may still emit
+  // progress or a terminal event after a retry started.
+  if (update.generation !== undefined && update.generation < job.generation) {
+    return null
+  }
+  const isNewGeneration =
+    update.generation !== undefined && update.generation > job.generation
+  // A late non-terminal event (e.g. a progress tick racing with the kill
+  // of the ffmpeg process) must not un-finish a finished job. Events that
+  // open a new generation (retry) are exempt — they legitimately reset it.
+  if (
+    !isNewGeneration &&
+    isFinished(job.status) &&
+    update.status !== undefined &&
+    !isFinished(update.status)
+  ) {
+    return null
+  }
+  return {
+    ...job,
+    status: update.status ?? job.status,
+    generation:
+      update.generation !== undefined && update.generation > job.generation
+        ? update.generation
+        : job.generation,
+    progress: update.progress === undefined ? job.progress : update.progress,
+    etaSecs: update.etaSecs === undefined ? job.etaSecs : update.etaSecs,
+    fps: update.fps === undefined ? job.fps : update.fps,
+    kbps: update.kbps === undefined ? job.kbps : update.kbps,
+    inputSize: update.inputSize === undefined ? job.inputSize : update.inputSize,
+    outputPath: update.outputPath === undefined ? job.outputPath : update.outputPath,
+    outputSize: update.outputSize === undefined ? job.outputSize : update.outputSize,
+    warning: update.warning === undefined ? job.warning : update.warning,
+    error: update.error === undefined ? job.error : update.error,
+  }
+}
+
 export const useAppStore = create<AppState>((set) => ({
   lang: 'fa',
   setLang: (lang) => set({ lang }),
@@ -81,70 +134,45 @@ export const useAppStore = create<AppState>((set) => ({
   setPreviewJobId: (previewJobId) => set({ previewJobId }),
 
   jobs: [],
+  earlyUpdates: {},
   addJobs: (incoming) =>
     set((state) => {
       const known = new Set(state.jobs.map((j) => j.id))
       const fresh = incoming.filter((j) => !known.has(j.id))
-      return { jobs: [...state.jobs, ...fresh] }
+      if (fresh.length === 0) return {}
+      // Replay updates that raced ahead of registration, oldest first.
+      const earlyUpdates = { ...state.earlyUpdates }
+      const registered = fresh.map((job) => {
+        const pending = earlyUpdates[job.id]
+        if (!pending) return job
+        delete earlyUpdates[job.id]
+        return pending.reduce<Job>((current, update) => mergeUpdate(current, update) ?? current, job)
+      })
+      return { jobs: [...state.jobs, ...registered], earlyUpdates }
     }),
   applyUpdate: (update) =>
     set((state) => {
-      const target = state.jobs.find((job) => job.id === update.id)
-      // Events for jobs the UI no longer knows about (removed or cleared on
-      // either side) must never re-create or mutate phantom state.
-      if (!target) return {}
-      // Events from a superseded attempt (older generation than the one the
-      // job is on) must be ignored entirely — a stale worker may still emit
-      // progress or a terminal event after a retry started.
-      if (update.generation !== undefined && update.generation < target.generation) {
-        return {}
+      const index = state.jobs.findIndex((job) => job.id === update.id)
+      if (index === -1) {
+        // The job is not registered (yet). During an Android import the copy can
+        // finish before the UI has the job: keep the update for `addJobs`.
+        // Ids the UI never registers (removed or cleared) stay bounded.
+        const earlyUpdates = { ...state.earlyUpdates }
+        // Progress ticks can pile up; the terminal event comes last, so the
+        // oldest entries are the ones to drop.
+        const pending = [...(earlyUpdates[update.id] ?? []), update]
+        earlyUpdates[update.id] = pending.slice(-EARLY_UPDATES_PER_ID_MAX)
+        const ids = Object.keys(earlyUpdates)
+        if (ids.length > EARLY_UPDATE_IDS_MAX) {
+          delete earlyUpdates[ids[0]]
+        }
+        return { earlyUpdates }
       }
-      const isNewGeneration =
-        update.generation !== undefined && update.generation > target.generation
-      // A late non-terminal event (e.g. a progress tick racing with the kill
-      // of the ffmpeg process) must not un-finish a finished job. Events that
-      // open a new generation (retry) are exempt — they legitimately reset it.
-      if (
-        !isNewGeneration &&
-        isFinished(target.status) &&
-        update.status !== undefined &&
-        !isFinished(update.status)
-      ) {
-        return {}
-      }
-      return {
-        jobs: state.jobs.map((job) =>
-          job.id === update.id
-            ? {
-                ...job,
-                status: update.status ?? job.status,
-                generation:
-                  update.generation !== undefined && update.generation > job.generation
-                    ? update.generation
-                    : job.generation,
-                progress:
-                  update.progress === undefined ? job.progress : update.progress,
-                etaSecs:
-                  update.etaSecs === undefined ? job.etaSecs : update.etaSecs,
-                fps: update.fps === undefined ? job.fps : update.fps,
-                kbps: update.kbps === undefined ? job.kbps : update.kbps,
-                inputSize:
-                  update.inputSize === undefined ? job.inputSize : update.inputSize,
-                outputPath:
-                  update.outputPath === undefined
-                    ? job.outputPath
-                    : update.outputPath,
-                outputSize:
-                  update.outputSize === undefined
-                    ? job.outputSize
-                    : update.outputSize,
-                warning:
-                  update.warning === undefined ? job.warning : update.warning,
-                error: update.error === undefined ? job.error : update.error,
-              }
-            : job,
-        ),
-      }
+      const merged = mergeUpdate(state.jobs[index], update)
+      if (!merged) return {}
+      const jobs = state.jobs.slice()
+      jobs[index] = merged
+      return { jobs }
     }),
   setReadyPreset: (preset) =>
     set((state) => ({
@@ -206,6 +234,14 @@ export function activeJobCount(jobs: Job[]): number {
 /** Selector helper: number of jobs ready for the user to start. */
 export function readyJobCount(jobs: Job[]): number {
   return jobs.filter((j) => j.status === 'ready').length
+}
+
+/**
+ * Selector helper: jobs the user can start now — ready ones, plus ones still
+ * importing (they start as soon as their import finishes).
+ */
+export function startableJobCount(jobs: Job[]): number {
+  return jobs.filter((j) => j.status === 'ready' || j.status === 'importing').length
 }
 
 /** Selector helper: number of finished jobs (done/error/canceled). */
