@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 
-import type { AppSettings, FfmpegStatus, Job, JobUpdate, Preset } from '../types'
+import type { AppSettings, FfmpegStatus, Job, JobUpdate, Preset, ThemeMode } from '../types'
 import type { Lang } from '../i18n'
 
 export type ToastKind = 'success' | 'error' | 'info'
@@ -27,6 +27,9 @@ interface AppState {
 
   settings: AppSettings | null
   setSettings: (settings: AppSettings) => void
+
+  themePreview: ThemeMode | null
+  setThemePreview: (theme: ThemeMode | null) => void
 
   settingsOpen: boolean
   setSettingsOpen: (open: boolean) => void
@@ -72,10 +75,17 @@ export const useAppStore = create<AppState>((set) => ({
   setFfmpeg: (ffmpeg) => set({ ffmpeg }),
 
   settings: null,
-  setSettings: (settings) => set({ settings }),
+  setSettings: (settings) => set({ settings, themePreview: null }),
+
+  themePreview: null,
+  setThemePreview: (themePreview) => set({ themePreview }),
 
   settingsOpen: false,
-  setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  setSettingsOpen: (settingsOpen) =>
+    set((state) => ({
+      settingsOpen,
+      themePreview: settingsOpen ? state.themePreview : null,
+    })),
 
   previewJobId: null,
   setPreviewJobId: (previewJobId) => set({ previewJobId }),

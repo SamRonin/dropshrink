@@ -30,9 +30,25 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let stored = settings::load(app.handle());
+            let initial_theme = stored.theme;
             let mut state = state::AppState::new(stored);
             state.settings_path = settings::settings_path(app.handle());
             app.manage(state);
+
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if let Some(win) = app.get_webview_window("main") {
+                match initial_theme {
+                    settings::ThemeMode::Dark => {
+                        let _ = win.set_theme(Some(tauri::Theme::Dark));
+                    }
+                    settings::ThemeMode::Light => {
+                        let _ = win.set_theme(Some(tauri::Theme::Light));
+                    }
+                    settings::ThemeMode::System => {
+                        // Leave preferred_theme unset (None) so the window follows the OS.
+                    }
+                }
+            }
 
             // Windows and Linux pass the files as command-line arguments.
             open_files::queue(app.handle(), open_files::from_args(std::env::args()));

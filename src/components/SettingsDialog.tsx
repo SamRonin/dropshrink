@@ -39,6 +39,7 @@ export function SettingsDialog() {
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen)
   const settings = useAppStore((s) => s.settings)
   const setSettings = useAppStore((s) => s.setSettings)
+  const setThemePreview = useAppStore((s) => s.setThemePreview)
   const setFfmpeg = useAppStore((s) => s.setFfmpeg)
   const ffmpeg = useAppStore((s) => s.ffmpeg)
   const toast = useAppStore((s) => s.toast)
@@ -200,11 +201,12 @@ export function SettingsDialog() {
                         key={mode}
                         type="button"
                         aria-pressed={selected}
-                        onClick={() =>
+                        onClick={() => {
                           setDraft((current) =>
                             current ? { ...current, theme: mode } : current,
                           )
-                        }
+                          setThemePreview(mode)
+                        }}
                         className={`inline-flex h-9 items-center justify-center rounded-xl border px-3 text-xs font-medium transition-colors ${
                           selected
                             ? 'border-accent-400/60 bg-accent-400/10 text-accent-200'
