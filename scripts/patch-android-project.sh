@@ -124,6 +124,7 @@ cat > "$MAIN_KT" << EOF
 $PKG_LINE
 
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -133,6 +134,7 @@ import android.system.Os
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.core.view.WindowCompat
@@ -142,18 +144,27 @@ import java.io.File
 
 class MainActivity : TauriActivity() {
   private var cachedWebView: WebView? = null
+  private var bridgeAttached = false
+
+  private fun isSystemDark(config: Configuration = resources.configuration): Boolean =
+    (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+  private fun applySystemBars(dark: Boolean) {
+    val barColor = if (dark) Color.parseColor("#09090B") else Color.parseColor("#F3F4F6")
+    window.statusBarColor = barColor
+    window.navigationBarColor = barColor
+    WindowCompat.getInsetsController(window, window.decorView).apply {
+      isAppearanceLightStatusBars = !dark
+      isAppearanceLightNavigationBars = !dark
+    }
+  }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     Os.setenv("DROPSHRINK_NATIVE_LIB_DIR", applicationInfo.nativeLibraryDir, true)
     super.onCreate(savedInstanceState)
 
-    // Match system bars to DropShrink's dark surface
-    window.statusBarColor = Color.parseColor("#09090B")
-    window.navigationBarColor = Color.parseColor("#09090B")
-    WindowCompat.getInsetsController(window, window.decorView).apply {
-      isAppearanceLightStatusBars = false
-      isAppearanceLightNavigationBars = false
-    }
+    // Match system bars to DropShrink's initial dark surface
+    applySystemBars(true)
 
     // Route Android Back gesture/button to close open modals before exiting
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -187,6 +198,14 @@ class MainActivity : TauriActivity() {
     handleIncomingIntent(intent)
   }
 
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    super.onConfigurationChanged(newConfig)
+    findWebView(window.decorView)?.evaluateJavascript(
+      "window.dispatchEvent(new CustomEvent('dropshrink:android-theme'));",
+      null
+    )
+  }
+
   private fun findWebView(root: View?): WebView? {
     cachedWebView?.let { return it }
     if (root is WebView) {
@@ -215,6 +234,21 @@ class MainActivity : TauriActivity() {
     wv.isHorizontalScrollBarEnabled = false
     wv.isLongClickable = false
     wv.setOnLongClickListener { true }
+    if (!bridgeAttached) {
+      wv.addJavascriptInterface(
+        object {
+          @JavascriptInterface
+          fun getSystemTheme(): String = if (isSystemDark()) "dark" else "light"
+
+          @JavascriptInterface
+          fun setResolvedTheme(theme: String) {
+            runOnUiThread { applySystemBars(theme != "light") }
+          }
+        },
+        "__DROPSHRINK_ANDROID__"
+      )
+      bridgeAttached = true
+    }
   }
 
   private fun handleIncomingIntent(intent: Intent?) {

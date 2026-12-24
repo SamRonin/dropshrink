@@ -21,8 +21,7 @@
         "center": true,
         "resizable": true,
         "fullscreen": false,
-        "dragDropEnabled": true,
-        "theme": "Dark"
+        "dragDropEnabled": true
       }
     ],
     "security": {
