@@ -34,12 +34,18 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$SMOKE_DIR/config" "$SMOKE_DIR/cache" "$SMOKE_DIR/media"
+mkdir -p "$SMOKE_DIR/config" "$SMOKE_DIR/cache" "$SMOKE_DIR/media" "$SMOKE_DIR/home/Downloads"
 VIDEO_IN="$SMOKE_DIR/media/sample.mp4"
 IMAGE_IN="$SMOKE_DIR/media/sample.png"
-VIDEO_OUT="$SMOKE_DIR/media/ds-sample.mp4"
-IMAGE_OUT="$SMOKE_DIR/media/ds-sample.jpg"
+APP_DIR_OUT="$(dirname "$APP_BIN")/DropShrink"
+HOME_DL_OUT="$HOME/Downloads/DropShrink"
+SMOKE_DL_OUT="$SMOKE_DIR/home/Downloads/DropShrink"
+OUT_DIR=""
+VIDEO_OUT=""
+IMAGE_OUT=""
 APP_LOG="$SMOKE_DIR/app.log"
+
+rm -f "$APP_DIR_OUT/ds-sample.mp4" "$APP_DIR_OUT/ds-sample.jpg" "$HOME_DL_OUT/ds-sample.mp4" "$HOME_DL_OUT/ds-sample.jpg" 2>/dev/null || true
 
 echo "→ Generating real test media with $FFMPEG_BIN…"
 "$FFMPEG_BIN" -hide_banner -loglevel error -y \
@@ -55,6 +61,7 @@ echo "→ Generating real test media with $FFMPEG_BIN…"
 echo "→ Launching packaged DropShrink binary: $APP_BIN"
 if [[ "$(uname -s)" == "Linux" ]]; then
   DROPSHRINK_SMOKE_AUTOSTART=1 \
+  HOME="$SMOKE_DIR/home" \
   XDG_CONFIG_HOME="$SMOKE_DIR/config" \
   XDG_CACHE_HOME="$SMOKE_DIR/cache" \
   WEBKIT_DISABLE_COMPOSITING_MODE=1 \
@@ -77,11 +84,20 @@ while (( SECONDS < DEADLINE )); do
     cat "$APP_LOG" >&2 || true
     exit 1
   fi
-  shopt -s nullglob
-  PARTS=("$SMOKE_DIR/media/"*.part-*)
-  shopt -u nullglob
-  if [[ -s "$VIDEO_OUT" && -s "$IMAGE_OUT" && "${#PARTS[@]}" -eq 0 ]]; then
-    FINISHED=1
+  for cand in "$APP_DIR_OUT" "$SMOKE_DL_OUT" "$HOME_DL_OUT"; do
+    [[ -d "$cand" ]] || continue
+    shopt -s nullglob
+    PARTS=("$cand/"*.part-*)
+    shopt -u nullglob
+    if [[ -s "$cand/ds-sample.mp4" && -s "$cand/ds-sample.jpg" && "${#PARTS[@]}" -eq 0 ]]; then
+      OUT_DIR="$cand"
+      VIDEO_OUT="$cand/ds-sample.mp4"
+      IMAGE_OUT="$cand/ds-sample.jpg"
+      FINISHED=1
+      break
+    fi
+  done
+  if [[ "$FINISHED" == "1" ]]; then
     break
   fi
   sleep 0.5
@@ -89,8 +105,11 @@ done
 
 if [[ "$FINISHED" != "1" ]]; then
   echo "ERROR: Timed out waiting for packaged DropShrink UI + worker to compress test files." >&2
-  echo "--- Directory contents ---" >&2
-  ls -la "$SMOKE_DIR/media" >&2 || true
+  echo "--- Candidate output dirs ---" >&2
+  for cand in "$APP_DIR_OUT" "$SMOKE_DL_OUT" "$HOME_DL_OUT"; do
+    echo "[$cand]" >&2
+    ls -la "$cand" >&2 || true
+  done
   echo "--- App output log ---" >&2
   cat "$APP_LOG" >&2 || true
   exit 1
@@ -124,6 +143,7 @@ I_PROBE="$("$FFPROBE_BIN" -v error -select_streams v:0 -show_entries stream=code
 [[ "$V_PROBE" == h264,* ]] || { echo "ERROR: unexpected video probe output: $V_PROBE" >&2; exit 1; }
 [[ "$I_PROBE" == mjpeg,* ]] || { echo "ERROR: unexpected image probe output: $I_PROBE" >&2; exit 1; }
 
-echo "✓ Packaged smoke test passed:"
+echo "✓ Packaged smoke test passed (output dir: $OUT_DIR):"
 echo "  video: $V_IN_SIZE B -> $V_OUT_SIZE B ($V_PROBE)"
 echo "  image: $I_IN_SIZE B -> $I_OUT_SIZE B ($I_PROBE)"
+rm -f "$VIDEO_OUT" "$IMAGE_OUT" 2>/dev/null || true
