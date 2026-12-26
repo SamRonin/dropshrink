@@ -13,6 +13,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Build a `tokio::process::Command` that never flashes a console window on
 /// Windows.
 pub fn tokio_command(program: impl AsRef<OsStr>) -> tokio::process::Command {
+    #[allow(unused_mut)]
     let mut cmd = tokio::process::Command::new(program);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -23,6 +24,7 @@ pub fn tokio_command(program: impl AsRef<OsStr>) -> tokio::process::Command {
 /// Windows.
 #[allow(dead_code)]
 pub fn std_command(program: impl AsRef<OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
     let mut cmd = std::process::Command::new(program);
     #[cfg(windows)]
     {
