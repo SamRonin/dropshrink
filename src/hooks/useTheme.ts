@@ -24,6 +24,11 @@ function isLinuxDesktop(): boolean {
   return /Linux/i.test(navigator.userAgent) && !/Android/i.test(navigator.userAgent)
 }
 
+function isAndroidDevice(): boolean {
+  if (typeof navigator === 'undefined') return false
+  return /Android/i.test(navigator.userAgent)
+}
+
 function applyDomTheme(resolved: ResolvedTheme): void {
   const root = document.documentElement
   root.dataset.theme = resolved
@@ -93,6 +98,11 @@ export function useTheme(): void {
       const androidTheme = getAndroidBridge()?.getSystemTheme?.()
       if (androidTheme === 'light' || androidTheme === 'dark') {
         resolved = androidTheme
+      } else if (isAndroidDevice()) {
+        // On Android, Tauri/Wry's window.theme() can falsely report 'light'
+        // before the native bridge attaches. Default to 'dark' briefly and
+        // immediately re-sync when `dropshrink:android-theme` fires on attach.
+        resolved = 'dark'
       } else {
         let winTheme: string | null = null
         try {
