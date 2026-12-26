@@ -1,6 +1,14 @@
 import { create } from 'zustand'
 
-import type { AppSettings, FfmpegStatus, Job, JobUpdate, Preset, ThemeMode } from '../types'
+import type {
+  AppSettings,
+  FfmpegStatus,
+  Job,
+  JobUpdate,
+  Preset,
+  ThemeMode,
+  UpdateInfo,
+} from '../types'
 import type { Lang } from '../i18n'
 
 export type ToastKind = 'success' | 'error' | 'info'
@@ -33,6 +41,18 @@ interface AppState {
 
   settingsOpen: boolean
   setSettingsOpen: (open: boolean) => void
+
+  appVersion: string | null
+  setAppVersion: (version: string | null) => void
+
+  defaultOutputDir: string | null
+  setDefaultOutputDir: (dir: string | null) => void
+
+  // In-app updater
+  updateInfo: UpdateInfo | null
+  setUpdateInfo: (info: UpdateInfo | null) => void
+  updateModalOpen: boolean
+  setUpdateModalOpen: (open: boolean) => void
 
   // Preview & compare dialog
   previewJobId: string | null
@@ -86,6 +106,17 @@ export const useAppStore = create<AppState>((set) => ({
       settingsOpen,
       themePreview: settingsOpen ? state.themePreview : null,
     })),
+
+  appVersion: null,
+  setAppVersion: (appVersion) => set({ appVersion }),
+
+  defaultOutputDir: null,
+  setDefaultOutputDir: (defaultOutputDir) => set({ defaultOutputDir }),
+
+  updateInfo: null,
+  setUpdateInfo: (updateInfo) => set({ updateInfo }),
+  updateModalOpen: false,
+  setUpdateModalOpen: (updateModalOpen) => set({ updateModalOpen }),
 
   previewJobId: null,
   setPreviewJobId: (previewJobId) => set({ previewJobId }),

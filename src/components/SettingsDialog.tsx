@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { AnimatePresence, motion } from 'framer-motion'
-import { FolderOpen, Zap } from 'lucide-react'
+import { FolderOpen, RefreshCw, RotateCcw, Zap } from 'lucide-react'
 
 import type { AppSettings, ThemeMode, WebCodec } from '../types'
 import { api, isMobilePlatform } from '../lib/tauri'
@@ -26,11 +26,18 @@ const THEME_LABEL_KEYS: Record<ThemeMode, string> = {
 const DEFAULT_SETTINGS: AppSettings = {
   maxConcurrent: 2,
   webCodec: 'h264',
+  autoSave: true,
   outputDir: null,
   stripMetadata: true,
   hwAccel: true,
   ffmpegDir: null,
   theme: 'dark',
+  qualityMode: 'preset',
+  quality: 70,
+  targetSizeMb: null,
+  resizeWidth: null,
+  resizeHeight: null,
+  keepAspect: true,
 }
 
 export function SettingsDialog() {
@@ -42,11 +49,34 @@ export function SettingsDialog() {
   const setThemePreview = useAppStore((s) => s.setThemePreview)
   const setFfmpeg = useAppStore((s) => s.setFfmpeg)
   const ffmpeg = useAppStore((s) => s.ffmpeg)
+  const appVersion = useAppStore((s) => s.appVersion)
+  const defaultOutputDir = useAppStore((s) => s.defaultOutputDir)
+  const setUpdateInfo = useAppStore((s) => s.setUpdateInfo)
+  const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen)
   const toast = useAppStore((s) => s.toast)
 
   const [draft, setDraft] = useState<AppSettings | null>(null)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
   const panelRef = useRef<HTMLDivElement>(null)
   const isMobile = isMobilePlatform()
+
+  const checkUpdates = async () => {
+    setCheckingUpdate(true)
+    try {
+      const info = await api.checkForUpdate()
+      if (info) {
+        setUpdateInfo(info)
+        setSettingsOpen(false)
+        setUpdateModalOpen(true)
+      } else {
+        toast('success', t('settings.upToDate'))
+      }
+    } catch {
+      toast('error', t('settings.updateFailed'))
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }
 
   // Re-seed the draft from the store every time the dialog opens.
   useEffect(() => {
@@ -257,8 +287,42 @@ export function SettingsDialog() {
                 </p>
               </div>
 
-              {/* Output directory (desktop only — Android saves per file via native system dialog) */}
-              {!isMobile && (
+              {/* Auto-save toggle */}
+              <div className="flex items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-zinc-200">
+                    {t('settings.autoSave')}
+                  </p>
+                  <p className="mt-0.5 text-xs leading-relaxed text-zinc-500">
+                    {t('settings.autoSaveHint')}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={draft.autoSave}
+                  aria-label={t('settings.autoSave')}
+                  onClick={() =>
+                    setDraft((current) =>
+                      current ? { ...current, autoSave: !current.autoSave } : current,
+                    )
+                  }
+                  className={`relative h-6 w-10 shrink-0 rounded-full transition-colors ${
+                    draft.autoSave ? 'bg-accent-500' : 'bg-overlay/10'
+                  }`}
+                >
+                  <span
+                    className={`absolute top-0.5 start-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                      draft.autoSave
+                        ? 'translate-x-4 rtl:-translate-x-4'
+                        : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* Output directory */}
+              {draft.autoSave && (
                 <div>
                   <p className="text-sm font-medium text-zinc-200">
                     {t('settings.outputDir')}
@@ -268,16 +332,33 @@ export function SettingsDialog() {
                       dir="ltr"
                       className="min-w-0 flex-1 truncate rounded-lg bg-ink-900 px-3 py-2 font-mono text-xs text-zinc-400"
                     >
-                      {draft.outputDir ?? t('settings.outputDirAuto')}
+                      {draft.outputDir ?? defaultOutputDir ?? t('settings.outputDirAuto')}
                     </p>
-                    <button
-                      type="button"
-                      onClick={() => void pickOutputDir()}
-                      className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-overlay/5 px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-overlay/10"
-                    >
-                      <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                      {t('settings.outputDirPick')}
-                    </button>
+                    {!isMobile && (
+                      <button
+                        type="button"
+                        onClick={() => void pickOutputDir()}
+                        className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-overlay/5 px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-overlay/10"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                        {t('settings.outputDirPick')}
+                      </button>
+                    )}
+                    {draft.outputDir && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraft((current) =>
+                            current ? { ...current, outputDir: null } : current,
+                          )
+                        }
+                        title={t('settings.outputDirReset')}
+                        aria-label={t('settings.outputDirReset')}
+                        className="icon-btn shrink-0"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    )}
                   </div>
                   <p className="mt-1.5 text-xs text-zinc-500">
                     {t('settings.outputDirHint')}
@@ -392,6 +473,30 @@ export function SettingsDialog() {
                   </p>
                 </div>
               )}
+
+              {/* App version & update check */}
+              <div className="flex items-center justify-between gap-3 border-t border-overlay/[0.06] pt-4">
+                <div>
+                  <p className="text-sm font-medium text-zinc-200">
+                    {t('settings.version')}
+                  </p>
+                  <p dir="ltr" className="mt-0.5 font-mono text-xs text-zinc-400">
+                    v{appVersion ?? '0.7.0'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={checkingUpdate}
+                  onClick={() => void checkUpdates()}
+                  className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-overlay/5 px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-overlay/10 disabled:opacity-60"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${checkingUpdate ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  {checkingUpdate ? t('settings.checkingUpdate') : t('settings.checkUpdate')}
+                </button>
+              </div>
             </div>
 
             {/* Footer */}

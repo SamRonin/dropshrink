@@ -1,6 +1,13 @@
 import { useEffect, useRef } from 'react'
 
-import { api, listenJobUpdate, listenOpenFilesPending } from '../lib/tauri'
+import {
+  api,
+  getAndroidBridge,
+  isMobilePlatform,
+  listenJobUpdate,
+  listenOpenFilesPending,
+  mimeTypeForFile,
+} from '../lib/tauri'
 import { translateBackendError } from '../lib/jobActions'
 import { formatNumber } from '../lib/format'
 import { useAppStore } from '../store/useAppStore'
@@ -25,7 +32,30 @@ export function useTauriEvents(): void {
     let active = true
     // Store actions are created once inside `create()` — grabbing them via
     // getState() keeps this effect dependency-free and the subscription stable.
-    const { setSettings, setFfmpeg, applyUpdate, toast } = useAppStore.getState()
+    const {
+      setSettings,
+      setFfmpeg,
+      setAppVersion,
+      setDefaultOutputDir,
+      setUpdateInfo,
+      setUpdateModalOpen,
+      applyUpdate,
+      toast,
+    } = useAppStore.getState()
+
+    api
+      .getAppVersion()
+      .then((ver) => {
+        if (active) setAppVersion(ver)
+      })
+      .catch(() => undefined)
+
+    api
+      .getDefaultOutputDir()
+      .then((dir) => {
+        if (active) setDefaultOutputDir(dir)
+      })
+      .catch(() => undefined)
 
     api
       .getSettings()
@@ -35,6 +65,21 @@ export function useTauriEvents(): void {
       .catch((err: unknown) => {
         console.error('[dropshrink] get_settings failed:', err)
       })
+
+    // Silently check GitHub Releases for a newer version on startup.
+    // Offline/network failures are ignored because DropShrink is offline-first.
+    const updateTimer = window.setTimeout(() => {
+      if (!active) return
+      api
+        .checkForUpdate()
+        .then((info) => {
+          if (active && info) {
+            setUpdateInfo(info)
+            setUpdateModalOpen(true)
+          }
+        })
+        .catch(() => undefined)
+    }, 2500)
 
     api
       .detectFfmpeg()
@@ -89,6 +134,28 @@ export function useTauriEvents(): void {
 
     const unlistenPromise = listenJobUpdate((update) => {
       applyUpdate(update)
+      if (
+        isMobilePlatform() &&
+        update.status === 'done' &&
+        update.outputSize != null
+      ) {
+        const store = useAppStore.getState()
+        if (store.settings?.autoSave !== false) {
+          const job = store.jobs.find((j) => j.id === update.id)
+          const outputPath = update.outputPath ?? job?.outputPath
+          if (outputPath) {
+            const fileName = outputPath.split(/[\\/]/).pop() ?? `ds-${job?.fileName ?? 'output'}`
+            const res = getAndroidBridge()?.saveToDownloads?.(
+              outputPath,
+              fileName,
+              mimeTypeForFile(fileName),
+            )
+            if (res === 'ok') {
+              store.toast('success', tRef.current('toast.autoSaved'))
+            }
+          }
+        }
+      }
     })
 
     const unlistenOpenPromise = listenOpenFilesPending(drainOpenFiles)
@@ -99,6 +166,7 @@ export function useTauriEvents(): void {
 
     return () => {
       active = false
+      window.clearTimeout(updateTimer)
       window.removeEventListener('dropshrink:android-intent', onAndroidIntent)
       unlistenPromise
         .then((unlisten) => unlisten())

@@ -248,7 +248,7 @@ async fn run_encode(
     total_secs: Option<f64>,
     on_update: Arc<dyn Fn(JobUpdate) + Send + Sync>,
 ) -> EncodeOutcome {
-    let mut child = match tokio::process::Command::new(ffmpeg_path)
+    let mut child = match crate::proc::tokio_command(ffmpeg_path)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -498,12 +498,17 @@ async fn run_attempt<R: Runtime>(
         .rsplit_once('.')
         .map(|(stem, _)| stem.to_string())
         .unwrap_or_else(|| spec.file_name.clone());
-    let dir: PathBuf = match settings.output_dir.as_ref() {
-        Some(custom) => PathBuf::from(custom),
-        None => Path::new(&spec.input_path)
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(".")),
+    let dir: PathBuf = if !settings.auto_save {
+        crate::settings::staging_output_dir(app)
+    } else if cfg!(target_os = "android") {
+        // Android stages the encoded file in app cache; the MediaStore bridge
+        // immediately exports it to `Download/DropShrink` when the job finishes.
+        crate::settings::staging_output_dir(app)
+    } else {
+        match settings.output_dir.as_ref().filter(|d| !d.trim().is_empty()) {
+            Some(custom) => PathBuf::from(custom),
+            None => crate::settings::resolve_default_output_dir(app),
+        }
     };
     let (output, temp_output) = match reserve_output_path(&dir, &stem, ext) {
         Ok(paths) => paths,
@@ -565,7 +570,7 @@ async fn run_attempt<R: Runtime>(
                     spec.preset,
                     &spec.input_path,
                     &temp_output.to_string_lossy(),
-                    settings_eff.strip_metadata,
+                    &settings_eff,
                     media.as_ref().and_then(|m| m.fps),
                 )
             } else {
@@ -573,7 +578,7 @@ async fn run_attempt<R: Runtime>(
                     spec.preset,
                     &spec.input_path,
                     &temp_output.to_string_lossy(),
-                    settings_eff.strip_metadata,
+                    &settings_eff,
                 )
             };
             presets::EncodePlan {

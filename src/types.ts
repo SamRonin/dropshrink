@@ -80,17 +80,47 @@ export interface FfmpegStatus {
 
 export type WebCodec = 'h264' | 'vp9'
 
+export type QualityMode = 'preset' | 'quality' | 'targetsize'
+
 /** `system` follows the operating system's light/dark setting. */
 export type ThemeMode = 'dark' | 'light' | 'system'
 
 export interface AppSettings {
   maxConcurrent: number
   webCodec: WebCodec
+  autoSave: boolean
   outputDir: string | null
   stripMetadata: boolean
   hwAccel: boolean
   ffmpegDir: string | null
   theme: ThemeMode
+  qualityMode: QualityMode
+  quality: number
+  targetSizeMb: number | null
+  resizeWidth: number | null
+  resizeHeight: number | null
+  keepAspect: boolean
+}
+
+export interface UpdateInfo {
+  version: string
+  currentVersion: string
+  releaseNotes: string
+  releaseUrl: string
+  assetName: string | null
+  assetUrl: string | null
+  assetSize: number | null
+}
+
+export interface UpdateProgress {
+  downloaded: number
+  total: number | null
+  percent: number | null
+}
+
+export interface InstallResult {
+  action: 'restarting' | 'opened' | 'android_install'
+  path: string
 }
 
 /** Frames + dimensions for the video preview & diff modal. */

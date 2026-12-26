@@ -88,9 +88,13 @@ echo "→ Cloning x264 ($X264_COMMIT)…"
 git clone --depth 1 https://code.videolan.org/videolan/x264.git "$WORK/x264"
 cd "$WORK/x264"
 git fetch --depth 1 origin "$X264_COMMIT" && git checkout "$X264_COMMIT"
-CC="$CC" AR="$AR" RANLIB="$RANLIB" STRIP="$STRIP" \
+X264_ASM_FLAG=""
+if [[ "$ABI" != "arm64-v8a" ]]; then
+  X264_ASM_FLAG="--disable-asm"
+fi
+CC="$CC" AS="$CC" AR="$AR" RANLIB="$RANLIB" STRIP="$STRIP" \
   ./configure --host="$TARGET" --prefix="$PREFIX" \
-  --enable-static --disable-cli --disable-asm --enable-pic
+  --enable-static --disable-cli $X264_ASM_FLAG --enable-pic
 make -j"$(nproc)"
 make install
 
@@ -130,14 +134,26 @@ cd "$WORK/ffmpeg-${FFMPEG_VER}"
   --enable-zlib \
   --disable-vulkan \
   --disable-avdevice \
+  --disable-devices \
   --disable-network \
+  --disable-postproc \
   --disable-ffplay \
   --disable-doc \
+  --disable-htmlpages \
+  --disable-manpages \
+  --disable-podpages \
+  --disable-txtpages \
   --disable-debug \
   --disable-shared \
   --enable-static \
-  --extra-cflags="-I$PREFIX/include -O3 -fPIE" \
-  --extra-ldflags="-L$PREFIX/lib -Wl,-z,max-page-size=16384" \
+  --disable-encoders \
+  --enable-encoder=libx264,libwebp,aac,mjpeg,png,gif,bmp,rawvideo,wrapped_avframe \
+  --disable-muxers \
+  --enable-muxer=mp4,mov,webp,image2,gif,mjpeg,null \
+  --disable-protocols \
+  --enable-protocol=file,pipe \
+  --extra-cflags="-I$PREFIX/include -O3 -fPIE -ffunction-sections -fdata-sections" \
+  --extra-ldflags="-L$PREFIX/lib -Wl,-z,max-page-size=16384 -Wl,--gc-sections" \
   --extra-ldexeflags="-pie" \
   || {
     echo "ERROR: FFmpeg ./configure failed — last 120 lines of ffbuild/config.log:" >&2

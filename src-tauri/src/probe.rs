@@ -33,7 +33,7 @@ fn parse_rational(raw: &str) -> Option<f32> {
 }
 
 pub async fn probe(ffprobe_path: &str, input: &Path) -> Result<MediaInfo, String> {
-    let output = tokio::process::Command::new(ffprobe_path)
+    let output = crate::proc::tokio_command(ffprobe_path)
         .args([
             "-v",
             "error",
@@ -69,7 +69,7 @@ pub async fn probe_cancellable(
     ffprobe_path: &str,
     input: &Path,
 ) -> Result<MediaInfo, String> {
-    let mut child = match tokio::process::Command::new(ffprobe_path)
+    let mut child = match crate::proc::tokio_command(ffprobe_path)
         .args([
             "-v",
             "error",

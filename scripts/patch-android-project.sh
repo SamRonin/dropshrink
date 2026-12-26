@@ -64,24 +64,96 @@ PYEOF
   echo "✓ Patched $GRADLE (useLegacyPackaging = true inside android block)"
 fi
 
-# 3. Patch AndroidManifest.xml with singleTask + VIEW/SEND/SEND_MULTIPLE intent filters
-if [[ -f "$MANIFEST" ]] && ! grep -q "android.intent.action.SEND" "$MANIFEST"; then
-  python3 - "$MANIFEST" << 'PYEOF'
+# 3. Patch AndroidManifest.xml with REQUEST_INSTALL_PACKAGES, FileProvider, singleTask + VIEW/SEND/SEND_MULTIPLE intent filters
+if [[ -f "$MANIFEST" ]]; then
+  python3 - "$MANIFEST" "$ANDROID_DIR/app/src/main/res/xml" << 'PYEOF'
 import re, sys, pathlib
 
 p = pathlib.Path(sys.argv[1])
+xml_dir = pathlib.Path(sys.argv[2])
+xml_dir.mkdir(parents=True, exist_ok=True)
 src = p.read_text()
 
-# Ensure singleTask launchMode on MainActivity so onNewIntent receives subsequent files
-if 'android:launchMode=' not in src:
-    src = re.sub(
-        r'(<activity\b[^>]*android:name="[^"]*MainActivity")',
-        r'\1\n            android:launchMode="singleTask"',
-        src,
-        count=1,
-    )
+# Ensure REQUEST_INSTALL_PACKAGES permission exists for in-app APK updates
+if "android.permission.REQUEST_INSTALL_PACKAGES" not in src:
+    perm_line = '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n'
+    src = src.replace("<application", perm_line + "    <application", 1)
 
-intent_filters = """
+# Reuse existing FileProvider if present, otherwise register one safely
+provider_auth = "${applicationId}.fileprovider"
+fp_match = re.search(
+    r'<provider\b[^>]*android:name="androidx\.core\.content\.FileProvider"[^>]*>.*?</provider>',
+    src,
+    flags=re.S,
+)
+if fp_match:
+    block = fp_match.group(0)
+    auth_m = re.search(r'android:authorities="([^"]+)"', block)
+    if auth_m:
+        provider_auth = auth_m.group(1)
+    res_m = re.search(r'android:resource="@xml/([^"]+)"', block)
+    paths_name = res_m.group(1) if res_m else "file_paths"
+    paths_file = xml_dir / f"{paths_name}.xml"
+    if paths_file.exists():
+        px = paths_file.read_text()
+        if 'path="updates/"' not in px:
+            px = px.replace(
+                "</paths>",
+                '    <cache-path name="dropshrink_updates" path="updates/" />\n</paths>',
+                1,
+            )
+            paths_file.write_text(px)
+    else:
+        paths_file.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<paths>\n'
+            '    <cache-path name="dropshrink_updates" path="updates/" />\n'
+            '    <external-path name="external_files" path="." />\n'
+            '</paths>\n'
+        )
+else:
+    paths_file = xml_dir / "dropshrink_file_paths.xml"
+    paths_file.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<paths>\n'
+        '    <cache-path name="dropshrink_updates" path="updates/" />\n'
+        '</paths>\n'
+    )
+    provider_block = (
+        '\n        <provider\n'
+        '            android:name="androidx.core.content.FileProvider"\n'
+        '            android:authorities="${applicationId}.fileprovider"\n'
+        '            android:exported="false"\n'
+        '            android:grantUriPermissions="true">\n'
+        '            <meta-data\n'
+        '                android:name="android.support.FILE_PROVIDER_PATHS"\n'
+        '                android:resource="@xml/dropshrink_file_paths" />\n'
+        '        </provider>\n'
+    )
+    src = src.replace("</application>", provider_block + "    </application>", 1)
+
+# Persist the resolved authority in res/values/dropshrink_provider.xml so Kotlin matches it exactly
+values_dir = xml_dir.parent / "values"
+values_dir.mkdir(parents=True, exist_ok=True)
+resolved_auth_note = provider_auth.replace("${applicationId}", "")
+(values_dir / "dropshrink_provider.xml").write_text(
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    '<resources>\n'
+    f'    <string name="dropshrink_fp_suffix" translatable="false">{resolved_auth_note}</string>\n'
+    '</resources>\n'
+)
+
+if "android.intent.action.SEND" not in src:
+    # Ensure singleTask launchMode on MainActivity so onNewIntent receives subsequent files
+    if 'android:launchMode=' not in src:
+        src = re.sub(
+            r'(<activity\b[^>]*android:name="[^"]*MainActivity")',
+            r'\1\n            android:launchMode="singleTask"',
+            src,
+            count=1,
+        )
+
+    intent_filters = """
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -104,11 +176,12 @@ intent_filters = """
                 <data android:mimeType="image/*" />
             </intent-filter>"""
 
-# Insert before closing </activity> of MainActivity
-src = src.replace("</activity>", intent_filters + "\n        </activity>", 1)
+    # Insert before closing </activity> of MainActivity
+    src = src.replace("</activity>", intent_filters + "\n        </activity>", 1)
+
 p.write_text(src)
 PYEOF
-  echo "✓ Patched $MANIFEST (singleTask + VIEW/SEND/SEND_MULTIPLE intent filters)"
+  echo "✓ Patched $MANIFEST (updater permissions/FileProvider + singleTask + intent filters)"
 fi
 
 # 4. Patch MainActivity.kt with native WebView settings, Back handling, and Intent URI forwarding
@@ -123,13 +196,17 @@ PKG_LINE="$(grep -m1 '^package ' "$MAIN_KT")"
 cat > "$MAIN_KT" << EOF
 $PKG_LINE
 
+import android.content.ContentValues
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.system.Os
 import android.view.KeyEvent
 import android.view.View
@@ -137,10 +214,13 @@ import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 
 class MainActivity : TauriActivity() {
   private var cachedWebView: WebView? = null
@@ -243,6 +323,83 @@ class MainActivity : TauriActivity() {
           @JavascriptInterface
           fun setResolvedTheme(theme: String) {
             runOnUiThread { applySystemBars(theme != "light") }
+          }
+
+          @JavascriptInterface
+          fun saveToDownloads(cachePath: String, fileName: String, mimeType: String): String {
+            return try {
+              val src = File(cachePath)
+              if (!src.exists()) return "error:file_not_found"
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                  put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                  put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                  put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/DropShrink")
+                  put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                  ?: return "error:mediastore_insert_failed"
+                contentResolver.openOutputStream(uri)?.use { out ->
+                  FileInputStream(src).use { input -> input.copyTo(out, 256 * 1024) }
+                } ?: return "error:mediastore_stream_failed"
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+                "ok"
+              } else {
+                @Suppress("DEPRECATION")
+                val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DropShrink")
+                if (!dir.exists()) dir.mkdirs()
+                var dest = File(dir, fileName)
+                var counter = 1
+                val dot = fileName.lastIndexOf('.')
+                val base = if (dot > 0) fileName.substring(0, dot) else fileName
+                val ext = if (dot > 0) fileName.substring(dot) else ""
+                while (dest.exists()) {
+                  dest = File(dir, "\$base-\$counter\$ext")
+                  counter++
+                }
+                FileInputStream(src).use { input ->
+                  FileOutputStream(dest).use { out -> input.copyTo(out, 256 * 1024) }
+                }
+                "ok"
+              }
+            } catch (e: Exception) {
+              "error:\${e.message ?: "save_failed"}"
+            }
+          }
+
+          @JavascriptInterface
+          fun installApk(apkPath: String): String {
+            return try {
+              val apkFile = File(apkPath)
+              if (!apkFile.exists()) return "error:apk_not_found"
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                val permIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                  data = Uri.parse("package:\$packageName")
+                  addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(permIntent)
+                return "permission_required"
+              }
+              val suffix = try {
+                val id = resources.getIdentifier("dropshrink_fp_suffix", "string", packageName)
+                if (id != 0) getString(id) else ".fileprovider"
+              } catch (_: Exception) {
+                ".fileprovider"
+              }
+              val authority = packageName + suffix
+              val uri = FileProvider.getUriForFile(this@MainActivity, authority, apkFile)
+              val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+              }
+              startActivity(installIntent)
+              "ok"
+            } catch (e: Exception) {
+              "error:\${e.message ?: "install_failed"}"
+            }
           }
         },
         "__DROPSHRINK_ANDROID__"

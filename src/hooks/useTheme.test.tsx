@@ -28,11 +28,18 @@ function makeSettings(theme: ThemeMode): AppSettings {
   return {
     maxConcurrent: 2,
     webCodec: 'h264',
+    autoSave: true,
     outputDir: null,
     stripMetadata: true,
     hwAccel: true,
     ffmpegDir: null,
     theme,
+    qualityMode: 'preset',
+    quality: 70,
+    targetSizeMb: null,
+    resizeWidth: null,
+    resizeHeight: null,
+    keepAspect: true,
   }
 }
 
