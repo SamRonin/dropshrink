@@ -4,7 +4,12 @@ import { AnimatePresence, motion } from 'framer-motion'
 import { FolderOpen, RefreshCw, RotateCcw, Zap } from 'lucide-react'
 
 import type { AppSettings, ThemeMode, WebCodec } from '../types'
-import { api, isMobilePlatform } from '../lib/tauri'
+import {
+  api,
+  formatOutputDirLabel,
+  getAndroidBridge,
+  isMobilePlatform,
+} from '../lib/tauri'
 import { translateBackendError } from '../lib/jobActions'
 import { formatNumber } from '../lib/format'
 import { useI18n } from '../i18n'
@@ -102,7 +107,26 @@ export function SettingsDialog() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [settingsOpen, setSettingsOpen])
 
+  // Receive SAF folder selections returned from Android's native OpenDocumentTree picker.
+  useEffect(() => {
+    const onFolderPicked = (event: Event) => {
+      const detail = (event as CustomEvent<{ uri?: string; label?: string }>).detail
+      if (detail?.uri) {
+        setDraft((current) =>
+          current ? { ...current, outputDir: detail.uri ?? null } : current,
+        )
+      }
+    }
+    window.addEventListener('dropshrink:android-folder-picked', onFolderPicked)
+    return () => window.removeEventListener('dropshrink:android-folder-picked', onFolderPicked)
+  }, [])
+
   const pickOutputDir = async () => {
+    const androidPicker = getAndroidBridge()?.pickSaveFolder
+    if (androidPicker) {
+      androidPicker()
+      return
+    }
     try {
       const result = await openDialog({ directory: true })
       if (typeof result === 'string') {
@@ -332,18 +356,18 @@ export function SettingsDialog() {
                       dir="ltr"
                       className="min-w-0 flex-1 truncate rounded-lg bg-ink-900 px-3 py-2 font-mono text-xs text-zinc-400"
                     >
-                      {draft.outputDir ?? defaultOutputDir ?? t('settings.outputDirAuto')}
+                      {draft.outputDir
+                        ? formatOutputDirLabel(draft.outputDir)
+                        : (defaultOutputDir ?? t('settings.outputDirAuto'))}
                     </p>
-                    {!isMobile && (
-                      <button
-                        type="button"
-                        onClick={() => void pickOutputDir()}
-                        className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-overlay/5 px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-overlay/10"
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                        {t('settings.outputDirPick')}
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => void pickOutputDir()}
+                      className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-overlay/5 px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-overlay/10"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                      {t('settings.outputDirPick')}
+                    </button>
                     {draft.outputDir && (
                       <button
                         type="button"

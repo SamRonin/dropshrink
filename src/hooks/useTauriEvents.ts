@@ -145,18 +145,28 @@ export function useTauriEvents(): void {
           const outputPath = update.outputPath ?? job?.outputPath
           if (outputPath) {
             const fileName = outputPath.split(/[\\/]/).pop() ?? `ds-${job?.fileName ?? 'output'}`
-            const res = getAndroidBridge()?.saveToDownloads?.(
-              outputPath,
-              fileName,
-              mimeTypeForFile(fileName),
-            )
-            if (res === 'ok') {
-              store.toast('success', tRef.current('toast.autoSaved'))
+            const treeUri = store.settings?.outputDir ?? ''
+            const bridge = getAndroidBridge()
+            if (bridge?.autoSaveFile) {
+              bridge.autoSaveFile(outputPath, fileName, mimeTypeForFile(fileName), treeUri)
+            } else if (bridge?.saveToDownloads) {
+              bridge.saveToDownloads(outputPath, fileName, mimeTypeForFile(fileName))
             }
           }
         }
       }
     })
+
+    const onAndroidSaveResult = (event: Event) => {
+      const detail = (event as CustomEvent<{ ok?: boolean; error?: string; folder?: string }>).detail
+      const store = useAppStore.getState()
+      if (detail?.ok) {
+        store.toast('success', tRef.current('toast.autoSaved'))
+      } else if (detail?.error) {
+        store.toast('error', detail.error)
+      }
+    }
+    window.addEventListener('dropshrink:android-save-result', onAndroidSaveResult)
 
     const unlistenOpenPromise = listenOpenFilesPending(drainOpenFiles)
     const onAndroidIntent = () => drainOpenFiles()
@@ -168,6 +178,7 @@ export function useTauriEvents(): void {
       active = false
       window.clearTimeout(updateTimer)
       window.removeEventListener('dropshrink:android-intent', onAndroidIntent)
+      window.removeEventListener('dropshrink:android-save-result', onAndroidSaveResult)
       unlistenPromise
         .then((unlisten) => unlisten())
         .catch(() => undefined)

@@ -115,8 +115,31 @@ export function listenUpdateProgress(
 export interface AndroidBridge {
   getSystemTheme?: () => string
   setResolvedTheme?: (theme: string) => void
+  pickSaveFolder?: () => void
+  autoSaveFile?: (
+    cachePath: string,
+    fileName: string,
+    mimeType: string,
+    treeUri: string,
+  ) => string
   saveToDownloads?: (cachePath: string, fileName: string, mimeType: string) => string
+  registerPreviewVideo?: (filePath: string) => string
   installApk?: (apkPath: string) => string
+}
+
+export function formatOutputDirLabel(dir: string): string {
+  if (!dir.startsWith('content://')) return dir
+  try {
+    const decoded = decodeURIComponent(dir)
+    const treeMarker = '/tree/'
+    const idx = decoded.indexOf(treeMarker)
+    if (idx === -1) return dir
+    const docId = decoded.slice(idx + treeMarker.length).split('/')[0]
+    const colon = docId.indexOf(':')
+    return colon >= 0 && colon + 1 < docId.length ? docId.slice(colon + 1) : docId
+  } catch {
+    return dir
+  }
 }
 
 export function getAndroidBridge(): AndroidBridge | null {

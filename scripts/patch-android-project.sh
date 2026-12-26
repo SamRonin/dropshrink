@@ -79,6 +79,25 @@ if "android.permission.REQUEST_INSTALL_PACKAGES" not in src:
     perm_line = '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n'
     src = src.replace("<application", perm_line + "    <application", 1)
 
+# Register network_security_config.xml allowing cleartext ONLY to loopback 127.0.0.1
+# so the local HTTP byte-range server can stream seekable preview videos to <video>.
+nsc_file = xml_dir / "dropshrink_network_security_config.xml"
+nsc_file.write_text(
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    '<network-security-config>\n'
+    '    <domain-config cleartextTrafficPermitted="true">\n'
+    '        <domain includeSubdomains="false">127.0.0.1</domain>\n'
+    '        <domain includeSubdomains="false">localhost</domain>\n'
+    '    </domain-config>\n'
+    '</network-security-config>\n'
+)
+if "android:networkSecurityConfig=" not in src:
+    src = src.replace(
+        "<application",
+        '<application\n        android:networkSecurityConfig="@xml/dropshrink_network_security_config"',
+        1,
+    )
+
 # Reuse existing FileProvider if present, otherwise register one safely
 provider_auth = "${applicationId}.fileprovider"
 fp_match = re.search(
@@ -196,6 +215,7 @@ PKG_LINE="$(grep -m1 '^package ' "$MAIN_KT")"
 cat > "$MAIN_KT" << EOF
 $PKG_LINE
 
+import android.app.UiModeManager
 import android.content.ContentValues
 import android.content.Intent
 import android.content.res.Configuration
@@ -204,30 +224,79 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.system.Os
-import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.io.RandomAccessFile
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URLDecoder
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : TauriActivity() {
   private var cachedWebView: WebView? = null
   private var bridgeAttached = false
+  private var mediaServer: ServerSocket? = null
+  private var mediaServerPort = 0
+  private val mediaServerToken = UUID.randomUUID().toString().replace("-", "")
+  private val allowedPreviewVideos = ConcurrentHashMap<String, String>()
 
-  private fun isSystemDark(config: Configuration = resources.configuration): Boolean =
-    (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+  private val folderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+    if (uri == null) return@registerForActivityResult
+    try {
+      val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+      contentResolver.takePersistableUriPermission(uri, flags)
+    } catch (_: Exception) {
+    }
+    val uriStr = JSONObject.quote(uri.toString())
+    val label = JSONObject.quote(formatTreeLabel(uri))
+    dispatchJs("window.dispatchEvent(new CustomEvent('dropshrink:android-folder-picked', { detail: { uri: \$uriStr, label: \$label } }));")
+  }
+
+  private fun formatTreeLabel(uri: Uri): String {
+    return try {
+      val docId = DocumentsContract.getTreeDocumentId(uri)
+      val decoded = URLDecoder.decode(docId, "UTF-8")
+      val idx = decoded.indexOf(':')
+      if (idx >= 0 && idx + 1 < decoded.length) decoded.substring(idx + 1) else decoded
+    } catch (_: Exception) {
+      uri.toString()
+    }
+  }
+
+  private fun dispatchJs(script: String) {
+    runOnUiThread {
+      findWebView(window.decorView)?.evaluateJavascript(script, null)
+    }
+  }
+
+  private fun isSystemDark(): Boolean {
+    val cfg = applicationContext.resources.configuration
+    val mask = cfg.uiMode and Configuration.UI_MODE_NIGHT_MASK
+    if (mask == Configuration.UI_MODE_NIGHT_YES) return true
+    if (mask == Configuration.UI_MODE_NIGHT_NO) return false
+    val uiModeManager = getSystemService(UiModeManager::class.java)
+    return uiModeManager?.nightMode == UiModeManager.MODE_NIGHT_YES
+  }
 
   private fun applySystemBars(dark: Boolean) {
     val barColor = if (dark) Color.parseColor("#09090B") else Color.parseColor("#F3F4F6")
@@ -239,12 +308,129 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private fun ensureMediaServer(): Int {
+    if (mediaServer != null && mediaServerPort > 0) return mediaServerPort
+    synchronized(this) {
+      if (mediaServer != null && mediaServerPort > 0) return mediaServerPort
+      val server = ServerSocket(0, 8, InetAddress.getLoopbackAddress())
+      mediaServer = server
+      mediaServerPort = server.localPort
+      Thread {
+        while (!server.isClosed) {
+          val client = try {
+            server.accept()
+          } catch (_: Exception) {
+            break
+          }
+          Thread { handleMediaClient(client) }.start()
+        }
+      }.apply { isDaemon = true }.start()
+      return mediaServerPort
+    }
+  }
+
+  private fun mimeForPath(path: String): String {
+    val ext = path.substringAfterLast('.', "").lowercase()
+    return when (ext) {
+      "mp4", "m4v" -> "video/mp4"
+      "webm" -> "video/webm"
+      "mkv" -> "video/x-matroska"
+      "mov" -> "video/quicktime"
+      "avi" -> "video/x-msvideo"
+      "3gp" -> "video/3gpp"
+      else -> "application/octet-stream"
+    }
+  }
+
+  private fun handleMediaClient(socket: Socket) {
+    socket.use { s ->
+      try {
+        s.soTimeout = 10_000
+        val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+        val requestLine = reader.readLine() ?: return
+        val parts = requestLine.split(" ")
+        if (parts.size < 2) return
+        val method = parts[0].uppercase()
+        val rawTarget = parts[1].substringBefore('?')
+        var rangeHeader: String? = null
+        while (true) {
+          val line = reader.readLine() ?: break
+          if (line.isEmpty()) break
+          if (line.startsWith("Range:", ignoreCase = true)) {
+            rangeHeader = line.substringAfter(':').trim()
+          }
+        }
+        val prefix = "/media/\$mediaServerToken/"
+        if (!rawTarget.startsWith(prefix)) return
+        val id = rawTarget.removePrefix(prefix)
+        val filePath = allowedPreviewVideos[id] ?: return
+        val file = File(filePath)
+        if (!file.isFile) return
+        val total = file.length()
+        if (total <= 0L) return
+        val mime = mimeForPath(filePath)
+        var start = 0L
+        var end = total - 1L
+        var partial = false
+        if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+          val spec = rangeHeader.removePrefix("bytes=").substringBefore(',').trim()
+          val bounds = spec.split("-")
+          if (bounds.size == 2) {
+            if (bounds[0].isNotEmpty()) {
+              start = bounds[0].toLongOrNull()?.coerceIn(0L, (total - 1L).coerceAtLeast(0L)) ?: 0L
+              if (bounds[1].isNotEmpty()) {
+                end = bounds[1].toLongOrNull()?.coerceIn(start, (total - 1L).coerceAtLeast(0L)) ?: (total - 1L)
+              }
+              partial = true
+            } else if (bounds[1].isNotEmpty()) {
+              val suffix = bounds[1].toLongOrNull() ?: 0L
+              start = (total - suffix).coerceAtLeast(0L)
+              end = total - 1L
+              partial = true
+            }
+          }
+        }
+        val contentLength = (end - start + 1L).coerceAtLeast(0L)
+        val out = s.getOutputStream()
+        val status = if (partial) "206 Partial Content" else "200 OK"
+        val headers = StringBuilder()
+          .append("HTTP/1.1 \$status\r\n")
+          .append("Content-Type: \$mime\r\n")
+          .append("Accept-Ranges: bytes\r\n")
+          .append("Content-Length: \$contentLength\r\n")
+          .append("Cache-Control: no-store\r\n")
+          .append("Connection: close\r\n")
+        if (partial) {
+          headers.append("Content-Range: bytes \$start-\$end/\$total\r\n")
+        }
+        headers.append("\r\n")
+        out.write(headers.toString().toByteArray(Charsets.UTF_8))
+        if (method != "HEAD" && contentLength > 0L) {
+          RandomAccessFile(file, "r").use { raf ->
+            raf.seek(start)
+            val buf = ByteArray(64 * 1024)
+            var remaining = contentLength
+            while (remaining > 0L) {
+              val toRead = minOf(buf.size.toLong(), remaining).toInt()
+              val read = raf.read(buf, 0, toRead)
+              if (read <= 0) break
+              out.write(buf, 0, read)
+              remaining -= read
+            }
+          }
+        }
+        out.flush()
+      } catch (_: Exception) {
+      }
+    }
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     Os.setenv("DROPSHRINK_NATIVE_LIB_DIR", applicationInfo.nativeLibraryDir, true)
     super.onCreate(savedInstanceState)
 
-    // Match system bars to DropShrink's initial dark surface
-    applySystemBars(true)
+    // Match system bars to the actual system theme on launch
+    applySystemBars(isSystemDark())
 
     // Route Android Back gesture/button to close open modals before exiting
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -268,8 +454,24 @@ class MainActivity : TauriActivity() {
       }
     })
 
-    window.decorView.post { configureWebView() }
+    ensureWebViewConfigured(0)
     handleIncomingIntent(intent)
+  }
+
+  override fun onResume() {
+    super.onResume()
+    ensureWebViewConfigured(0)
+    if (bridgeAttached) {
+      dispatchJs("window.dispatchEvent(new CustomEvent('dropshrink:android-theme'));")
+    }
+  }
+
+  override fun onDestroy() {
+    try {
+      mediaServer?.close()
+    } catch (_: Exception) {
+    }
+    super.onDestroy()
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -280,10 +482,7 @@ class MainActivity : TauriActivity() {
 
   override fun onConfigurationChanged(newConfig: Configuration) {
     super.onConfigurationChanged(newConfig)
-    findWebView(window.decorView)?.evaluateJavascript(
-      "window.dispatchEvent(new CustomEvent('dropshrink:android-theme'));",
-      null
-    )
+    dispatchJs("window.dispatchEvent(new CustomEvent('dropshrink:android-theme'));")
   }
 
   private fun findWebView(root: View?): WebView? {
@@ -301,13 +500,72 @@ class MainActivity : TauriActivity() {
     return null
   }
 
-  private fun configureWebView() {
-    val wv = findWebView(window.decorView) ?: return
+  private fun ensureWebViewConfigured(attempt: Int) {
+    if (bridgeAttached) return
+    val wv = findWebView(window.decorView)
+    if (wv != null) {
+      configureWebView(wv)
+    } else if (attempt < 40) {
+      window.decorView.postDelayed({ ensureWebViewConfigured(attempt + 1) }, 80L)
+    }
+  }
+
+  private fun saveFileToTree(src: File, treeUriStr: String, fileName: String, mimeType: String): String {
+    val treeUri = Uri.parse(treeUriStr)
+    val docId = DocumentsContract.getTreeDocumentId(treeUri)
+    val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+    val createdUri = DocumentsContract.createDocument(contentResolver, parentDocUri, mimeType, fileName)
+      ?: return "error:saf_create_failed"
+    contentResolver.openOutputStream(createdUri)?.use { out ->
+      FileInputStream(src).use { input -> input.copyTo(out, 256 * 1024) }
+    } ?: return "error:saf_stream_failed"
+    return "ok"
+  }
+
+  private fun saveFileToDownloads(src: File, fileName: String, mimeType: String): String {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      val values = ContentValues().apply {
+        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+        put(MediaStore.Downloads.MIME_TYPE, mimeType)
+        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/DropShrink")
+        put(MediaStore.Downloads.IS_PENDING, 1)
+      }
+      val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        ?: return "error:mediastore_insert_failed"
+      contentResolver.openOutputStream(uri)?.use { out ->
+        FileInputStream(src).use { input -> input.copyTo(out, 256 * 1024) }
+      } ?: return "error:mediastore_stream_failed"
+      values.clear()
+      values.put(MediaStore.Downloads.IS_PENDING, 0)
+      contentResolver.update(uri, values, null, null)
+      "ok"
+    } else {
+      @Suppress("DEPRECATION")
+      val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DropShrink")
+      if (!dir.exists()) dir.mkdirs()
+      var dest = File(dir, fileName)
+      var counter = 1
+      val dot = fileName.lastIndexOf('.')
+      val base = if (dot > 0) fileName.substring(0, dot) else fileName
+      val ext = if (dot > 0) fileName.substring(dot) else ""
+      while (dest.exists()) {
+        dest = File(dir, "\$base-\$counter\$ext")
+        counter++
+      }
+      FileInputStream(src).use { input ->
+        FileOutputStream(dest).use { out -> input.copyTo(out, 256 * 1024) }
+      }
+      "ok"
+    }
+  }
+
+  private fun configureWebView(wv: WebView) {
     wv.settings.apply {
       setSupportZoom(false)
       builtInZoomControls = false
       displayZoomControls = false
       textZoom = 100
+      mediaPlaybackRequiresUserGesture = false
     }
     wv.overScrollMode = View.OVER_SCROLL_NEVER
     wv.isVerticalScrollBarEnabled = false
@@ -326,46 +584,58 @@ class MainActivity : TauriActivity() {
           }
 
           @JavascriptInterface
-          fun saveToDownloads(cachePath: String, fileName: String, mimeType: String): String {
-            return try {
-              val src = File(cachePath)
-              if (!src.exists()) return "error:file_not_found"
-              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                  put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                  put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                  put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/DropShrink")
-                  put(MediaStore.Downloads.IS_PENDING, 1)
-                }
-                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                  ?: return "error:mediastore_insert_failed"
-                contentResolver.openOutputStream(uri)?.use { out ->
-                  FileInputStream(src).use { input -> input.copyTo(out, 256 * 1024) }
-                } ?: return "error:mediastore_stream_failed"
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                contentResolver.update(uri, values, null, null)
-                "ok"
-              } else {
-                @Suppress("DEPRECATION")
-                val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DropShrink")
-                if (!dir.exists()) dir.mkdirs()
-                var dest = File(dir, fileName)
-                var counter = 1
-                val dot = fileName.lastIndexOf('.')
-                val base = if (dot > 0) fileName.substring(0, dot) else fileName
-                val ext = if (dot > 0) fileName.substring(dot) else ""
-                while (dest.exists()) {
-                  dest = File(dir, "\$base-\$counter\$ext")
-                  counter++
-                }
-                FileInputStream(src).use { input ->
-                  FileOutputStream(dest).use { out -> input.copyTo(out, 256 * 1024) }
-                }
-                "ok"
+          fun pickSaveFolder() {
+            runOnUiThread {
+              try {
+                folderPicker.launch(null)
+              } catch (e: Exception) {
+                val msg = JSONObject.quote(e.message ?: "picker_failed")
+                dispatchJs("window.dispatchEvent(new CustomEvent('dropshrink:android-save-result', { detail: { ok: false, error: \$msg } }));")
               }
-            } catch (e: Exception) {
-              "error:\${e.message ?: "save_failed"}"
+            }
+          }
+
+          @JavascriptInterface
+          fun autoSaveFile(cachePath: String, fileName: String, mimeType: String, treeUri: String): String {
+            Thread {
+              val res = try {
+                val src = File(cachePath)
+                if (!src.exists()) {
+                  "error:file_not_found"
+                } else if (treeUri.startsWith("content://")) {
+                  saveFileToTree(src, treeUri, fileName, mimeType)
+                } else {
+                  saveFileToDownloads(src, fileName, mimeType)
+                }
+              } catch (e: Exception) {
+                "error:\${e.message ?: "save_failed"}"
+              }
+              val ok = res == "ok"
+              val errJson = JSONObject.quote(res)
+              val labelJson = JSONObject.quote(
+                if (treeUri.startsWith("content://")) formatTreeLabel(Uri.parse(treeUri)) else "Download/DropShrink"
+              )
+              dispatchJs("window.dispatchEvent(new CustomEvent('dropshrink:android-save-result', { detail: { ok: \$ok, error: \$errJson, folder: \$labelJson } }));")
+            }.start()
+            return "started"
+          }
+
+          @JavascriptInterface
+          fun saveToDownloads(cachePath: String, fileName: String, mimeType: String): String {
+            return autoSaveFile(cachePath, fileName, mimeType, "")
+          }
+
+          @JavascriptInterface
+          fun registerPreviewVideo(filePath: String): String {
+            return try {
+              val f = File(filePath)
+              if (!f.isFile) return ""
+              val port = ensureMediaServer()
+              val id = allowedPreviewVideos.entries.firstOrNull { it.value == filePath }?.key
+                ?: UUID.randomUUID().toString().replace("-", "").also { allowedPreviewVideos[it] = filePath }
+              "http://127.0.0.1:\$port/media/\$mediaServerToken/\$id"
+            } catch (_: Exception) {
+              ""
             }
           }
 
@@ -405,6 +675,8 @@ class MainActivity : TauriActivity() {
         "__DROPSHRINK_ANDROID__"
       )
       bridgeAttached = true
+      dispatchJs("window.dispatchEvent(new CustomEvent('dropshrink:android-theme'));")
+      dispatchJs("window.dispatchEvent(new CustomEvent('dropshrink:android-intent'));")
     }
   }
 

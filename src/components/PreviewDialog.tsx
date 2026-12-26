@@ -21,7 +21,7 @@ import {
 } from 'lucide-react'
 
 import type { Job } from '../types'
-import { api } from '../lib/tauri'
+import { api, getAndroidBridge } from '../lib/tauri'
 import { translateBackendError } from '../lib/jobActions'
 import {
   formatBytes,
@@ -215,6 +215,7 @@ function DualVideoPlayer({
   const [playing, setPlaying] = useState(false)
   const [time, setTime] = useState(0)
   const [duration, setDuration] = useState(0)
+  const [videoError, setVideoError] = useState(false)
 
   const toggle = () => {
     const a = originalRef.current
@@ -225,10 +226,16 @@ function DualVideoPlayer({
       b.pause()
       setPlaying(false)
     } else {
+      setVideoError(false)
       b.currentTime = a.currentTime
-      void a.play()
-      void b.play()
-      setPlaying(true)
+      void Promise.allSettled([a.play(), b.play()]).then((results) => {
+        if (results.some((r) => r.status === 'fulfilled')) {
+          setPlaying(true)
+        } else {
+          setVideoError(true)
+          setPlaying(false)
+        }
+      })
     }
   }
 
@@ -266,12 +273,13 @@ function DualVideoPlayer({
             src={originalUrl}
             muted
             playsInline
-            preload="metadata"
+            preload="auto"
             className="max-h-[34vh] w-full bg-black object-contain"
             onLoadedMetadata={(e) => {
               const d = e.currentTarget.duration
               if (Number.isFinite(d)) setDuration(d)
             }}
+            onError={() => setVideoError(true)}
             onPlay={() => setPlaying(true)}
             onPause={() => setPlaying(false)}
           />
@@ -283,11 +291,18 @@ function DualVideoPlayer({
             src={compressedUrl}
             muted
             playsInline
-            preload="metadata"
+            preload="auto"
             className="max-h-[34vh] w-full bg-black object-contain"
+            onError={() => setVideoError(true)}
           />
         </div>
       </div>
+
+      {videoError && (
+        <p className="mt-2 text-center text-xs text-rose-300">
+          {t('error.preview_decode')}
+        </p>
+      )}
 
       {/* shared transport */}
       <div className="mt-3 flex items-center gap-3">
@@ -604,8 +619,14 @@ export function PreviewDialog() {
 
           {inputPath && outputPath && !loading && !failed && (
             <DualVideoPlayer
-              originalUrl={convertFileSrc(inputPath)}
-              compressedUrl={convertFileSrc(outputPath)}
+              originalUrl={
+                getAndroidBridge()?.registerPreviewVideo?.(inputPath) ||
+                convertFileSrc(inputPath)
+              }
+              compressedUrl={
+                getAndroidBridge()?.registerPreviewVideo?.(outputPath) ||
+                convertFileSrc(outputPath)
+              }
               originalLabel={t('preview.original')}
               compressedLabel={t('preview.compressed')}
             />
