@@ -39,13 +39,16 @@ VIDEO_IN="$SMOKE_DIR/media/sample.mp4"
 IMAGE_IN="$SMOKE_DIR/media/sample.png"
 APP_DIR_OUT="$(dirname "$APP_BIN")/DropShrink"
 HOME_DL_OUT="$HOME/Downloads/DropShrink"
+HOME_OUT="$HOME/DropShrink"
 SMOKE_DL_OUT="$SMOKE_DIR/home/Downloads/DropShrink"
+SMOKE_DOC_OUT="$SMOKE_DIR/home/Documents/DropShrink"
+SMOKE_HOME_OUT="$SMOKE_DIR/home/DropShrink"
 OUT_DIR=""
 VIDEO_OUT=""
 IMAGE_OUT=""
 APP_LOG="$SMOKE_DIR/app.log"
 
-rm -f "$APP_DIR_OUT/ds-sample.mp4" "$APP_DIR_OUT/ds-sample.jpg" "$HOME_DL_OUT/ds-sample.mp4" "$HOME_DL_OUT/ds-sample.jpg" 2>/dev/null || true
+rm -f "$APP_DIR_OUT/ds-sample.mp4" "$APP_DIR_OUT/ds-sample.jpg" "$HOME_DL_OUT/ds-sample.mp4" "$HOME_DL_OUT/ds-sample.jpg" "$HOME_OUT/ds-sample.mp4" "$HOME_OUT/ds-sample.jpg" 2>/dev/null || true
 
 echo "→ Generating real test media with $FFMPEG_BIN…"
 "$FFMPEG_BIN" -hide_banner -loglevel error -y \
@@ -84,7 +87,7 @@ while (( SECONDS < DEADLINE )); do
     cat "$APP_LOG" >&2 || true
     exit 1
   fi
-  for cand in "$APP_DIR_OUT" "$SMOKE_DL_OUT" "$HOME_DL_OUT"; do
+  for cand in "$APP_DIR_OUT" "$SMOKE_DL_OUT" "$SMOKE_DOC_OUT" "$SMOKE_HOME_OUT" "$HOME_DL_OUT" "$HOME_OUT"; do
     [[ -d "$cand" ]] || continue
     shopt -s nullglob
     PARTS=("$cand/"*.part-*)
@@ -106,10 +109,12 @@ done
 if [[ "$FINISHED" != "1" ]]; then
   echo "ERROR: Timed out waiting for packaged DropShrink UI + worker to compress test files." >&2
   echo "--- Candidate output dirs ---" >&2
-  for cand in "$APP_DIR_OUT" "$SMOKE_DL_OUT" "$HOME_DL_OUT"; do
+  for cand in "$APP_DIR_OUT" "$SMOKE_DL_OUT" "$SMOKE_DOC_OUT" "$SMOKE_HOME_OUT" "$HOME_DL_OUT" "$HOME_OUT"; do
     echo "[$cand]" >&2
     ls -la "$cand" >&2 || true
   done
+  echo "--- Smoke home dir ---" >&2
+  ls -la "$SMOKE_DIR/home" >&2 || true
   echo "--- App output log ---" >&2
   cat "$APP_LOG" >&2 || true
   exit 1

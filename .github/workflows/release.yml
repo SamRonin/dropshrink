@@ -10,6 +10,13 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      only_target:
+        description: 'Build only a single target triple (leave empty for all)'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -23,6 +30,7 @@ concurrency:
 jobs:
   verify:
     name: Verify tag matches project versions
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -59,28 +67,39 @@ jobs:
             fi
           fi
 
+  plan:
+    name: Plan build matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+      has_desktop: ${{ steps.set.outputs.has_desktop }}
+    steps:
+      - id: set
+        env:
+          ONLY_TARGET: ${{ inputs.only_target || '' }}
+        run: |
+          FULL='[{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","bundles":"appimage deb"},{"os":"windows-latest","target":"x86_64-pc-windows-msvc"},{"os":"windows-11-arm","target":"aarch64-pc-windows-msvc"},{"os":"macos-26","target":"aarch64-apple-darwin"},{"os":"macos-26","target":"x86_64-apple-darwin"}]'
+          if [ -z "$ONLY_TARGET" ]; then
+            FILTERED="$FULL"
+          else
+            FILTERED="$(echo "$FULL" | jq -c --arg t "$ONLY_TARGET" '[.[] | select(.target == $t)]')"
+          fi
+          COUNT="$(echo "$FILTERED" | jq 'length')"
+          echo "matrix={\"include\":$FILTERED}" >> "$GITHUB_OUTPUT"
+          if [ "$COUNT" -gt 0 ]; then
+            echo "has_desktop=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_desktop=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build (${{ matrix.os }} / ${{ matrix.target }})
-    needs: verify
+    needs: [verify, plan]
+    if: always() && (needs.verify.result == 'success' || needs.verify.result == 'skipped') && needs.plan.result == 'success' && needs.plan.outputs.has_desktop == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            bundles: 'appimage deb'
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: windows-11-arm
-            target: aarch64-pc-windows-msvc
-          - os: macos-26
-            target: aarch64-apple-darwin
-          # macos-13 runners were retired by GitHub and macos-15 can starve
-          # under heavy demand; macos-26 is the current arm64 image. Build the
-          # Intel bundle by cross-compiling from the same arm64 runner.
-          - os: macos-26
-            target: x86_64-apple-darwin
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
 
     steps:
       - name: Checkout repository
@@ -222,6 +241,7 @@ jobs:
   android:
     name: Build (Android / arm64-v8a APK)
     needs: verify
+    if: always() && (needs.verify.result == 'success' || needs.verify.result == 'skipped') && (github.event_name == 'push' || inputs.only_target == '' || inputs.only_target == 'aarch64-linux-android')
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
