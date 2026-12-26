@@ -4,9 +4,12 @@ import { listen } from '@tauri-apps/api/event'
 import type {
   AppSettings,
   FfmpegStatus,
+  InstallResult,
   Job,
   JobUpdate,
   Preset,
+  UpdateInfo,
+  UpdateProgress,
   VideoPreview,
 } from '../types'
 
@@ -62,11 +65,24 @@ export const api = {
   updateSettings: (settings: AppSettings) =>
     invoke<void>('update_settings', { settings }),
 
+  getDefaultOutputDir: () => invoke<string>('get_default_output_dir'),
+
+  getAppVersion: () => invoke<string>('get_app_version'),
+
+  checkForUpdate: () => invoke<UpdateInfo | null>('check_for_update'),
+
+  downloadAndInstallUpdate: (assetUrl: string, assetName: string) =>
+    invoke<InstallResult>('download_and_install_update', { assetUrl, assetName }),
+
   revealPath: (path: string) => invoke<void>('reveal_path', { path }),
 
   /** Save a compressed output file to a user-chosen content:// URI on Android. */
   saveOutputToUri: (sourcePath: string, destUri: string) =>
     invoke<void>('save_output_to_uri', { sourcePath, destUri }),
+
+  /** Copy a compressed output file to a user-chosen filesystem path on desktop. */
+  saveOutputToPath: (sourcePath: string, destPath: string) =>
+    invoke<void>('save_output_to_path', { sourcePath, destPath }),
 
   /** Verify preview files exist/are readable and grant asset-protocol access. */
   preparePreview: (input: string, output: string | null) =>
@@ -87,6 +103,56 @@ export function listenJobUpdate(
 /** Fires when the OS hands new files to the running app. */
 export function listenOpenFilesPending(handler: () => void): Promise<() => void> {
   return listen('open-files-pending', () => handler())
+}
+
+/** Subscribe to live download progress events from the in-app updater. */
+export function listenUpdateProgress(
+  handler: (progress: UpdateProgress) => void,
+): Promise<() => void> {
+  return listen<UpdateProgress>('update-progress', (event) => handler(event.payload))
+}
+
+export interface AndroidBridge {
+  getSystemTheme?: () => string
+  setResolvedTheme?: (theme: string) => void
+  saveToDownloads?: (cachePath: string, fileName: string, mimeType: string) => string
+  installApk?: (apkPath: string) => string
+}
+
+export function getAndroidBridge(): AndroidBridge | null {
+  if (typeof window === 'undefined') return null
+  const b = (window as unknown as { __DROPSHRINK_ANDROID__?: AndroidBridge })
+    .__DROPSHRINK_ANDROID__
+  return b ?? null
+}
+
+export function mimeTypeForFile(fileName: string): string {
+  switch (fileExtension(fileName)) {
+    case 'mp4':
+    case 'm4v':
+      return 'video/mp4'
+    case 'webm':
+      return 'video/webm'
+    case 'mkv':
+      return 'video/x-matroska'
+    case 'mov':
+      return 'video/quicktime'
+    case 'avi':
+      return 'video/x-msvideo'
+    case 'jpg':
+    case 'jpeg':
+      return 'image/jpeg'
+    case 'png':
+      return 'image/png'
+    case 'webp':
+      return 'image/webp'
+    case 'gif':
+      return 'image/gif'
+    case 'avif':
+      return 'image/avif'
+    default:
+      return 'application/octet-stream'
+  }
 }
 
 export const VIDEO_EXTENSIONS = [

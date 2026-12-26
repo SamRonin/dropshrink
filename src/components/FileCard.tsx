@@ -86,7 +86,10 @@ export const FileCard = memo(
   const resetJob = useAppStore((s) => s.resetJob)
   const removeJob = useAppStore((s) => s.removeJob)
   const setPreviewJobId = useAppStore((s) => s.setPreviewJobId)
+  const autoSave = useAppStore((s) => s.settings?.autoSave ?? true)
   const toast = useAppStore((s) => s.toast)
+
+  const useSaveAction = isMobilePlatform() || !autoSave
 
   const visual = statusVisual(job.status, t)
   const StatusIcon = visual.icon
@@ -114,7 +117,7 @@ export const FileCard = memo(
 
   const onReveal = async () => {
     const target = job.outputPath ?? job.inputPath
-    if (isMobilePlatform() && job.outputPath) {
+    if (useSaveAction && job.outputPath) {
       try {
         const fileName = job.outputPath.split(/[\\/]/).pop() ?? `ds-${job.fileName}`
         const ext = fileExtension(fileName)
@@ -123,7 +126,11 @@ export const FileCard = memo(
           filters: ext ? [{ name: ext.toUpperCase(), extensions: [ext] }] : undefined,
         })
         if (!destUri) return
-        await api.saveOutputToUri(job.outputPath, destUri)
+        if (isMobilePlatform() || destUri.startsWith('content://')) {
+          await api.saveOutputToUri(job.outputPath, destUri)
+        } else {
+          await api.saveOutputToPath(job.outputPath, destUri)
+        }
         toast('success', t('toast.saved'))
       } catch (err) {
         const msg = String(err)
@@ -334,10 +341,10 @@ export const FileCard = memo(
             <button
               type="button"
               className="icon-btn"
-              aria-label={isMobilePlatform() ? t('card.save') : t('card.showInFolder')}
+              aria-label={useSaveAction ? t('card.save') : t('card.showInFolder')}
               onClick={() => void onReveal()}
             >
-              {isMobilePlatform() ? (
+              {useSaveAction ? (
                 <Download className="h-4 w-4" aria-hidden="true" />
               ) : (
                 <FolderOpen className="h-4 w-4" aria-hidden="true" />

@@ -461,7 +461,7 @@ fn prepare_android_import(
         .map(|m| (m.display_name, m.size))
         .unwrap_or((None, None));
     let total_size = meta_size
-        .or_else(|| reader.metadata().ok().map(|m| m.len()))
+        .or_else(|| reader.metadata().ok().map(|m| m.len()).filter(|&l| l > 0))
         .or_else(|| reader.seek(SeekFrom::End(0)).ok())
         .unwrap_or(0);
 
@@ -531,10 +531,15 @@ fn spawn_android_import(app: AppHandle, spec: AndroidImportSpec, job_id: String,
                 .open(fp, read_opts)
                 .map_err(|e| format!("file_not_readable: {raw_uri} ({e})"))?;
 
-            let mut writer = std::fs::File::create(&dest_path)
-                .map_err(|e| format!("file_not_readable: {raw_uri} ({e})"))?;
+            let mut writer = std::io::BufWriter::with_capacity(
+                2 * 1024 * 1024,
+                std::fs::File::create(&dest_path)
+                    .map_err(|e| format!("file_not_readable: {raw_uri} ({e})"))?,
+            );
 
-            let mut buf = vec![0u8; 256 * 1024];
+            // 2 MiB buffer dramatically cuts ContentResolver IPC round-trips
+            // for large videos/photos on Android.
+            let mut buf = vec![0u8; 2 * 1024 * 1024];
             let mut copied: u64 = 0;
             let mut last_emit = Instant::now();
 
@@ -554,7 +559,7 @@ fn spawn_android_import(app: AppHandle, spec: AndroidImportSpec, job_id: String,
                     .map_err(|e| format!("file_not_readable: {raw_uri} ({e})"))?;
                 copied += n as u64;
 
-                if total_size > 0 && last_emit.elapsed() >= Duration::from_millis(120) {
+                if total_size > 0 && last_emit.elapsed() >= Duration::from_millis(150) {
                     last_emit = Instant::now();
                     let pct = ((copied as f64 / total_size as f64) * 99.0).clamp(0.0, 99.0) as f32;
                     runner::apply_emit(
@@ -660,7 +665,15 @@ pub async fn enqueue_files(
         let mut android_imports: Vec<AndroidImportSpec> = Vec::new();
         for p in &paths {
             if p.starts_with("content://") {
-                android_imports.push(prepare_android_import(&app, state.inner(), p)?);
+                let app_clone = app.clone();
+                let raw_clone = p.clone();
+                let spec = tauri::async_runtime::spawn_blocking(move || {
+                    let st = app_clone.state::<AppState>();
+                    prepare_android_import(&app_clone, st.inner(), &raw_clone)
+                })
+                .await
+                .map_err(|e| format!("import_join_failed: {e}"))??;
+                android_imports.push(spec);
             } else {
                 normal_entries.push((p.clone(), None));
             }
@@ -708,17 +721,26 @@ pub async fn enqueue_files(
 
     #[cfg(not(target_os = "android"))]
     {
-        let entries: Vec<(String, Option<String>)> = paths.into_iter().map(|p| (p, None)).collect();
-        let resolved_paths: Vec<String> = entries.iter().map(|(p, _)| p.clone()).collect();
-        let created = enqueue_named_core(state.inner(), &entries, preset)?;
+        let app_clone = app.clone();
+        let created = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<Job>, String> {
+            let st = app_clone.state::<AppState>();
+            let entries: Vec<(String, Option<String>)> =
+                paths.into_iter().map(|p| (p, None)).collect();
+            let resolved_paths: Vec<String> = entries.iter().map(|(p, _)| p.clone()).collect();
+            let created = enqueue_named_core(st.inner(), &entries, preset)?;
 
-        if let Err(err) = allow_asset_batch(&app, &resolved_paths) {
-            let mut jobs = state.jobs.lock().unwrap();
-            for job in &created {
-                jobs.remove(&job.id);
+            if let Err(err) = allow_asset_batch(&app_clone, &resolved_paths) {
+                let mut jobs = st.jobs.lock().unwrap();
+                for job in &created {
+                    jobs.remove(&job.id);
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
+            Ok(created)
+        })
+        .await
+        .map_err(|e| format!("enqueue_join_failed: {e}"))??;
+        let _ = state;
         Ok(created)
     }
 }
@@ -1049,6 +1071,48 @@ pub async fn update_settings(state: State<'_, AppState>, settings: Settings) -> 
 }
 
 #[tauri::command]
+pub fn get_default_output_dir(app: AppHandle) -> String {
+    settings::resolve_default_output_dir(&app)
+        .to_string_lossy()
+        .to_string()
+}
+
+#[tauri::command]
+pub fn get_app_version() -> String {
+    crate::updater::current_version()
+}
+
+#[tauri::command]
+pub async fn check_for_update() -> Result<Option<crate::updater::UpdateInfo>, String> {
+    crate::updater::check_for_update().await
+}
+
+#[tauri::command]
+pub async fn download_and_install_update(
+    app: AppHandle,
+    asset_url: String,
+    asset_name: String,
+) -> Result<crate::updater::InstallResult, String> {
+    crate::updater::download_and_install(&app, asset_url, asset_name).await
+}
+
+#[tauri::command]
+pub async fn save_output_to_path(source_path: String, dest_path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dest = Path::new(&dest_path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("save_failed: {dest_path} ({e})"))?;
+        }
+        std::fs::copy(&source_path, dest)
+            .map(|_| ())
+            .map_err(|e| format!("save_failed: {dest_path} ({e})"))
+    })
+    .await
+    .map_err(|e| format!("save_failed: {e}"))?
+}
+
+#[tauri::command]
 pub async fn reveal_path(app: AppHandle, path: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
 
@@ -1154,7 +1218,7 @@ fn fnv1a_hash(text: &str) -> u64 {
 }
 
 async fn extract_frame(ffmpeg: &str, input: &str, at_secs: f64, out: &Path) -> Result<(), String> {
-    let output = tokio::process::Command::new(ffmpeg)
+    let output = crate::proc::tokio_command(ffmpeg)
         .args(["-hide_banner", "-v", "error", "-nostdin", "-y"])
         .arg("-ss")
         .arg(format!("{at_secs:.3}"))

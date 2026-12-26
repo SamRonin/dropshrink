@@ -4,10 +4,12 @@ mod jobs;
 mod open_files;
 mod presets;
 mod probe;
+mod proc;
 mod progress;
 mod runner;
 mod settings;
 mod state;
+mod updater;
 
 use tauri::Manager;
 
@@ -69,8 +71,13 @@ pub fn run() {
             commands::clear_finished_jobs,
             commands::get_settings,
             commands::update_settings,
+            commands::get_default_output_dir,
+            commands::get_app_version,
+            commands::check_for_update,
+            commands::download_and_install_update,
             commands::reveal_path,
             commands::save_output_to_uri,
+            commands::save_output_to_path,
             commands::prepare_preview,
             commands::video_preview,
         ])

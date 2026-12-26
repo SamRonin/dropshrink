@@ -161,7 +161,7 @@ fn custom_candidates(custom_dir: &str, name: &str) -> Vec<PathBuf> {
 }
 
 async fn binary_version(ffprobe_path: &Path) -> Option<String> {
-    let output = tokio::process::Command::new(ffprobe_path)
+    let output = crate::proc::tokio_command(ffprobe_path)
         .arg("-version")
         .output()
         .await
@@ -180,7 +180,7 @@ async fn binary_version(ffprobe_path: &Path) -> Option<String> {
 
 /// Parse the encoder names out of `ffmpeg -hide_banner -encoders` output.
 async fn list_encoders(ffmpeg_path: &Path) -> Vec<String> {
-    let output = tokio::process::Command::new(ffmpeg_path)
+    let output = crate::proc::tokio_command(ffmpeg_path)
         .args(["-hide_banner", "-encoders"])
         .output()
         .await;
@@ -203,7 +203,7 @@ async fn list_encoders(ffmpeg_path: &Path) -> Vec<String> {
 /// `-encoders` yet fail at runtime (missing GPU, disabled driver, no DRI
 /// device, ...). Guarded with a timeout so a wedged driver can't block startup.
 async fn encoder_works(ffmpeg_path: &Path, encoder: &str) -> bool {
-    let mut cmd = tokio::process::Command::new(ffmpeg_path);
+    let mut cmd = crate::proc::tokio_command(ffmpeg_path);
     cmd.args(["-hide_banner", "-v", "error", "-nostdin"]);
     if encoder.ends_with("vaapi") {
         cmd.args([
@@ -223,27 +223,42 @@ async fn encoder_works(ffmpeg_path: &Path, encoder: &str) -> bool {
     }
     cmd.args(["-c:v", encoder, "-frames:v", "1", "-f", "null", "-"]);
 
-    let attempt = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output()).await;
+    let attempt = tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output()).await;
     match attempt {
         Ok(Ok(output)) => output.status.success(),
         _ => false,
     }
 }
 
-async fn detect_hw_accel(ffmpeg_path: &Path) -> HwAccelStatus {
-    let listed = list_encoders(ffmpeg_path).await;
+async fn detect_hw_accel(ffmpeg_path: &Path, listed: &[String]) -> HwAccelStatus {
+    let candidates: Vec<&'static str> = HW_CANDIDATES
+        .iter()
+        .copied()
+        .filter(|c| encoder_supported_on_platform(c) && listed.iter().any(|e| e == c))
+        .collect();
+
+    if candidates.is_empty() {
+        return HwAccelStatus::default();
+    }
+
+    // Verify all candidate hardware encoders concurrently so startup takes
+    // the latency of one quick probe instead of the sum of all candidates.
+    let mut handles = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let ff = ffmpeg_path.to_path_buf();
+        handles.push(tokio::spawn(async move {
+            (candidate, encoder_works(&ff, candidate).await)
+        }));
+    }
+
     let mut encoders: Vec<String> = Vec::new();
     let mut vendor = None;
-
-    for candidate in HW_CANDIDATES {
-        if !encoder_supported_on_platform(candidate) || !listed.iter().any(|e| e == candidate) {
-            continue;
-        }
-        if encoder_works(ffmpeg_path, candidate).await {
+    for handle in handles {
+        if let Ok((candidate, true)) = handle.await {
             if vendor.is_none() {
                 vendor = vendor_of(candidate).map(String::from);
             }
-            encoders.push((*candidate).to_string());
+            encoders.push(candidate.to_string());
         }
     }
 
@@ -360,7 +375,7 @@ pub async fn detect<R: tauri::Runtime>(
         let listed = list_encoders(ff).await;
         let has_x265 = listed.iter().any(|e| e == "libx265");
         let has_vp9 = listed.iter().any(|e| e == "libvpx-vp9");
-        let hw = detect_hw_accel(ff).await;
+        let hw = detect_hw_accel(ff, &listed).await;
         (Some((has_x265, has_vp9)), hw)
     } else {
         (None, HwAccelStatus::default())

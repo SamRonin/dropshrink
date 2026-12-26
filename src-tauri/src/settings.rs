@@ -22,6 +22,19 @@ pub enum ThemeMode {
     System,
 }
 
+/// Output quality control strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum QualityMode {
+    /// Use the selected preset's tuned defaults.
+    #[default]
+    Preset,
+    /// User-chosen quality percentage (1..=100, mapped to CRF / q:v).
+    Quality,
+    /// Approximate target output size in MB (video bitrate calculation).
+    TargetSize,
+}
+
 /// Persisted user preferences. Mirrors `AppSettings` in `src/types.ts`.
 /// The container-level `default` keeps old settings files forward-compatible:
 /// missing fields are filled in from `Settings::default()` on load.
@@ -30,6 +43,10 @@ pub enum ThemeMode {
 pub struct Settings {
     pub max_concurrent: u32,
     pub web_codec: WebCodec,
+    /// Automatically save compressed output into the DropShrink folder
+    /// (or `output_dir` when set). When `false`, output stays in cache until
+    /// the user manually clicks Save.
+    pub auto_save: bool,
     pub output_dir: Option<String>,
     pub strip_metadata: bool,
     /// Encode with a hardware encoder when one is detected and working.
@@ -40,6 +57,18 @@ pub struct Settings {
     pub custom_ffmpeg_dir: Option<String>,
     /// Interface colour theme. Missing in older settings files → `Dark`.
     pub theme: ThemeMode,
+    /// Quality control mode (`preset`, `quality`, or `targetsize`).
+    pub quality_mode: QualityMode,
+    /// Output quality percentage (1..=100) used when `quality_mode == Quality`.
+    pub quality: u32,
+    /// Approximate target file size in MB used when `quality_mode == TargetSize`.
+    pub target_size_mb: Option<f32>,
+    /// Optional custom output width (pixels, even). `None` keeps preset cap.
+    pub resize_width: Option<u32>,
+    /// Optional custom output height (pixels, even). `None` keeps preset cap.
+    pub resize_height: Option<u32>,
+    /// Preserve original aspect ratio when resizing.
+    pub keep_aspect: bool,
 }
 
 impl Default for Settings {
@@ -55,11 +84,18 @@ impl Default for Settings {
         Self {
             max_concurrent: default_concurrent,
             web_codec: WebCodec::H264,
+            auto_save: true,
             output_dir: None,
             strip_metadata: true,
             hw_accel: true,
             custom_ffmpeg_dir: None,
             theme: ThemeMode::Dark,
+            quality_mode: QualityMode::Preset,
+            quality: 70,
+            target_size_mb: None,
+            resize_width: None,
+            resize_height: None,
+            keep_aspect: true,
         }
     }
 }
@@ -73,8 +109,94 @@ impl Settings {
         self.max_concurrent = self
             .max_concurrent
             .clamp(1, crate::state::MAX_CONCURRENT_SLOTS);
+        self.quality = self.quality.clamp(1, 100);
+        self.target_size_mb = self
+            .target_size_mb
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(0.1, 10_000.0));
+        self.resize_width = self.resize_width.filter(|&v| v > 0).map(|v| {
+            let clamped = v.clamp(16, 8192);
+            clamped - (clamped % 2)
+        });
+        self.resize_height = self.resize_height.filter(|&v| v > 0).map(|v| {
+            let clamped = v.clamp(16, 8192);
+            clamped - (clamped % 2)
+        });
         self
     }
+}
+
+#[cfg(not(target_os = "android"))]
+fn dir_is_writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(
+        ".dropshrink-write-test-{}",
+        Uuid::new_v4().simple()
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Resolve the default `DropShrink` output folder for the current OS:
+/// - Desktop: `<install_dir>/DropShrink` when writable (e.g. portable or
+///   per-user installs), falling back cleanly to `<Downloads>/DropShrink`
+///   (or Documents/Home) when the install directory is read-only.
+/// - Android: logical label `Download/DropShrink` (saved via MediaStore so
+///   no legacy storage permission is needed on Android 10+).
+pub fn resolve_default_output_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        let _ = app;
+        PathBuf::from("Download/DropShrink")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                // Skip AppImage read-only squashfs mount and macOS .app bundle internals.
+                let parent_str = parent.to_string_lossy();
+                let inside_bundle =
+                    cfg!(target_os = "macos") && parent_str.contains(".app/Contents/MacOS");
+                let inside_appimage = std::env::var_os("APPIMAGE").is_some();
+                if !inside_bundle && !inside_appimage {
+                    let candidate = parent.join("DropShrink");
+                    if dir_is_writable(&candidate) {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        if let Ok(downloads) = app.path().download_dir() {
+            return downloads.join("DropShrink");
+        }
+        if let Ok(docs) = app.path().document_dir() {
+            return docs.join("DropShrink");
+        }
+        if let Ok(home) = app.path().home_dir() {
+            return home.join("DropShrink");
+        }
+        PathBuf::from("DropShrink")
+    }
+}
+
+/// Directory used when `auto_save == false` (or as staging before Android
+/// MediaStore export).
+pub fn staging_output_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> PathBuf {
+    app.path()
+        .app_cache_dir()
+        .map(|d| d.join("outputs"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("dropshrink-outputs"))
 }
 
 pub fn settings_path(app: &tauri::AppHandle) -> Option<PathBuf> {
@@ -242,11 +364,18 @@ mod tests {
         for key in [
             "maxConcurrent",
             "webCodec",
+            "autoSave",
             "outputDir",
             "stripMetadata",
             "hwAccel",
             "ffmpegDir",
             "theme",
+            "qualityMode",
+            "quality",
+            "targetSizeMb",
+            "resizeWidth",
+            "resizeHeight",
+            "keepAspect",
         ] {
             assert!(obj.contains_key(key), "missing camelCase key: {key}");
         }

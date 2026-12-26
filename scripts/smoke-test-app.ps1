@@ -26,10 +26,18 @@ New-Item -ItemType Directory -Force -Path $MediaDir | Out-Null
 
 $VideoIn = Join-Path $MediaDir "sample.mp4"
 $ImageIn = Join-Path $MediaDir "sample.png"
-$VideoOut = Join-Path $MediaDir "ds-sample.mp4"
-$ImageOut = Join-Path $MediaDir "ds-sample.jpg"
+$AppDirOut = Join-Path (Split-Path -Parent $AppBinary) "DropShrink"
+$DownloadsOut = Join-Path ([Environment]::GetFolderPath("UserProfile")) "Downloads\DropShrink"
+$CandidateDirs = @($AppDirOut, $DownloadsOut)
+$VideoOut = ""
+$ImageOut = ""
+$FoundDir = ""
 $OutLog = Join-Path $SmokeDir "app-out.log"
 $ErrLog = Join-Path $SmokeDir "app-err.log"
+
+foreach ($cand in $CandidateDirs) {
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $cand "ds-sample.mp4"), (Join-Path $cand "ds-sample.jpg")
+}
 
 $proc = $null
 try {
@@ -60,13 +68,22 @@ try {
             $stderr = if (Test-Path $ErrLog) { Get-Content $ErrLog -Raw } else { "" }
             throw "DropShrink exited prematurely (code $($proc.ExitCode)). Stderr: $stderr"
         }
-        $parts = @(Get-ChildItem -Path $MediaDir -Filter "*.part-*" -ErrorAction SilentlyContinue)
-        $vOk = (Test-Path $VideoOut) -and ((Get-Item $VideoOut).Length -gt 0)
-        $iOk = (Test-Path $ImageOut) -and ((Get-Item $ImageOut).Length -gt 0)
-        if ($vOk -and $iOk -and ($parts.Count -eq 0)) {
-            $finished = $true
-            break
+        foreach ($cand in $CandidateDirs) {
+            if (-not (Test-Path $cand)) { continue }
+            $parts = @(Get-ChildItem -Path $cand -Filter "*.part-*" -ErrorAction SilentlyContinue)
+            $vo = Join-Path $cand "ds-sample.mp4"
+            $io = Join-Path $cand "ds-sample.jpg"
+            $vOk = (Test-Path $vo) -and ((Get-Item $vo).Length -gt 0)
+            $iOk = (Test-Path $io) -and ((Get-Item $io).Length -gt 0)
+            if ($vOk -and $iOk -and ($parts.Count -eq 0)) {
+                $FoundDir = $cand
+                $VideoOut = $vo
+                $ImageOut = $io
+                $finished = $true
+                break
+            }
         }
+        if ($finished) { break }
         Start-Sleep -Milliseconds 500
     }
 
@@ -101,9 +118,10 @@ try {
         throw "Unexpected image probe output: $iProbe"
     }
 
-    Write-Host "OK Packaged Windows smoke test passed:"
+    Write-Host "OK Packaged Windows smoke test passed (output dir: $FoundDir):"
     Write-Host "  video: $vInSize B -> $vOutSize B ($vProbe)"
     Write-Host "  image: $iInSize B -> $iOutSize B ($iProbe)"
+    Remove-Item -Force -ErrorAction SilentlyContinue $VideoOut, $ImageOut
 }
 finally {
     if ($proc -and -not $proc.HasExited) {
