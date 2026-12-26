@@ -136,7 +136,6 @@ cd "$WORK/ffmpeg-${FFMPEG_VER}"
   --disable-avdevice \
   --disable-devices \
   --disable-network \
-  --disable-postproc \
   --disable-ffplay \
   --disable-doc \
   --disable-htmlpages \

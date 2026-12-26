@@ -131,7 +131,10 @@ fn dir_is_writable(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
-    let probe = dir.join(format!(".dropshrink-write-test-{}", Uuid::new_v4().simple()));
+    let probe = dir.join(format!(
+        ".dropshrink-write-test-{}",
+        Uuid::new_v4().simple()
+    ));
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -163,8 +166,8 @@ pub fn resolve_default_output_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>) 
             if let Some(parent) = exe.parent() {
                 // Skip AppImage read-only squashfs mount and macOS .app bundle internals.
                 let parent_str = parent.to_string_lossy();
-                let inside_bundle = cfg!(target_os = "macos")
-                    && parent_str.contains(".app/Contents/MacOS");
+                let inside_bundle =
+                    cfg!(target_os = "macos") && parent_str.contains(".app/Contents/MacOS");
                 let inside_appimage = std::env::var_os("APPIMAGE").is_some();
                 if !inside_bundle && !inside_appimage {
                     let candidate = parent.join("DropShrink");

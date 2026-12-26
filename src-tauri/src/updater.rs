@@ -130,10 +130,13 @@ pub(crate) fn select_asset_index(
     arch: &str,
     is_appimage: bool,
 ) -> Option<usize> {
-    let find = |pred: &dyn Fn(&str) -> bool| names.iter().position(|n| pred(&n.to_ascii_lowercase()));
+    let find =
+        |pred: &dyn Fn(&str) -> bool| names.iter().position(|n| pred(&n.to_ascii_lowercase()));
 
     match os {
-        "android" => find(&|n| n.ends_with("_arm64.apk")).or_else(|| find(&|n| n.ends_with(".apk"))),
+        "android" => {
+            find(&|n| n.ends_with("_arm64.apk")).or_else(|| find(&|n| n.ends_with(".apk")))
+        }
         "windows" => {
             if arch == "aarch64" {
                 find(&|n| n.ends_with("_arm64-setup.exe"))
@@ -152,11 +155,9 @@ pub(crate) fn select_asset_index(
         }
         "linux" => {
             if is_appimage {
-                find(&|n| n.ends_with(".appimage"))
-                    .or_else(|| find(&|n| n.ends_with(".deb")))
+                find(&|n| n.ends_with(".appimage")).or_else(|| find(&|n| n.ends_with(".deb")))
             } else {
-                find(&|n| n.ends_with(".deb"))
-                    .or_else(|| find(&|n| n.ends_with(".appimage")))
+                find(&|n| n.ends_with(".deb")).or_else(|| find(&|n| n.ends_with(".appimage")))
             }
         }
         _ => None,
@@ -190,15 +191,24 @@ pub async fn check_for_update() -> Result<Option<UpdateInfo>, String> {
             return Ok(None);
         }
 
-        let latest_clean = release.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
+        let latest_clean = release
+            .tag_name
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .to_string();
         if !is_newer_version(&latest_clean, &current) {
             return Ok(None);
         }
 
         let names: Vec<&str> = release.assets.iter().map(|a| a.name.as_str()).collect();
         let is_appimage = std::env::var_os("APPIMAGE").is_some();
-        let asset = select_asset_index(&names, std::env::consts::OS, std::env::consts::ARCH, is_appimage)
-            .and_then(|idx| release.assets.get(idx));
+        let asset = select_asset_index(
+            &names,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            is_appimage,
+        )
+        .and_then(|idx| release.assets.get(idx));
 
         Ok(Some(UpdateInfo {
             version: latest_clean,
@@ -252,8 +262,8 @@ pub async fn download_and_install<R: Runtime>(
             .and_then(|v| v.parse::<u64>().ok());
 
         let mut reader = response.into_reader();
-        let mut file = std::fs::File::create(&dl_path)
-            .map_err(|e| format!("update_download_failed: {e}"))?;
+        let mut file =
+            std::fs::File::create(&dl_path).map_err(|e| format!("update_download_failed: {e}"))?;
         let mut buf = vec![0u8; 64 * 1024];
         let mut downloaded: u64 = 0;
         let mut last_emit = Instant::now();
@@ -316,7 +326,10 @@ pub async fn download_and_install<R: Runtime>(
 }
 
 #[cfg(target_os = "android")]
-fn install_downloaded<R: Runtime>(_app: &AppHandle<R>, path: &Path) -> Result<InstallResult, String> {
+fn install_downloaded<R: Runtime>(
+    _app: &AppHandle<R>,
+    path: &Path,
+) -> Result<InstallResult, String> {
     Ok(InstallResult {
         action: "android_install".to_string(),
         path: path.to_string_lossy().to_string(),
@@ -324,7 +337,10 @@ fn install_downloaded<R: Runtime>(_app: &AppHandle<R>, path: &Path) -> Result<In
 }
 
 #[cfg(target_os = "windows")]
-fn install_downloaded<R: Runtime>(app: &AppHandle<R>, path: &Path) -> Result<InstallResult, String> {
+fn install_downloaded<R: Runtime>(
+    app: &AppHandle<R>,
+    path: &Path,
+) -> Result<InstallResult, String> {
     let path_str = path.to_string_lossy().to_string();
     if path_str.to_ascii_lowercase().ends_with(".exe") {
         std::process::Command::new(path)
@@ -351,7 +367,10 @@ fn install_downloaded<R: Runtime>(app: &AppHandle<R>, path: &Path) -> Result<Ins
 }
 
 #[cfg(target_os = "linux")]
-fn install_downloaded<R: Runtime>(app: &AppHandle<R>, path: &Path) -> Result<InstallResult, String> {
+fn install_downloaded<R: Runtime>(
+    app: &AppHandle<R>,
+    path: &Path,
+) -> Result<InstallResult, String> {
     use std::os::unix::fs::PermissionsExt;
     let path_str = path.to_string_lossy().to_string();
     if let Some(appimage_env) = std::env::var_os("APPIMAGE") {
@@ -362,8 +381,7 @@ fn install_downloaded<R: Runtime>(app: &AppHandle<R>, path: &Path) -> Result<Ins
                     ".dropshrink-update-{}.AppImage",
                     std::process::id()
                 ));
-                std::fs::copy(path, &staged)
-                    .map_err(|e| format!("update_install_failed: {e}"))?;
+                std::fs::copy(path, &staged).map_err(|e| format!("update_install_failed: {e}"))?;
                 let mut perms = std::fs::metadata(&staged)
                     .map_err(|e| format!("update_install_failed: {e}"))?
                     .permissions();
@@ -399,7 +417,10 @@ fn install_downloaded<R: Runtime>(app: &AppHandle<R>, path: &Path) -> Result<Ins
 }
 
 #[cfg(target_os = "macos")]
-fn install_downloaded<R: Runtime>(app: &AppHandle<R>, path: &Path) -> Result<InstallResult, String> {
+fn install_downloaded<R: Runtime>(
+    app: &AppHandle<R>,
+    path: &Path,
+) -> Result<InstallResult, String> {
     use tauri_plugin_opener::OpenerExt;
     let path_str = path.to_string_lossy().to_string();
     app.opener()
@@ -417,7 +438,10 @@ fn install_downloaded<R: Runtime>(app: &AppHandle<R>, path: &Path) -> Result<Ins
     target_os = "linux",
     target_os = "macos"
 )))]
-fn install_downloaded<R: Runtime>(_app: &AppHandle<R>, _path: &Path) -> Result<InstallResult, String> {
+fn install_downloaded<R: Runtime>(
+    _app: &AppHandle<R>,
+    _path: &Path,
+) -> Result<InstallResult, String> {
     Err("update_install_failed: unsupported platform".to_string())
 }
 
@@ -441,10 +465,7 @@ mod tests {
             "https://github.com/SamRonin/dropshrink/releases/download/v0.7.1/DropShrink_0.7.1_x64-setup.exe"
         )
         .is_ok());
-        assert!(validate_download_url(
-            "https://objects.githubusercontent.com/abc/xyz"
-        )
-        .is_ok());
+        assert!(validate_download_url("https://objects.githubusercontent.com/abc/xyz").is_ok());
         assert!(validate_download_url("http://github.com/SamRonin/dropshrink").is_err());
         assert!(validate_download_url("https://evil.example.com/app.exe").is_err());
     }
@@ -471,12 +492,33 @@ mod tests {
             "DropShrink_0.7.1_amd64.deb",
             "DropShrink_0.7.1_arm64.apk",
         ];
-        assert_eq!(select_asset_index(&assets, "macos", "aarch64", false), Some(0));
-        assert_eq!(select_asset_index(&assets, "macos", "x86_64", false), Some(1));
-        assert_eq!(select_asset_index(&assets, "windows", "aarch64", false), Some(2));
-        assert_eq!(select_asset_index(&assets, "windows", "x86_64", false), Some(3));
-        assert_eq!(select_asset_index(&assets, "linux", "x86_64", true), Some(4));
-        assert_eq!(select_asset_index(&assets, "linux", "x86_64", false), Some(5));
-        assert_eq!(select_asset_index(&assets, "android", "aarch64", false), Some(6));
+        assert_eq!(
+            select_asset_index(&assets, "macos", "aarch64", false),
+            Some(0)
+        );
+        assert_eq!(
+            select_asset_index(&assets, "macos", "x86_64", false),
+            Some(1)
+        );
+        assert_eq!(
+            select_asset_index(&assets, "windows", "aarch64", false),
+            Some(2)
+        );
+        assert_eq!(
+            select_asset_index(&assets, "windows", "x86_64", false),
+            Some(3)
+        );
+        assert_eq!(
+            select_asset_index(&assets, "linux", "x86_64", true),
+            Some(4)
+        );
+        assert_eq!(
+            select_asset_index(&assets, "linux", "x86_64", false),
+            Some(5)
+        );
+        assert_eq!(
+            select_asset_index(&assets, "android", "aarch64", false),
+            Some(6)
+        );
     }
 }

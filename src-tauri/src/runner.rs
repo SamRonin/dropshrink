@@ -505,7 +505,11 @@ async fn run_attempt<R: Runtime>(
         // immediately exports it to `Download/DropShrink` when the job finishes.
         crate::settings::staging_output_dir(app)
     } else {
-        match settings.output_dir.as_ref().filter(|d| !d.trim().is_empty()) {
+        match settings
+            .output_dir
+            .as_ref()
+            .filter(|d| !d.trim().is_empty())
+        {
             Some(custom) => PathBuf::from(custom),
             None => crate::settings::resolve_default_output_dir(app),
         }

@@ -180,13 +180,23 @@ fn audio_opus(args: &mut Vec<String>, kbps: u32) {
 
 /// Encoder-specific quality flags tuned for high speed while keeping the
 /// preset's quality character across encoders.
-fn hw_encoder_flags(args: &mut Vec<String>, encoder: &'static str, cq_override: Option<u32>, bitrate_kbps: Option<u32>) {
+fn hw_encoder_flags(
+    args: &mut Vec<String>,
+    encoder: &'static str,
+    cq_override: Option<u32>,
+    bitrate_kbps: Option<u32>,
+) {
     let is_hevc = encoder.starts_with("hevc_");
     let default_q = if is_hevc { 30 } else { 26 };
     let q = cq_override.unwrap_or(default_q);
     match encoder {
         "h264_nvenc" => {
-            args.extend(["-c:v".into(), "h264_nvenc".into(), "-preset".into(), "p3".into()]);
+            args.extend([
+                "-c:v".into(),
+                "h264_nvenc".into(),
+                "-preset".into(),
+                "p3".into(),
+            ]);
             if let Some(kbps) = bitrate_kbps {
                 let max = (kbps as f64 * 1.2) as u32;
                 args.extend([
@@ -209,7 +219,12 @@ fn hw_encoder_flags(args: &mut Vec<String>, encoder: &'static str, cq_override: 
             }
         }
         "hevc_nvenc" => {
-            args.extend(["-c:v".into(), "hevc_nvenc".into(), "-preset".into(), "p4".into()]);
+            args.extend([
+                "-c:v".into(),
+                "hevc_nvenc".into(),
+                "-preset".into(),
+                "p4".into(),
+            ]);
             if let Some(kbps) = bitrate_kbps {
                 let max = (kbps as f64 * 1.2) as u32;
                 args.extend([
@@ -233,7 +248,12 @@ fn hw_encoder_flags(args: &mut Vec<String>, encoder: &'static str, cq_override: 
             args.extend(["-tag:v".into(), "hvc1".into()]);
         }
         "h264_qsv" => {
-            args.extend(["-c:v".into(), "h264_qsv".into(), "-preset".into(), "veryfast".into()]);
+            args.extend([
+                "-c:v".into(),
+                "h264_qsv".into(),
+                "-preset".into(),
+                "veryfast".into(),
+            ]);
             if let Some(kbps) = bitrate_kbps {
                 args.extend(["-b:v".into(), format!("{kbps}k")]);
             } else {
@@ -241,7 +261,12 @@ fn hw_encoder_flags(args: &mut Vec<String>, encoder: &'static str, cq_override: 
             }
         }
         "hevc_qsv" => {
-            args.extend(["-c:v".into(), "hevc_qsv".into(), "-preset".into(), "veryfast".into()]);
+            args.extend([
+                "-c:v".into(),
+                "hevc_qsv".into(),
+                "-preset".into(),
+                "veryfast".into(),
+            ]);
             if let Some(kbps) = bitrate_kbps {
                 args.extend(["-b:v".into(), format!("{kbps}k")]);
             } else {
@@ -378,7 +403,10 @@ pub fn plan_video(
     match preset {
         // Telegram: H.264 + AAC + faststart, 1280px cap, ≤30fps → instant send & stream.
         Preset::Telegram => {
-            args.extend(["-vf".into(), video_filter(1280, 1280, settings, info, vaapi)]);
+            args.extend([
+                "-vf".into(),
+                video_filter(1280, 1280, settings, info, vaapi),
+            ]);
             match hw_encoder {
                 Some(encoder) => {
                     hw_encoder_flags(&mut args, encoder, custom_h264_crf, target_kbps);
@@ -415,7 +443,10 @@ pub fn plan_video(
         }
         // Web: ≤1080p; H.264 (fast) or VP9/Opus (smaller), user choice.
         Preset::Web => {
-            args.extend(["-vf".into(), video_filter(1920, 1080, settings, info, vaapi)]);
+            args.extend([
+                "-vf".into(),
+                video_filter(1920, 1080, settings, info, vaapi),
+            ]);
             match settings.web_codec {
                 WebCodec::Vp9 if has_vp9 => {
                     args.extend(["-c:v".into(), "libvpx-vp9".into()]);
@@ -463,14 +494,18 @@ pub fn plan_video(
         // Extreme: HEVC (HW → libx265 → libx264), original resolution (or custom resize), mono audio.
         Preset::Extreme => {
             if settings.resize_width.is_some() || settings.resize_height.is_some() {
-                args.extend(["-vf".into(), video_filter(8192, 8192, settings, info, vaapi)]);
+                args.extend([
+                    "-vf".into(),
+                    video_filter(8192, 8192, settings, info, vaapi),
+                ]);
             } else if vaapi {
-                args.extend(["-vf".into(), "format=nv12,hwupload=extra_hw_frames=8".into()]);
+                args.extend([
+                    "-vf".into(),
+                    "format=nv12,hwupload=extra_hw_frames=8".into(),
+                ]);
             }
             match hw_encoder {
-                Some(encoder) => {
-                    hw_encoder_flags(&mut args, encoder, custom_hevc_crf, target_kbps)
-                }
+                Some(encoder) => hw_encoder_flags(&mut args, encoder, custom_hevc_crf, target_kbps),
                 None => {
                     if has_x265 {
                         args.extend([
@@ -888,9 +923,15 @@ mod tests {
             &media(1920, 1080, 30.0),
         )
         .args;
-        assert_eq!(arg(&args, "-crf").unwrap(), &quality_to_h264_crf(40).to_string());
+        assert_eq!(
+            arg(&args, "-crf").unwrap(),
+            &quality_to_h264_crf(40).to_string()
+        );
         let vf = arg(&args, "-vf").unwrap();
-        assert!(vf.contains("scale=w=640:h=360:force_divisible_by=2"), "got: {vf}");
+        assert!(
+            vf.contains("scale=w=640:h=360:force_divisible_by=2"),
+            "got: {vf}"
+        );
 
         s.quality_mode = QualityMode::TargetSize;
         s.target_size_mb = Some(5.0);
@@ -904,7 +945,10 @@ mod tests {
         )
         .args;
         assert!(arg(&args, "-b:v").is_some(), "target size must set -b:v");
-        assert!(arg(&args, "-crf").is_none(), "target size must not set -crf");
+        assert!(
+            arg(&args, "-crf").is_none(),
+            "target size must not set -crf"
+        );
     }
 
     #[test]
