@@ -207,7 +207,9 @@ pub(crate) fn validate_redirect_url(raw: &str) -> Result<(), String> {
     {
         return Ok(());
     }
-    Err(format!("update_invalid_url: disallowed redirect host {host}"))
+    Err(format!(
+        "update_invalid_url: disallowed redirect host {host}"
+    ))
 }
 
 /// Ensure an asset filename cannot traverse directories or inject control chars.
@@ -233,10 +235,10 @@ pub(crate) fn sanitize_asset_name(name: &str) -> Result<String, String> {
 
 /// Normalize a GitHub API digest string (`"sha256:<64 hex>"`) into lowercase hex.
 pub(crate) fn parse_sha256_digest(raw: &str) -> Option<String> {
-    let hex = raw.trim().strip_prefix("sha256:").or_else(|| {
-        raw.trim()
-            .strip_prefix("SHA256:")
-    })?;
+    let hex = raw
+        .trim()
+        .strip_prefix("sha256:")
+        .or_else(|| raw.trim().strip_prefix("SHA256:"))?;
     if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         Some(hex.to_ascii_lowercase())
     } else {
@@ -253,7 +255,10 @@ pub(crate) fn lookup_sha256sum(contents: &str, target: &str) -> Option<String> {
         }
         let mut parts = trimmed.split_whitespace();
         let hash = parts.next()?;
-        let file = parts.next()?.trim_start_matches('*').trim_start_matches("./");
+        let file = parts
+            .next()?
+            .trim_start_matches('*')
+            .trim_start_matches("./");
         if file == target && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Some(hash.to_ascii_lowercase());
         }
@@ -888,14 +893,12 @@ mod tests {
             validate_redirect_url("https://objects.githubusercontent.com/bucket/item?sig=1")
                 .is_ok()
         );
-        assert!(
-            validate_redirect_url("https://release-assets.githubusercontent.com/a/b").is_ok()
-        );
+        assert!(validate_redirect_url("https://release-assets.githubusercontent.com/a/b").is_ok());
         assert!(validate_redirect_url("https://evil.example.com/app.exe").is_err());
-        assert!(validate_redirect_url(
-            "https://github.com/other/repo/releases/download/v1/a.exe"
-        )
-        .is_err());
+        assert!(
+            validate_redirect_url("https://github.com/other/repo/releases/download/v1/a.exe")
+                .is_err()
+        );
         assert!(validate_release_page_url(
             "https://github.com/SamRonin/dropshrink/releases/tag/v0.8.0"
         )
@@ -986,13 +989,37 @@ mod tests {
             "DropShrink_0.8.0_amd64.deb",
             "DropShrink_0.8.0_arm64.apk",
         ];
-        assert_eq!(select_asset_index(&assets, "macos", "aarch64", false), Some(0));
-        assert_eq!(select_asset_index(&assets, "macos", "x86_64", false), Some(1));
-        assert_eq!(select_asset_index(&assets, "windows", "aarch64", false), Some(2));
-        assert_eq!(select_asset_index(&assets, "windows", "x86_64", false), Some(3));
-        assert_eq!(select_asset_index(&assets, "linux", "x86_64", true), Some(4));
-        assert_eq!(select_asset_index(&assets, "linux", "x86_64", false), Some(5));
-        assert_eq!(select_asset_index(&assets, "android", "aarch64", false), Some(6));
-        assert_eq!(select_asset_index(&assets, "android", "x86_64", false), None);
+        assert_eq!(
+            select_asset_index(&assets, "macos", "aarch64", false),
+            Some(0)
+        );
+        assert_eq!(
+            select_asset_index(&assets, "macos", "x86_64", false),
+            Some(1)
+        );
+        assert_eq!(
+            select_asset_index(&assets, "windows", "aarch64", false),
+            Some(2)
+        );
+        assert_eq!(
+            select_asset_index(&assets, "windows", "x86_64", false),
+            Some(3)
+        );
+        assert_eq!(
+            select_asset_index(&assets, "linux", "x86_64", true),
+            Some(4)
+        );
+        assert_eq!(
+            select_asset_index(&assets, "linux", "x86_64", false),
+            Some(5)
+        );
+        assert_eq!(
+            select_asset_index(&assets, "android", "aarch64", false),
+            Some(6)
+        );
+        assert_eq!(
+            select_asset_index(&assets, "android", "x86_64", false),
+            None
+        );
     }
 }

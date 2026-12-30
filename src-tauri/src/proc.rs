@@ -71,10 +71,7 @@ pub fn std_command(program: impl AsRef<OsStr>) -> std::process::Command {
 
 /// Read up to `limit` bytes from an async reader while continuing to drain any
 /// excess bytes so the child process can never block on a full pipe buffer.
-pub async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
-    mut reader: R,
-    limit: usize,
-) -> Vec<u8> {
+pub async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, limit: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     loop {
@@ -290,7 +287,10 @@ mod tests {
 
     #[test]
     fn sanitize_filename_strips_traversal_bidi_and_reserved_names() {
-        assert_eq!(sanitize_filename("../../evil.mp4", "media", 160), "evil.mp4");
+        assert_eq!(
+            sanitize_filename("../../evil.mp4", "media", 160),
+            "evil.mp4"
+        );
         assert_eq!(
             sanitize_filename("C:\\Users\\a\\clip\u{202E}4pm.exe", "media", 160),
             "clip4pm.exe"
@@ -298,7 +298,10 @@ mod tests {
         assert_eq!(sanitize_filename("CON.mp4", "media", 160), "_CON.mp4");
         assert_eq!(sanitize_filename("..", "media", 160), "media");
         assert_eq!(sanitize_filename("   ...  ", "media", 160), "media");
-        assert_eq!(sanitize_filename("a<b>c:d|e?f*.png", "media", 160), "a_b_c_d_e_f_.png");
+        assert_eq!(
+            sanitize_filename("a<b>c:d|e?f*.png", "media", 160),
+            "a_b_c_d_e_f_.png"
+        );
     }
 
     #[test]

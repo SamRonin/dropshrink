@@ -15,12 +15,16 @@ use uuid::Uuid;
 
 use crate::jobs::{Job, JobStatus};
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub const SERVICE_STATE_FILE: &str = "service_state.json";
 pub const ANDROID_PREFS_FILE: &str = "android_prefs.json";
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub const CANCEL_ALL_FLAG: &str = "cancel_all.flag";
 pub const PENDING_SAVES_DIR: &str = "pending_saves";
+#[allow(dead_code)]
 pub const SAVE_RESULTS_DIR: &str = "save_results";
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceStateSnapshot {
@@ -56,6 +60,7 @@ pub struct PendingSaveRequest {
     pub tree_uri: String,
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -76,6 +81,7 @@ fn atomic_write_json(path: &Path, json: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn build_snapshot(lang: &str, jobs: &[Job]) -> ServiceStateSnapshot {
     let mut active_count = 0usize;
     let mut done_count = 0usize;
@@ -110,7 +116,7 @@ pub fn build_snapshot(lang: &str, jobs: &[Job]) -> ServiceStateSnapshot {
             | JobStatus::Processing
             | JobStatus::Canceling => {
                 active_count += 1;
-                if current.is_none_or(|c| priority(job.status) > priority(c.status)) {
+                if current.map_or(true, |c| priority(job.status) > priority(c.status)) {
                     current = Some(job);
                 }
             }
@@ -147,6 +153,7 @@ pub fn build_snapshot(lang: &str, jobs: &[Job]) -> ServiceStateSnapshot {
     }
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn write_service_state(cache_dir: &Path, lang: &str, jobs: &[Job]) {
     let snap = build_snapshot(lang, jobs);
     if let Ok(json) = serde_json::to_string(&snap) {
@@ -295,12 +302,15 @@ mod tests {
 
     #[test]
     fn prefs_and_service_state_round_trip_atomically() {
-        let dir =
-            std::env::temp_dir().join(format!("dropshrink-async-{}-rt", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("dropshrink-async-{}-rt", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         write_android_prefs(&dir, "en", true, Some("content://tree/abc"));
         assert_eq!(load_saved_lang(&dir).as_deref(), Some("en"));
-        write_service_state(&dir, "en", &[sample_job("a", JobStatus::Processing, Some(10.0))]);
+        write_service_state(
+            &dir,
+            "en",
+            &[sample_job("a", JobStatus::Processing, Some(10.0))],
+        );
         assert!(dir.join(SERVICE_STATE_FILE).is_file());
         enqueue_auto_save(
             &dir,

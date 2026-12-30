@@ -1071,9 +1071,7 @@ mod tests {
 
         let encode = tokio::spawn({
             let state = Arc::clone(&state);
-            async move {
-                run_encode(&state, "job-cancel-win", &ffmpeg, &args, None, on_update).await
-            }
+            async move { run_encode(&state, "job-cancel-win", &ffmpeg, &args, None, on_update).await }
         });
 
         let kill = tokio::time::timeout(Duration::from_secs(15), async {

@@ -21,6 +21,7 @@ pub fn normalize_format(raw: &str) -> String {
 }
 
 /// Map a normalized format to its media category.
+#[cfg(test)]
 pub fn format_kind(ext: &str) -> Option<JobKind> {
     let e = normalize_format(ext);
     if VIDEO_FORMATS.contains(&e.as_str()) {
@@ -277,7 +278,12 @@ fn video_filter(
 }
 
 fn audio_aac(args: &mut Vec<String>, kbps: u32, mono: bool) {
-    args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), format!("{kbps}k")]);
+    args.extend([
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        format!("{kbps}k"),
+    ]);
     if mono {
         args.extend(["-ac".into(), "1".into()]);
     }
@@ -350,7 +356,12 @@ fn hw_encoder_flags(
     match encoder {
         "h264_nvenc" | "hevc_nvenc" | "av1_nvenc" => {
             let preset = if is_hevc || is_av1 { "p4" } else { "p3" };
-            args.extend(["-c:v".into(), encoder.into(), "-preset".into(), preset.into()]);
+            args.extend([
+                "-c:v".into(),
+                encoder.into(),
+                "-preset".into(),
+                preset.into(),
+            ]);
             if let Some(kbps) = bitrate_kbps {
                 let max = (kbps as f64 * 1.2) as u32;
                 args.extend([
@@ -490,6 +501,7 @@ fn push_container_audio(
 
 /// Build the full ffmpeg plan for a video job (supports both `Compress` and
 /// `Convert`, including video→audio and video→gif conversions).
+#[cfg(test)]
 pub fn plan_video(
     preset: Preset,
     settings: &Settings,
@@ -526,15 +538,7 @@ pub fn plan_video_for_ext(
     // Video → Audio extraction!
     if AUDIO_FORMATS.contains(&ext.as_str()) {
         let mut args = build_audio_args(
-            mode,
-            preset,
-            &ext,
-            input,
-            output,
-            settings,
-            status,
-            info,
-            true,
+            mode, preset, &ext, input, output, settings, status, info, true,
         );
         args.extend(["-progress".into(), "pipe:1".into(), "-nostats".into()]);
         return EncodePlan {
@@ -583,11 +587,12 @@ pub fn plan_video_for_ext(
         WebCodec::Av1
     } else if preset == Preset::Extreme && status.has_x265 && !is_3gp && !is_avi {
         WebCodec::H265
-    } else if preset == Preset::Web {
-        settings.web_codec
-    } else if matches!(settings.web_codec, WebCodec::H265 | WebCodec::Av1 | WebCodec::Mpeg4)
-        && !is_3gp
-        && !is_avi
+    } else if preset == Preset::Web
+        || (matches!(
+            settings.web_codec,
+            WebCodec::H265 | WebCodec::Av1 | WebCodec::Mpeg4
+        ) && !is_3gp
+            && !is_avi)
     {
         settings.web_codec
     } else {
@@ -638,21 +643,20 @@ pub fn plan_video_for_ext(
         audio_kbps,
         mono,
     ) = match preset {
-            Preset::Telegram => (1280, 1280, Some(30.0), 24, 28, 32, 34, 128, false),
-            Preset::Web => (1920, 1080, Some(30.0), 25, 29, 32, 34, 96, false),
-            Preset::Balanced => (1920, 1080, None, 22, 26, 30, 32, 160, false),
-            Preset::High => (8192, 8192, None, 18, 22, 26, 26, 256, false),
-            Preset::Extreme => (8192, 8192, Some(30.0), 28, 32, 36, 38, 64, true),
-            Preset::Lossless => (8192, 8192, None, 0, 0, 0, 0, 256, false),
-        };
+        Preset::Telegram => (1280, 1280, Some(30.0), 24, 28, 32, 34, 128, false),
+        Preset::Web => (1920, 1080, Some(30.0), 25, 29, 32, 34, 96, false),
+        Preset::Balanced => (1920, 1080, None, 22, 26, 30, 32, 160, false),
+        Preset::High => (8192, 8192, None, 18, 22, 26, 26, 256, false),
+        Preset::Extreme => (8192, 8192, Some(30.0), 28, 32, 36, 38, 64, true),
+        Preset::Lossless => (8192, 8192, None, 0, 0, 0, 0, 256, false),
+    };
 
     // Scale filter (in Convert mode without custom resize, keep original resolution unless Telegram/Web/Extreme preset caps apply).
-    let (eff_w, eff_h, eff_fps) = if mode == JobMode::Convert && preset == Preset::High {
-        (8192, 8192, None)
-    } else if preset == Preset::Extreme
-        && settings.resize_width.is_none()
-        && settings.resize_height.is_none()
-        && !vaapi
+    let (eff_w, eff_h, eff_fps) = if (mode == JobMode::Convert && preset == Preset::High)
+        || (preset == Preset::Extreme
+            && settings.resize_width.is_none()
+            && settings.resize_height.is_none()
+            && !vaapi)
     {
         (8192, 8192, None)
     } else {
@@ -697,10 +701,7 @@ pub fn plan_video_for_ext(
                 format!("{}k", kbps * 2),
             ]);
         } else {
-            args.extend([
-                "-crf".into(),
-                custom_crf.unwrap_or(default_crf).to_string(),
-            ]);
+            args.extend(["-crf".into(), custom_crf.unwrap_or(default_crf).to_string()]);
         }
     };
 
@@ -954,7 +955,12 @@ pub fn build_audio_args(
                     format!("{kbps}k"),
                 ]);
             } else {
-                args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), format!("{kbps}k")]);
+                args.extend([
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    format!("{kbps}k"),
+                ]);
             }
         }
         "opus" => {
@@ -966,7 +972,12 @@ pub fn build_audio_args(
                     format!("{kbps}k"),
                 ]);
             } else {
-                args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), format!("{kbps}k")]);
+                args.extend([
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    format!("{kbps}k"),
+                ]);
             }
         }
         "ogg" => {
@@ -985,7 +996,12 @@ pub fn build_audio_args(
                     format!("{kbps}k"),
                 ]);
             } else {
-                args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), format!("{kbps}k")]);
+                args.extend([
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    format!("{kbps}k"),
+                ]);
             }
         }
         "flac" => {
@@ -1031,7 +1047,12 @@ pub fn build_audio_args(
         }
         _ => {
             // m4a / aac
-            args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), format!("{kbps}k")]);
+            args.extend([
+                "-c:a".into(),
+                "aac".into(),
+                "-b:a".into(),
+                format!("{kbps}k"),
+            ]);
             if ext == "m4a" {
                 args.extend(["-movflags".into(), "+faststart".into()]);
             }
@@ -1051,6 +1072,7 @@ pub fn build_audio_args(
 }
 
 /// Build the full ffmpeg argument list for an image job (compress or convert).
+#[cfg(test)]
 pub fn build_image_args(
     preset: Preset,
     input: &str,

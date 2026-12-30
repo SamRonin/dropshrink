@@ -42,6 +42,7 @@ fn parse_rational(raw: &str) -> Option<f32> {
     Some(num / den)
 }
 
+#[cfg(test)]
 pub async fn probe(ffprobe_path: &str, input: &Path) -> Result<MediaInfo, String> {
     probe_with_timeout(ffprobe_path, input, PROBE_TIMEOUT).await
 }
@@ -403,7 +404,9 @@ mod tests {
         .await
         .expect_err("wedged ffprobe must time out");
         assert_eq!(err, "probe_timeout");
-        assert!(state.jobs.lock().unwrap()["job-probe-timeout"].kill.is_none());
+        assert!(state.jobs.lock().unwrap()["job-probe-timeout"]
+            .kill
+            .is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

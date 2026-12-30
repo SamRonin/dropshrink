@@ -294,7 +294,10 @@ pub(crate) fn sniff_media_extension(header: &[u8]) -> Option<&'static str> {
         if brand == b"avif" || brand == b"avis" {
             return Some("avif");
         }
-        if matches!(brand, b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1") {
+        if matches!(
+            brand,
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
+        ) {
             return Some("heic");
         }
         if brand == b"M4A " || brand == b"M4B " {
@@ -1364,12 +1367,8 @@ pub async fn save_output_to_path(
         let parent = dest
             .parent()
             .ok_or_else(|| format!("save_failed: invalid destination {dest_path}"))?;
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("save_failed: {dest_path} ({e})"))?;
-        let tmp = parent.join(format!(
-            ".dropshrink-save-{}.part",
-            Uuid::new_v4().simple()
-        ));
+        std::fs::create_dir_all(parent).map_err(|e| format!("save_failed: {dest_path} ({e})"))?;
+        let tmp = parent.join(format!(".dropshrink-save-{}.part", Uuid::new_v4().simple()));
         if let Err(err) = std::fs::copy(&src, &tmp) {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("save_failed: {dest_path} ({err})"));
@@ -2285,8 +2284,17 @@ mod tests {
         }
         assert_eq!(sniff_media_extension(b"fLaC\x00\x00\x00\x22"), Some("flac"));
         assert_eq!(sniff_media_extension(b"ID3\x04\x00\x00"), Some("mp3"));
-        assert_eq!(sniff_media_extension(b"RIFF\x24\x00\x00\x00WAVEfmt "), Some("wav"));
-        assert_eq!(sniff_media_extension(b"OggS\x00\x02\x00\x00\x00\x00OpusHead"), Some("opus"));
-        assert_eq!(sniff_media_extension(b"FORM\x00\x00\x00\x00AIFF"), Some("aiff"));
+        assert_eq!(
+            sniff_media_extension(b"RIFF\x24\x00\x00\x00WAVEfmt "),
+            Some("wav")
+        );
+        assert_eq!(
+            sniff_media_extension(b"OggS\x00\x02\x00\x00\x00\x00OpusHead"),
+            Some("opus")
+        );
+        assert_eq!(
+            sniff_media_extension(b"FORM\x00\x00\x00\x00AIFF"),
+            Some("aiff")
+        );
     }
 }

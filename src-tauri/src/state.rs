@@ -189,6 +189,7 @@ pub struct AppState {
     /// App cache directory (used on Android to persist ForegroundService state).
     pub app_cache_dir: Mutex<Option<PathBuf>>,
     /// Last throttled timestamp written to Android `service_state.json`.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub last_service_write_ms: AtomicU64,
     /// Optional `(displayName, size)` metadata from Android `Intent`s keyed by URI.
     #[cfg(target_os = "android")]
