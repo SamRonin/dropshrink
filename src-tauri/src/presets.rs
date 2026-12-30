@@ -172,12 +172,6 @@ fn hw_candidates(codec: HwCodec) -> &'static [&'static str] {
     }
 }
 
-/// Pick the first *verified* hardware encoder for a codec class.
-#[cfg(test)]
-pub fn pick_hw_encoder(codec: HwCodec, hw: &HwAccelStatus) -> Option<&'static str> {
-    pick_hw_encoder_for_media(codec, hw, None, None)
-}
-
 /// Pick the first verified hardware encoder whose real device capability limits
 /// (e.g. Android `MediaCodecList` max width/height) can accept this media.
 pub fn pick_hw_encoder_for_media(
@@ -616,6 +610,7 @@ pub fn plan_video(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn plan_video_for_ext(
     mode: JobMode,
@@ -899,7 +894,8 @@ pub fn plan_video_for_ext_with_threads(
         }
     } else if let Some(encoder) = hw_encoder {
         encoder_label = encoder.to_string();
-        let mc_kbps = estimate_mediacodec_kbps(preset, settings, info, encoder.starts_with("hevc_"));
+        let mc_kbps =
+            estimate_mediacodec_kbps(preset, settings, info, encoder.starts_with("hevc_"));
         hw_encoder_flags(
             &mut args,
             encoder,
@@ -1065,6 +1061,7 @@ pub fn plan_video_for_ext_with_threads(
 }
 
 /// Build the full ffmpeg argument list for an audio compression or conversion job.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn build_audio_args(
     mode: JobMode,

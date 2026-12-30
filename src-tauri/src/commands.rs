@@ -974,7 +974,9 @@ pub fn get_queue_paused(state: State<'_, AppState>) -> bool {
 /// Return any unfinished jobs persisted before Android killed the process under
 /// memory pressure so the UI can offer clean recovery.
 #[tauri::command]
-pub fn take_recovery_jobs(state: State<'_, AppState>) -> Vec<crate::android_sync::RecoveryJobEntry> {
+pub fn take_recovery_jobs(
+    state: State<'_, AppState>,
+) -> Vec<crate::android_sync::RecoveryJobEntry> {
     let Some(cache_dir) = state.app_cache_dir.lock().unwrap().clone() else {
         return Vec::new();
     };
@@ -1685,7 +1687,9 @@ async fn extract_frame(
     if let Some(dim) = max_dim {
         cmd.args([
             "-vf",
-            &format!("scale=w='min({dim},iw)':h='min({dim},ih)':force_original_aspect_ratio=decrease"),
+            &format!(
+                "scale=w='min({dim},iw)':h='min({dim},ih)':force_original_aspect_ratio=decrease"
+            ),
         ]);
     }
     cmd.args(["-q:v", &jpeg_q.to_string()])

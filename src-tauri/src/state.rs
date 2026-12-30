@@ -245,6 +245,7 @@ impl AppState {
 
     /// Await a free encoding slot. Waiters are served FIFO, and the `max`
     /// limit can change live via settings or dynamic resource policies.
+    #[cfg(test)]
     pub async fn acquire_slot(&self) {
         self.acquire_slot_limited(MAX_CONCURRENT_SLOTS).await;
     }

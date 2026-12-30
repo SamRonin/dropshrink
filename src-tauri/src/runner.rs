@@ -716,9 +716,10 @@ async fn run_attempt<R: Runtime>(
         if let Some(hw_name) = plan.hw_encoder {
             if settings_eff.hw_accel {
                 state.record_hw_fallback(hw_name);
-                hw_fallback_reason = outcome.stderr_tail.last().cloned().or_else(|| {
-                    Some(format!("{hw_name} failed (exit={:?})", outcome.exit_code))
-                });
+                hw_fallback_reason =
+                    outcome.stderr_tail.last().cloned().or_else(|| {
+                        Some(format!("{hw_name} failed (exit={:?})", outcome.exit_code))
+                    });
                 settings_eff.hw_accel = false;
                 warning = Some(WARNING_HW_FALLBACK.to_string());
                 apply_emit(
