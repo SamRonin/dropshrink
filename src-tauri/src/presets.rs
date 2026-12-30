@@ -124,7 +124,11 @@ pub fn refine_output_ext(
     if kind == JobKind::Audio && ext == "opus" && !status.has_opus {
         return "m4a".to_string();
     }
-    if kind == JobKind::Video && ext == "webm" && !status.has_vp9 && !status.has_vp8 && !status.has_av1
+    if kind == JobKind::Video
+        && ext == "webm"
+        && !status.has_vp9
+        && !status.has_vp8
+        && !status.has_av1
     {
         return "mp4".to_string();
     }
@@ -183,7 +187,9 @@ fn apply_metadata(args: &mut Vec<String>, strip: bool) {
 }
 
 fn scale_filter(cap_w: u32, cap_h: u32) -> String {
-    format!("scale=w='min({cap_w},iw)':h='min({cap_h},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2")
+    format!(
+        "scale=w='min({cap_w},iw)':h='min({cap_h},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
+    )
 }
 
 /// Build the FFmpeg scale filter respecting custom user resize dimensions
@@ -570,7 +576,10 @@ pub fn plan_video_for_ext(
             _ if status.has_vp8 => WebCodec::Vp8,
             _ => WebCodec::H264,
         }
-    } else if preset == Preset::Extreme && matches!(settings.web_codec, WebCodec::Av1) && status.has_av1 {
+    } else if preset == Preset::Extreme
+        && matches!(settings.web_codec, WebCodec::Av1)
+        && status.has_av1
+    {
         WebCodec::Av1
     } else if preset == Preset::Extreme && status.has_x265 && !is_3gp && !is_avi {
         WebCodec::H265
@@ -585,11 +594,19 @@ pub fn plan_video_for_ext(
         WebCodec::H264
     };
 
-    let hw_encoder = if settings.hw_accel && preset != Preset::Lossless && !is_wmv && !is_mpg && !is_ogv && !is_flv {
+    let hw_encoder = if settings.hw_accel
+        && preset != Preset::Lossless
+        && !is_wmv
+        && !is_mpg
+        && !is_ogv
+        && !is_flv
+    {
         match desired_codec {
             WebCodec::Vp9 | WebCodec::Vp8 | WebCodec::Mpeg4 => None,
             WebCodec::Av1 if !is_3gp && !is_avi => pick_hw_encoder(HwCodec::Av1, &status.hw_accel),
-            WebCodec::H265 if !is_3gp && !is_avi => pick_hw_encoder(HwCodec::Hevc, &status.hw_accel),
+            WebCodec::H265 if !is_3gp && !is_avi => {
+                pick_hw_encoder(HwCodec::Hevc, &status.hw_accel)
+            }
             WebCodec::H264 if !is_webm => pick_hw_encoder(HwCodec::H264, &status.hw_accel),
             _ => None,
         }
@@ -610,8 +627,17 @@ pub fn plan_video_for_ext(
     args.extend(["-threads".into(), "0".into()]);
     apply_metadata(&mut args, settings.strip_metadata);
 
-    let (cap_w, cap_h, cap_fps, default_h264_crf, default_hevc_crf, default_vp9_crf, default_av1_crf, audio_kbps, mono) =
-        match preset {
+    let (
+        cap_w,
+        cap_h,
+        cap_fps,
+        default_h264_crf,
+        default_hevc_crf,
+        default_vp9_crf,
+        default_av1_crf,
+        audio_kbps,
+        mono,
+    ) = match preset {
             Preset::Telegram => (1280, 1280, Some(30.0), 24, 28, 32, 34, 128, false),
             Preset::Web => (1920, 1080, Some(30.0), 25, 29, 32, 34, 96, false),
             Preset::Balanced => (1920, 1080, None, 22, 26, 30, 32, 160, false),
@@ -623,7 +649,11 @@ pub fn plan_video_for_ext(
     // Scale filter (in Convert mode without custom resize, keep original resolution unless Telegram/Web/Extreme preset caps apply).
     let (eff_w, eff_h, eff_fps) = if mode == JobMode::Convert && preset == Preset::High {
         (8192, 8192, None)
-    } else if preset == Preset::Extreme && settings.resize_width.is_none() && settings.resize_height.is_none() && !vaapi {
+    } else if preset == Preset::Extreme
+        && settings.resize_width.is_none()
+        && settings.resize_height.is_none()
+        && !vaapi
+    {
         (8192, 8192, None)
     } else {
         (cap_w, cap_h, cap_fps)
@@ -690,7 +720,12 @@ pub fn plan_video_for_ext(
         }
     } else if is_ogv {
         if status.has_vp8 {
-            args.extend(["-c:v".into(), "libvpx".into(), "-b:v".into(), format!("{}k", target_kbps.unwrap_or(1400))]);
+            args.extend([
+                "-c:v".into(),
+                "libvpx".into(),
+                "-b:v".into(),
+                format!("{}k", target_kbps.unwrap_or(1400)),
+            ]);
         } else {
             args.extend(["-c:v".into(), "libtheora".into(), "-q:v".into(), "7".into()]);
         }

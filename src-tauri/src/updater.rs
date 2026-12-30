@@ -884,26 +884,48 @@ mod tests {
         )
         .is_err());
 
-        assert!(validate_redirect_url("https://objects.githubusercontent.com/bucket/item?sig=1").is_ok());
-        assert!(validate_redirect_url("https://release-assets.githubusercontent.com/a/b").is_ok());
+        assert!(
+            validate_redirect_url("https://objects.githubusercontent.com/bucket/item?sig=1")
+                .is_ok()
+        );
+        assert!(
+            validate_redirect_url("https://release-assets.githubusercontent.com/a/b").is_ok()
+        );
         assert!(validate_redirect_url("https://evil.example.com/app.exe").is_err());
-        assert!(validate_redirect_url("https://github.com/other/repo/releases/download/v1/a.exe").is_err());
-        assert!(validate_release_page_url("https://github.com/SamRonin/dropshrink/releases/tag/v0.8.0").is_ok());
-        assert!(validate_release_page_url("https://github.com/evil/repo/releases/tag/v0.8.0").is_err());
+        assert!(validate_redirect_url(
+            "https://github.com/other/repo/releases/download/v1/a.exe"
+        )
+        .is_err());
+        assert!(validate_release_page_url(
+            "https://github.com/SamRonin/dropshrink/releases/tag/v0.8.0"
+        )
+        .is_ok());
+        assert!(
+            validate_release_page_url("https://github.com/evil/repo/releases/tag/v0.8.0").is_err()
+        );
     }
 
     #[test]
     fn checksum_and_digest_parsing_work() {
         let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        assert_eq!(parse_sha256_digest(&format!("sha256:{hex}")), Some(hex.to_string()));
+        assert_eq!(
+            parse_sha256_digest(&format!("sha256:{hex}")),
+            Some(hex.to_string())
+        );
         assert!(parse_sha256_digest("md5:abc").is_none());
         assert!(parse_sha256_digest("sha256:short").is_none());
 
         let sums = format!(
             "# comment\n{hex}  DropShrink_0.8.0_arm64.apk\n{hex} *./DropShrink_0.8.0_x64-setup.exe\n"
         );
-        assert_eq!(lookup_sha256sum(&sums, "DropShrink_0.8.0_arm64.apk"), Some(hex.to_string()));
-        assert_eq!(lookup_sha256sum(&sums, "DropShrink_0.8.0_x64-setup.exe"), Some(hex.to_string()));
+        assert_eq!(
+            lookup_sha256sum(&sums, "DropShrink_0.8.0_arm64.apk"),
+            Some(hex.to_string())
+        );
+        assert_eq!(
+            lookup_sha256sum(&sums, "DropShrink_0.8.0_x64-setup.exe"),
+            Some(hex.to_string())
+        );
         assert!(lookup_sha256sum(&sums, "other.apk").is_none());
     }
 
@@ -915,9 +937,30 @@ mod tests {
         assert!(verify_magic_bytes("DropShrink_0.8.0_amd64.AppImage", b"\x7fELF\x02").is_ok());
         assert!(verify_magic_bytes("DropShrink_0.8.0_amd64.deb", b"!<arch>\n").is_ok());
 
-        assert!(verify_asset_matches_platform("DropShrink_0.8.0_arm64.apk", "0.8.0", "android", "aarch64", false).is_ok());
-        assert!(verify_asset_matches_platform("DropShrink_0.8.0_x64-setup.exe", "0.8.0", "windows", "aarch64", false).is_err());
-        assert!(verify_asset_matches_platform("DropShrink_0.7.0_arm64.apk", "0.8.0", "android", "aarch64", false).is_err());
+        assert!(verify_asset_matches_platform(
+            "DropShrink_0.8.0_arm64.apk",
+            "0.8.0",
+            "android",
+            "aarch64",
+            false
+        )
+        .is_ok());
+        assert!(verify_asset_matches_platform(
+            "DropShrink_0.8.0_x64-setup.exe",
+            "0.8.0",
+            "windows",
+            "aarch64",
+            false
+        )
+        .is_err());
+        assert!(verify_asset_matches_platform(
+            "DropShrink_0.7.0_arm64.apk",
+            "0.8.0",
+            "android",
+            "aarch64",
+            false
+        )
+        .is_err());
     }
 
     #[test]

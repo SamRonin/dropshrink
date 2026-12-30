@@ -1325,8 +1325,8 @@ pub async fn download_and_install_update(
 /// Ensure `source_path` belongs to a known registered job output (or lives
 /// inside app cache outputs) before copying it out to a user-selected path.
 fn verify_save_source(state: &AppState, source_path: &str) -> Result<PathBuf, String> {
-    let canonical =
-        std::fs::canonicalize(Path::new(source_path)).map_err(|e| format!("file_not_readable: {e}"))?;
+    let canonical = std::fs::canonicalize(Path::new(source_path))
+        .map_err(|e| format!("file_not_readable: {e}"))?;
     if !canonical.is_file() {
         return Err("file_not_found: source is not a regular file".into());
     }
@@ -2275,8 +2275,13 @@ mod tests {
 
     #[test]
     fn extension_kind_and_sniff_support_audio_formats() {
-        for ext in ["mp3", "m4a", "aac", "ogg", "opus", "flac", "wav", "wma", "ac3", "aiff"] {
-            assert!(matches!(extension_kind(&format!("/a/b.{ext}")), Some(JobKind::Audio)), "ext={ext}");
+        for ext in [
+            "mp3", "m4a", "aac", "ogg", "opus", "flac", "wav", "wma", "ac3", "aiff",
+        ] {
+            assert!(
+                matches!(extension_kind(&format!("/a/b.{ext}")), Some(JobKind::Audio)),
+                "ext={ext}"
+            );
         }
         assert_eq!(sniff_media_extension(b"fLaC\x00\x00\x00\x22"), Some("flac"));
         assert_eq!(sniff_media_extension(b"ID3\x04\x00\x00"), Some("mp3"));

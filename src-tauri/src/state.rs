@@ -397,7 +397,7 @@ impl AppState {
             .collect()
     }
 
-    pub fn remove_finished_job(&self, id: &str) -> Result<Option<JobSpec>, ()> {
+    /// Remove a fully finished job (terminal status **and** exited worker),
     /// returning its spec. Refuses anything else so no worker task or child
     /// process is ever left unmanaged — a canceled job whose worker is still
     /// killing ffmpeg / cleaning up stays in the registry until it settles.
