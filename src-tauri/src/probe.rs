@@ -42,11 +42,6 @@ fn parse_rational(raw: &str) -> Option<f32> {
     Some(num / den)
 }
 
-#[cfg(test)]
-pub async fn probe(ffprobe_path: &str, input: &Path) -> Result<MediaInfo, String> {
-    probe_with_timeout(ffprobe_path, input, PROBE_TIMEOUT).await
-}
-
 pub async fn probe_with_timeout(
     ffprobe_path: &str,
     input: &Path,
