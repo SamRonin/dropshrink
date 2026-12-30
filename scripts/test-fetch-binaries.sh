@@ -148,7 +148,7 @@ sed -i 's/^# pin=BtbN\/.*/# pin=BtbN\/autobuild-OLD/' "$BIN/manifest-x86_64-unkn
 reset_calls
 run_main
 assert "re-download happened for a stale pin" "[[ \$(calls) == '1' ]]"
-assert "manifest now records the current pin" "grep -q '# pin=BtbN/autobuild-2026-12-15-12-47/ffmpeg-N-129999-g28c10b376f-linux64-gpl.tar.xz' '$BIN/manifest-x86_64-unknown-linux-gnu.sha256'"
+assert "manifest now records the current pin" "grep -q '# pin=BtbN/autobuild-2026-12-30-12-43/ffmpeg-N-131207-gda8c815cd5-linux64-gpl.tar.xz' '$BIN/manifest-x86_64-unknown-linux-gnu.sha256'"
 
 echo "6. download failure → build aborts, nothing unverified installed"
 new_case t6

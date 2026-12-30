@@ -33,9 +33,9 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
 # --- Pinned artifact (see docs/ffmpeg-binaries.md for the bump guide) -------
-$BtbnTag = "autobuild-2026-12-15-12-47"
-$BtbnFile = "ffmpeg-N-129999-g28c10b376f-win64-gpl.zip"
-$BtbnSha256 = "42a2eb5b633e469b5db993d4c75ab1d5434bf9d6f0dfbe8079d0f396208940af"
+$BtbnTag = "autobuild-2026-12-30-12-43"
+$BtbnFile = "ffmpeg-N-131207-gda8c815cd5-win64-gpl.zip"
+$BtbnSha256 = "b0bd51ade9259b7fe041feb61fce513eeba9d73d1808d68ae9b14698980e2b4f"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
