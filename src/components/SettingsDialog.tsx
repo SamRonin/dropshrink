@@ -1,10 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
-import { AnimatePresence, motion } from 'framer-motion'
-import { FolderOpen, RefreshCw, RotateCcw, X, Zap } from 'lucide-react'
+import { FolderOpen, RefreshCw, RotateCcw, Zap } from 'lucide-react'
 
 import type { AppSettings, AudioCodec, ThemeMode, WebCodec } from '../types'
-import { useDialog } from '../hooks/useDialog'
+import { BottomSheet } from './BottomSheet'
 import {
   api,
   formatOutputDirLabel,
@@ -69,6 +68,7 @@ export function SettingsDialog() {
   const setThemePreview = useAppStore((s) => s.setThemePreview)
   const setFfmpeg = useAppStore((s) => s.setFfmpeg)
   const ffmpeg = useAppStore((s) => s.ffmpeg)
+  const resourcePolicy = useAppStore((s) => s.resourcePolicy)
   const appVersion = useAppStore((s) => s.appVersion)
   const defaultOutputDir = useAppStore((s) => s.defaultOutputDir)
   const setUpdateInfo = useAppStore((s) => s.setUpdateInfo)
@@ -78,15 +78,7 @@ export function SettingsDialog() {
   const [draft, setDraft] = useState<AppSettings | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [saving, setSaving] = useState(false)
-  const panelRef = useRef<HTMLDivElement>(null)
   const isMobile = isMobilePlatform()
-
-  useDialog({
-    id: 'settings-dialog',
-    open: Boolean(settingsOpen && draft),
-    onClose: () => setSettingsOpen(false),
-    panelRef,
-  })
 
   const checkUpdates = async () => {
     setCheckingUpdate(true)
@@ -162,6 +154,12 @@ export function SettingsDialog() {
 
   const save = async () => {
     if (!draft || saving) return
+    const unchanged =
+      settings != null && JSON.stringify(draft) === JSON.stringify(settings)
+    if (unchanged) {
+      setSettingsOpen(false)
+      return
+    }
     setSaving(true)
     try {
       const previousDir = settings?.ffmpegDir ?? null
@@ -184,46 +182,36 @@ export function SettingsDialog() {
     }
   }
 
-  return (
-    <AnimatePresence>
-      {settingsOpen && draft && (
-        <motion.div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.15, ease: 'easeOut' }}
-          onClick={() => setSettingsOpen(false)}
-        >
-          <motion.div
-            ref={panelRef}
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="settings-dialog-title"
-            tabIndex={-1}
-            className="panel flex max-h-[calc(100dvh-2rem)] w-full max-w-md flex-col p-5 sm:p-6 outline-none"
-            initial={{ opacity: 0, scale: 0.96, y: 8 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.97, y: 4 }}
-            transition={{ duration: 0.18, ease: 'easeOut' }}
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="flex shrink-0 items-center justify-between gap-2">
-              <h2 id="settings-dialog-title" className="text-base font-semibold text-zinc-100">
-                {t('settings.title')}
-              </h2>
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label={t('common.close')}
-                onClick={() => setSettingsOpen(false)}
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </div>
+  const footer = (
+    <div className="flex items-center justify-end gap-2">
+      <button
+        type="button"
+        onClick={() => setSettingsOpen(false)}
+        className="rounded-xl px-4 py-2 text-sm text-zinc-400 transition-colors hover:text-zinc-200"
+      >
+        {t('settings.cancel')}
+      </button>
+      <button
+        type="button"
+        disabled={saving}
+        onClick={() => void save()}
+        className="rounded-xl bg-accent-500 px-4 py-2 text-sm font-semibold text-zinc-950 transition-all hover:bg-accent-400 active:scale-95 disabled:opacity-60"
+      >
+        {t('settings.save')}
+      </button>
+    </div>
+  )
 
-            {/* Scrolls when the window is too short; the title and buttons stay visible. */}
-            <div className="-mx-1 mt-5 flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-1">
+  return (
+    <BottomSheet
+      id="settings-dialog"
+      open={Boolean(settingsOpen && draft)}
+      title={t('settings.title')}
+      onClose={() => setSettingsOpen(false)}
+      footer={footer}
+    >
+      {draft && (
+        <div className="flex flex-col gap-5">
               {/* Max concurrent jobs */}
               <div>
                 <div className="flex items-center justify-between gap-3">
@@ -548,6 +536,23 @@ export function SettingsDialog() {
                 </div>
               )}
 
+              {/* Device resource budget readout */}
+              {resourcePolicy && (
+                <div className="rounded-xl border border-overlay/[0.05] bg-ink-900 px-3 py-2.5 text-xs text-zinc-400">
+                  <p className="font-medium text-zinc-200">{t('settings.resources')}</p>
+                  <p className="mt-1 leading-relaxed">
+                    {t('settings.resourcesDetail', {
+                      cores: formatNumber(resourcePolicy.cpuCores, lang),
+                      threads:
+                        resourcePolicy.ffmpegThreads === 0
+                          ? t('settings.threadsAuto')
+                          : formatNumber(resourcePolicy.ffmpegThreads, lang),
+                      maxJobs: formatNumber(resourcePolicy.effectiveMaxConcurrent, lang),
+                    })}
+                  </p>
+                </div>
+              )}
+
               {/* App version & update check */}
               <div className="flex items-center justify-between gap-3 border-t border-overlay/[0.06] pt-4">
                 <div>
@@ -571,29 +576,8 @@ export function SettingsDialog() {
                   {checkingUpdate ? t('settings.checkingUpdate') : t('settings.checkUpdate')}
                 </button>
               </div>
-            </div>
-
-            {/* Footer */}
-            <div className="mt-6 flex shrink-0 items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setSettingsOpen(false)}
-                className="rounded-xl px-4 py-2 text-sm text-zinc-400 transition-colors hover:text-zinc-200"
-              >
-                {t('settings.cancel')}
-              </button>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => void save()}
-                className="rounded-xl bg-accent-500 px-4 py-2 text-sm font-semibold text-zinc-950 transition-all hover:bg-accent-400 active:scale-95 disabled:opacity-60"
-              >
-                {t('settings.save')}
-              </button>
-            </div>
-          </motion.div>
-        </motion.div>
+        </div>
       )}
-    </AnimatePresence>
+    </BottomSheet>
   )
 }

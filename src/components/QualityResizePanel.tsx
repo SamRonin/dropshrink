@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ChevronDown, Lock, SlidersHorizontal, Unlock } from 'lucide-react'
 
 import type { AppSettings, QualityMode } from '../types'
@@ -16,26 +16,109 @@ const RESIZE_PRESETS: Array<{ label: string; w: number | null; h: number | null 
   { label: '480p', w: 854, h: 480 },
 ]
 
+function parseDimension(raw: string): number | null {
+  const n = Number(raw)
+  if (!raw.trim() || !Number.isFinite(n) || n <= 0) return null
+  return Math.min(8192, Math.max(16, Math.round(n / 2) * 2))
+}
+
+function settingsEqual(a: AppSettings, b: AppSettings): boolean {
+  return (
+    a.qualityMode === b.qualityMode &&
+    a.quality === b.quality &&
+    a.targetSizeMb === b.targetSizeMb &&
+    a.resizeWidth === b.resizeWidth &&
+    a.resizeHeight === b.resizeHeight &&
+    a.keepAspect === b.keepAspect
+  )
+}
+
+/**
+ * Advanced quality, target-size, and resize controls.
+ * Keeps smooth local state while dragging sliders or typing numbers, and only
+ * persists to the backend on release / debounce — eliminating redundant disk I/O.
+ */
 export function QualityResizePanel() {
   const { t, lang } = useI18n()
   const settings = useAppStore((s) => s.settings)
   const setSettings = useAppStore((s) => s.setSettings)
   const toast = useAppStore((s) => s.toast)
-  const [open, setOpen] = useState(false)
+
+  const [open, setOpen] = useState(true)
+  const [draftQuality, setDraftQuality] = useState<number>(settings?.quality ?? 70)
+  const [draftTargetText, setDraftTargetText] = useState<string>(
+    settings?.targetSizeMb != null ? String(settings.targetSizeMb) : '',
+  )
+  const [draftWidthText, setDraftWidthText] = useState<string>(
+    settings?.resizeWidth != null ? String(settings.resizeWidth) : '',
+  )
+  const [draftHeightText, setDraftHeightText] = useState<string>(
+    settings?.resizeHeight != null ? String(settings.resizeHeight) : '',
+  )
+
+  const debounceRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    if (!settings) return
+    setDraftQuality(settings.quality)
+    setDraftTargetText(settings.targetSizeMb != null ? String(settings.targetSizeMb) : '')
+    setDraftWidthText(settings.resizeWidth != null ? String(settings.resizeWidth) : '')
+    setDraftHeightText(settings.resizeHeight != null ? String(settings.resizeHeight) : '')
+  }, [
+    settings?.quality,
+    settings?.targetSizeMb,
+    settings?.resizeWidth,
+    settings?.resizeHeight,
+  ])
+
+  useEffect(() => {
+    return () => {
+      if (debounceRef.current !== null) {
+        window.clearTimeout(debounceRef.current)
+      }
+    }
+  }, [])
+
+  const commitPatch = useCallback(
+    (patch: Partial<AppSettings>) => {
+      const current = useAppStore.getState().settings
+      if (!current) return
+      const next: AppSettings = { ...current, ...patch }
+      if (settingsEqual(current, next)) return
+      setSettings(next)
+      api.updateSettings(next).catch((err: unknown) => {
+        toast('error', translateBackendError(String(err), t))
+      })
+    },
+    [setSettings, t, toast],
+  )
+
+  const scheduleCommit = useCallback(
+    (patch: Partial<AppSettings>, delayMs = 400) => {
+      if (debounceRef.current !== null) {
+        window.clearTimeout(debounceRef.current)
+      }
+      debounceRef.current = window.setTimeout(() => {
+        debounceRef.current = null
+        commitPatch(patch)
+      }, delayMs)
+    },
+    [commitPatch],
+  )
 
   if (!settings) return null
 
-  const patchSettings = (patch: Partial<AppSettings>) => {
-    const next: AppSettings = { ...settings, ...patch }
-    setSettings(next)
-    api.updateSettings(next).catch((err: unknown) => {
-      toast('error', translateBackendError(String(err), t))
-    })
+  const flushQuality = (value: number) => {
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current)
+      debounceRef.current = null
+    }
+    commitPatch({ quality: value })
   }
 
   const qualitySummary =
     settings.qualityMode === 'quality'
-      ? `${formatNumber(settings.quality, lang)}${lang === 'fa' ? '٪' : '%'}`
+      ? `${formatNumber(draftQuality, lang)}${lang === 'fa' ? '٪' : '%'}`
       : settings.qualityMode === 'targetsize' && settings.targetSizeMb != null
         ? `${formatNumber(settings.targetSizeMb, lang)} MB`
         : t('advanced.mode.preset')
@@ -44,12 +127,6 @@ export function QualityResizePanel() {
     settings.resizeWidth || settings.resizeHeight
       ? `${settings.resizeWidth ?? 'auto'}×${settings.resizeHeight ?? 'auto'}`
       : t('advanced.resizeOriginal')
-
-  const parseDimension = (raw: string): number | null => {
-    const n = Number(raw)
-    if (!raw.trim() || !Number.isFinite(n) || n <= 0) return null
-    return Math.min(8192, Math.max(16, Math.round(n / 2) * 2))
-  }
 
   return (
     <section className="rounded-2xl border border-overlay/[0.06] bg-ink-850">
@@ -90,13 +167,13 @@ export function QualityResizePanel() {
                     type="button"
                     aria-pressed={selected}
                     onClick={() =>
-                      patchSettings({
+                      commitPatch({
                         qualityMode: mode,
                         targetSizeMb:
                           mode === 'targetsize' ? (settings.targetSizeMb ?? 10) : settings.targetSizeMb,
                       })
                     }
-                    className={`inline-flex h-9 items-center justify-center rounded-xl border px-2 text-xs font-medium transition-colors ${
+                    className={`inline-flex h-10 items-center justify-center rounded-xl border px-2 text-xs font-medium transition-colors ${
                       selected
                         ? 'border-accent-400/60 bg-accent-400/10 text-accent-200'
                         : 'border-overlay/[0.06] bg-ink-900 text-zinc-400 hover:border-overlay/15 hover:text-zinc-200'
@@ -111,16 +188,25 @@ export function QualityResizePanel() {
             {settings.qualityMode === 'quality' && (
               <div className="mt-3">
                 <div className="flex items-center justify-between text-xs text-zinc-400">
-                  <span>{t('advanced.qualityValue', { value: formatNumber(settings.quality, lang) })}</span>
+                  <span>{t('advanced.qualityValue', { value: formatNumber(draftQuality, lang) })}</span>
                 </div>
                 <input
                   type="range"
                   min={10}
                   max={100}
                   step={5}
-                  value={settings.quality}
-                  aria-label={t('advanced.qualityValue', { value: formatNumber(settings.quality, lang) })}
-                  onChange={(e) => patchSettings({ quality: Number(e.target.value) })}
+                  value={draftQuality}
+                  aria-label={t('advanced.qualityValue', { value: formatNumber(draftQuality, lang) })}
+                  onChange={(e) => {
+                    const next = Number(e.target.value)
+                    setDraftQuality(next)
+                    // Fallback debounce for non-pointer changes (e.g. keyboard hold).
+                    scheduleCommit({ quality: next }, 450)
+                  }}
+                  onPointerUp={(e) => flushQuality(Number((e.target as HTMLInputElement).value))}
+                  onTouchEnd={(e) => flushQuality(Number((e.target as HTMLInputElement).value))}
+                  onKeyUp={(e) => flushQuality(Number((e.target as HTMLInputElement).value))}
+                  onBlur={() => flushQuality(draftQuality)}
                   className="mt-2 w-full cursor-pointer accent-accent-500"
                 />
                 <p className="mt-1 text-[11px] text-zinc-500">{t('advanced.qualityHint')}</p>
@@ -136,22 +222,34 @@ export function QualityResizePanel() {
                     max={10000}
                     step={0.5}
                     dir="ltr"
-                    value={settings.targetSizeMb ?? ''}
+                    value={draftTargetText}
                     onChange={(e) => {
-                      const val = Number(e.target.value)
-                      patchSettings({
-                        targetSizeMb: Number.isFinite(val) && val > 0 ? val : null,
+                      const raw = e.target.value
+                      setDraftTargetText(raw)
+                      const val = Number(raw)
+                      scheduleCommit({
+                        targetSizeMb: raw.trim() && Number.isFinite(val) && val > 0 ? val : null,
+                      })
+                    }}
+                    onBlur={() => {
+                      const val = Number(draftTargetText)
+                      commitPatch({
+                        targetSizeMb:
+                          draftTargetText.trim() && Number.isFinite(val) && val > 0 ? val : null,
                       })
                     }}
                     placeholder={t('advanced.targetSizeLabel')}
-                    className="h-9 w-28 rounded-xl border border-overlay/[0.06] bg-ink-900 px-3 font-mono text-xs text-zinc-200 outline-none focus:border-accent-400/60"
+                    className="h-10 w-28 rounded-xl border border-overlay/[0.06] bg-ink-900 px-3 font-mono text-xs text-zinc-200 outline-none focus:border-accent-400/60"
                   />
                   {TARGET_CHIPS_MB.map((mb) => (
                     <button
                       key={mb}
                       type="button"
-                      onClick={() => patchSettings({ targetSizeMb: mb })}
-                      className={`h-8 rounded-lg px-2.5 text-xs font-medium transition-colors ${
+                      onClick={() => {
+                        setDraftTargetText(String(mb))
+                        commitPatch({ targetSizeMb: mb })
+                      }}
+                      className={`h-9 rounded-lg px-2.5 text-xs font-medium transition-colors ${
                         settings.targetSizeMb === mb
                           ? 'bg-accent-400/15 text-accent-300'
                           : 'bg-overlay/[0.04] text-zinc-400 hover:bg-overlay/10'
@@ -172,7 +270,7 @@ export function QualityResizePanel() {
               <p className="text-xs font-medium text-zinc-300">{t('advanced.resize')}</p>
               <button
                 type="button"
-                onClick={() => patchSettings({ keepAspect: !settings.keepAspect })}
+                onClick={() => commitPatch({ keepAspect: !settings.keepAspect })}
                 aria-pressed={settings.keepAspect}
                 className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
                   settings.keepAspect
@@ -192,8 +290,12 @@ export function QualityResizePanel() {
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => patchSettings({ resizeWidth: null, resizeHeight: null })}
-                className={`h-8 rounded-lg px-2.5 text-xs font-medium transition-colors ${
+                onClick={() => {
+                  setDraftWidthText('')
+                  setDraftHeightText('')
+                  commitPatch({ resizeWidth: null, resizeHeight: null })
+                }}
+                className={`h-9 rounded-lg px-2.5 text-xs font-medium transition-colors ${
                   !settings.resizeWidth && !settings.resizeHeight
                     ? 'bg-accent-400/15 text-accent-300'
                     : 'bg-overlay/[0.04] text-zinc-400 hover:bg-overlay/10'
@@ -207,8 +309,12 @@ export function QualityResizePanel() {
                   <button
                     key={p.label}
                     type="button"
-                    onClick={() => patchSettings({ resizeWidth: p.w, resizeHeight: p.h })}
-                    className={`h-8 rounded-lg px-2.5 text-xs font-medium transition-colors ${
+                    onClick={() => {
+                      setDraftWidthText(p.w != null ? String(p.w) : '')
+                      setDraftHeightText(p.h != null ? String(p.h) : '')
+                      commitPatch({ resizeWidth: p.w, resizeHeight: p.h })
+                    }}
+                    className={`h-9 rounded-lg px-2.5 text-xs font-medium transition-colors ${
                       active
                         ? 'bg-accent-400/15 text-accent-300'
                         : 'bg-overlay/[0.04] text-zinc-400 hover:bg-overlay/10'
@@ -227,11 +333,16 @@ export function QualityResizePanel() {
                 max={8192}
                 step={2}
                 dir="ltr"
-                value={settings.resizeWidth ?? ''}
-                onChange={(e) => patchSettings({ resizeWidth: parseDimension(e.target.value) })}
+                value={draftWidthText}
+                onChange={(e) => {
+                  const raw = e.target.value
+                  setDraftWidthText(raw)
+                  scheduleCommit({ resizeWidth: parseDimension(raw) })
+                }}
+                onBlur={() => commitPatch({ resizeWidth: parseDimension(draftWidthText) })}
                 placeholder={t('advanced.width')}
                 aria-label={t('advanced.width')}
-                className="h-9 rounded-xl border border-overlay/[0.06] bg-ink-900 px-3 font-mono text-xs text-zinc-200 outline-none focus:border-accent-400/60"
+                className="h-10 rounded-xl border border-overlay/[0.06] bg-ink-900 px-3 font-mono text-xs text-zinc-200 outline-none focus:border-accent-400/60"
               />
               <input
                 type="number"
@@ -239,11 +350,16 @@ export function QualityResizePanel() {
                 max={8192}
                 step={2}
                 dir="ltr"
-                value={settings.resizeHeight ?? ''}
-                onChange={(e) => patchSettings({ resizeHeight: parseDimension(e.target.value) })}
+                value={draftHeightText}
+                onChange={(e) => {
+                  const raw = e.target.value
+                  setDraftHeightText(raw)
+                  scheduleCommit({ resizeHeight: parseDimension(raw) })
+                }}
+                onBlur={() => commitPatch({ resizeHeight: parseDimension(draftHeightText) })}
                 placeholder={t('advanced.height')}
                 aria-label={t('advanced.height')}
-                className="h-9 rounded-xl border border-overlay/[0.06] bg-ink-900 px-3 font-mono text-xs text-zinc-200 outline-none focus:border-accent-400/60"
+                className="h-10 rounded-xl border border-overlay/[0.06] bg-ink-900 px-3 font-mono text-xs text-zinc-200 outline-none focus:border-accent-400/60"
               />
             </div>
             <p className="mt-1.5 text-[11px] text-zinc-500">{t('advanced.resizeHint')}</p>

@@ -60,6 +60,24 @@ impl JobStatus {
     }
 }
 
+/// Measured per-stage timing and encoder diagnostics for performance budgets.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StageMetrics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encode_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoder_used: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hw_fallback_reason: Option<String>,
+}
+
 /// A queue item as seen by the frontend. Mirrors `Job` in `src/types.ts`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +104,12 @@ pub struct Job {
     /// Attempt counter of the job; bumped on every retry. The frontend drops
     /// events whose generation is older than the one it knows.
     pub generation: u64,
+    /// Optional Android auto-save outcome: `"saving"` | `"saved"` | `"error"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_status: Option<String>,
+    /// Optional stage timings & encoder info for benchmarking / transparency.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<StageMetrics>,
 }
 
 /// Live update emitted on the `job-update` channel. `None` fields are skipped
@@ -120,6 +144,10 @@ pub struct JobUpdate {
     /// `Some(None)` serializes to `null` → the frontend clears a previous error.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_status: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<Option<StageMetrics>>,
 }
 
 impl JobUpdate {
@@ -137,6 +165,8 @@ impl JobUpdate {
             output_size: None,
             warning: None,
             error: None,
+            save_status: None,
+            metrics: None,
         }
     }
 }

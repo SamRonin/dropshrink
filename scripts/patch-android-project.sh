@@ -155,18 +155,20 @@ if fp_match:
     paths_file = xml_dir / f"{paths_name}.xml"
     if paths_file.exists():
         px = paths_file.read_text()
+        additions = []
         if 'path="updates/"' not in px:
-            px = px.replace(
-                "</paths>",
-                '    <cache-path name="dropshrink_updates" path="updates/" />\n</paths>',
-                1,
-            )
+            additions.append('    <cache-path name="dropshrink_updates" path="updates/" />')
+        if 'path="outputs/"' not in px:
+            additions.append('    <cache-path name="dropshrink_outputs" path="outputs/" />')
+        if additions:
+            px = px.replace("</paths>", "\n".join(additions) + "\n</paths>", 1)
             paths_file.write_text(px)
     else:
         paths_file.write_text(
             '<?xml version="1.0" encoding="utf-8"?>\n'
             '<paths>\n'
             '    <cache-path name="dropshrink_updates" path="updates/" />\n'
+            '    <cache-path name="dropshrink_outputs" path="outputs/" />\n'
             '</paths>\n'
         )
 else:
@@ -175,6 +177,7 @@ else:
         '<?xml version="1.0" encoding="utf-8"?>\n'
         '<paths>\n'
         '    <cache-path name="dropshrink_updates" path="updates/" />\n'
+        '    <cache-path name="dropshrink_outputs" path="outputs/" />\n'
         '</paths>\n'
     )
     provider_block = (
@@ -525,10 +528,18 @@ import java.io.File
 
 class NotificationActionReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
-    if (intent.action == CompressionService.ACTION_CANCEL_ALL) {
-      try {
-        File(context.cacheDir, "cancel_all.flag").writeText("1")
-      } catch (_: Exception) {
+    when (intent.action) {
+      CompressionService.ACTION_CANCEL_ALL -> {
+        try {
+          File(context.cacheDir, "cancel_all.flag").writeText("1")
+        } catch (_: Exception) {
+        }
+      }
+      CompressionService.ACTION_PAUSE_TOGGLE -> {
+        try {
+          File(context.cacheDir, "pause_toggle.flag").writeText("1")
+        } catch (_: Exception) {
+        }
       }
     }
   }
@@ -565,6 +576,8 @@ class CompressionService : Service() {
     const val NOTIF_PROGRESS_ID = 7001
     const val NOTIF_COMPLETE_ID = 7002
     const val ACTION_CANCEL_ALL = "app.dropshrink.desktop.ACTION_CANCEL_ALL"
+    const val ACTION_PAUSE_TOGGLE = "app.dropshrink.desktop.ACTION_PAUSE_TOGGLE"
+    const val ACTION_SAVE_RESULT = "app.dropshrink.desktop.ACTION_SAVE_RESULT"
   }
 
   private var scheduler: ScheduledExecutorService? = null
@@ -572,6 +585,8 @@ class CompressionService : Service() {
   private var startedAtMs = 0L
   private var sawActive = false
   private var lastLang = "fa"
+  private var lastPaused = false
+  private var lastThrottle = "none"
   private var lastDone = 0
   private var lastErrors = 0
   private var lastCanceled = 0
@@ -595,6 +610,11 @@ class CompressionService : Service() {
         File(cacheDir, "cancel_all.flag").writeText("1")
       } catch (_: Exception) {
       }
+    } else if (intent?.action == ACTION_PAUSE_TOGGLE) {
+      try {
+        File(cacheDir, "pause_toggle.flag").writeText("1")
+      } catch (_: Exception) {
+      }
     }
     val initial = buildProgressNotification(
       lang = readPreferredLang(),
@@ -604,7 +624,9 @@ class CompressionService : Service() {
       percent = null,
       done = lastDone,
       total = lastTotal,
-      etaSecs = null
+      etaSecs = null,
+      paused = lastPaused,
+      throttleLevel = lastThrottle
     )
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       startForeground(NOTIF_PROGRESS_ID, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -705,6 +727,8 @@ class CompressionService : Service() {
       try {
         val obj = JSONObject(reqFile.readText())
         reqFile.delete()
+        val jobId = obj.optString("jobId", "")
+        val generation = obj.optLong("generation", 0L)
         val cachePath = obj.optString("cachePath", "")
         val fileName = obj.optString("fileName", "output")
         val treeUri = obj.optString("treeUri", "")
@@ -718,6 +742,8 @@ class CompressionService : Service() {
           "Download/DropShrink"
         }
         val outObj = JSONObject().apply {
+          put("jobId", jobId)
+          put("generation", generation)
           put("ok", res == "ok")
           put("error", res)
           put("folder", folderLabel)
@@ -727,6 +753,16 @@ class CompressionService : Service() {
         val tmp = File(resultsDir, "\${reqFile.name}.tmp")
         tmp.writeText(outObj.toString())
         tmp.renameTo(resultFile)
+        val resultIntent = Intent(ACTION_SAVE_RESULT).apply {
+          setPackage(packageName)
+          putExtra("jobId", jobId)
+          putExtra("generation", generation)
+          putExtra("ok", res == "ok")
+          putExtra("error", res)
+          putExtra("folder", folderLabel)
+          putExtra("fileName", fileName)
+        }
+        sendBroadcast(resultIntent)
       } catch (_: Exception) {
         reqFile.delete()
       }
@@ -752,6 +788,8 @@ class CompressionService : Service() {
     val errorCount = obj.optInt("errorCount", 0)
     val canceledCount = obj.optInt("canceledCount", 0)
     val totalCount = obj.optInt("totalCount", 0)
+    val paused = obj.optBoolean("paused", false)
+    val throttleLevel = obj.optString("throttleLevel", "none")
     val currentFile = if (obj.isNull("currentFile")) null else obj.optString("currentFile", "")
     val currentStatus = if (obj.isNull("currentStatus")) "queued" else obj.optString("currentStatus", "queued")
     val currentMode = if (obj.isNull("currentMode")) "compress" else obj.optString("currentMode", "compress")
@@ -760,6 +798,8 @@ class CompressionService : Service() {
     val stateLang = obj.optString("lang", langPref)
     val lang = if (stateLang == "en" || stateLang == "fa") stateLang else langPref
     lastLang = lang
+    lastPaused = paused
+    lastThrottle = throttleLevel
 
     lastDone = doneCount
     lastErrors = errorCount
@@ -768,13 +808,13 @@ class CompressionService : Service() {
 
     if (activeCount > 0) {
       sawActive = true
-      val key = "\$lang|\$currentFile|\$currentStatus|\$currentMode|\$currentPercent|\$doneCount|\$totalCount|\$currentEta"
+      val key = "\$lang|\$paused|\$throttleLevel|\$currentFile|\$currentStatus|\$currentMode|\$currentPercent|\$doneCount|\$totalCount|\$currentEta"
       if (key != lastNotifKey) {
         lastNotifKey = key
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         nm?.notify(
           NOTIF_PROGRESS_ID,
-          buildProgressNotification(lang, currentFile, currentStatus, currentMode, currentPercent, doneCount, totalCount, currentEta)
+          buildProgressNotification(lang, currentFile, currentStatus, currentMode, currentPercent, doneCount, totalCount, currentEta, paused, throttleLevel)
         )
       }
       return
@@ -841,6 +881,14 @@ class CompressionService : Service() {
     return PendingIntent.getBroadcast(this, 101, cancel, piFlags)
   }
 
+  private fun pauseToggleIntent(): PendingIntent {
+    val toggle = Intent(this, NotificationActionReceiver::class.java).apply {
+      action = ACTION_PAUSE_TOGGLE
+    }
+    val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+    return PendingIntent.getBroadcast(this, 102, toggle, piFlags)
+  }
+
   private fun buildProgressNotification(
     lang: String,
     fileName: String?,
@@ -849,15 +897,20 @@ class CompressionService : Service() {
     percent: Int?,
     done: Int,
     total: Int,
-    etaSecs: Long?
+    etaSecs: Long?,
+    paused: Boolean,
+    throttleLevel: String
   ): Notification {
     val isFa = lang == "fa"
     val isConvert = mode == "convert"
-    val title = when (status) {
-      "importing" -> if (isFa) "در حال آماده‌سازی فایل…" else "Preparing file…"
-      "probing" -> if (isFa) "در حال بررسی فایل…" else "Inspecting file…"
-      "canceling" -> if (isFa) "در حال لغو…" else "Canceling…"
-      "queued" -> if (isFa) "در صف پردازش…" else "Queued…"
+    val isFinalizing = status == "processing" && (percent ?: 0) >= 98
+    val title = when {
+      paused -> if (isFa) "صف موقتاً متوقف شده" else "Queue paused"
+      status == "importing" -> if (isFa) "در حال آماده‌سازی فایل…" else "Preparing file…"
+      status == "probing" -> if (isFa) "در حال بررسی مشخصات…" else "Analyzing file…"
+      status == "canceling" -> if (isFa) "در حال لغو…" else "Canceling…"
+      status == "queued" -> if (isFa) "در صف پردازش…" else "Waiting in queue…"
+      isFinalizing -> if (isFa) "در حال نهایی‌سازی…" else "Finalizing…"
       else -> if (isConvert) {
         if (isFa) "در حال تبدیل فرمت" else "Converting file"
       } else {
@@ -865,7 +918,7 @@ class CompressionService : Service() {
       }
     }
 
-    val titleWithPct = if (percent != null && status == "processing") {
+    val titleWithPct = if (percent != null && status == "processing" && !isFinalizing) {
       if (isFa) "\$title · \${fmtNum(percent, lang)}٪" else "\$title · \${percent}%"
     } else {
       title
@@ -873,8 +926,11 @@ class CompressionService : Service() {
 
     val bodyParts = mutableListOf<String>()
     if (!fileName.isNullOrBlank()) bodyParts.add(fileName)
-    if (etaSecs != null && status == "processing") {
+    if (etaSecs != null && etaSecs > 0L && status == "processing" && (percent ?: 0) >= 2) {
       bodyParts.add(if (isFa) "\${fmtEta(etaSecs, lang)} باقی‌مانده" else "\${fmtEta(etaSecs, lang)} left")
+    }
+    if (throttleLevel == "moderate" || throttleLevel == "severe") {
+      bodyParts.add(if (isFa) "کاهش سرعت برای خنک ماندن دستگاه" else "Throttled for device temperature")
     }
     val bodyText = if (bodyParts.isEmpty()) {
       if (isFa) "پردازش به‌صورت آفلاین ادامه دارد" else "Processing continues offline"
@@ -888,6 +944,11 @@ class CompressionService : Service() {
 
     val indeterminate = percent == null || status != "processing"
     val cancelLabel = if (isFa) "لغو همه" else "Cancel all"
+    val pauseLabel = if (paused) {
+      if (isFa) "ادامه صف" else "Resume queue"
+    } else {
+      if (isFa) "توقف صف" else "Pause queue"
+    }
 
     val builder = NotificationCompat.Builder(this, CHANNEL_PROGRESS)
       .setSmallIcon(R.drawable.ic_stat_dropshrink)
@@ -899,6 +960,7 @@ class CompressionService : Service() {
       .setCategory(NotificationCompat.CATEGORY_PROGRESS)
       .setContentIntent(openAppIntent())
       .setProgress(100, (percent ?: 0).coerceIn(0, 100), indeterminate)
+      .addAction(0, pauseLabel, pauseToggleIntent())
       .addAction(0, cancelLabel, cancelIntent())
 
     if (subText != null) builder.setSubText(subText)
@@ -952,14 +1014,25 @@ cat > "$MAIN_KT" << EOF
 $PKG_LINE
 
 import android.Manifest
+import android.app.ActivityManager
 import android.app.UiModeManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.os.PowerManager
+import android.os.StatFs
+import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.system.Os
@@ -995,12 +1068,25 @@ class MainActivity : TauriActivity() {
   private val mediaServerToken = UUID.randomUUID().toString().replace("-", "")
   private val mediaPool = Executors.newFixedThreadPool(4)
   private val pendingIntentLock = Any()
+  private var thermalListener: Any? = null
+  private var saveResultReceiver: BroadcastReceiver? = null
+  private val saveResultRegistered = java.util.concurrent.atomic.AtomicBoolean(false)
 
   // LRU-capped allowlist (max 16 preview media paths) preventing unbounded growth.
   private val allowedPreviewMedia: MutableMap<String, String> = Collections.synchronizedMap(
     object : LinkedHashMap<String, String>(16, 0.75f, true) {
       override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
         return size > 16
+      }
+    }
+  )
+
+  // Session allowlist of zero-copy input paths resolved natively from OS intents
+  // (never populated by arbitrary JS strings).
+  private val allowedDirectInputs: MutableMap<String, Boolean> = Collections.synchronizedMap(
+    object : LinkedHashMap<String, Boolean>(64, 0.75f, true) {
+      override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean {
+        return size > 64
       }
     }
   )
@@ -1072,8 +1158,17 @@ class MainActivity : TauriActivity() {
   }
 
   private fun isAllowedPreviewPath(file: File): Boolean {
-    return SaveHelper.isInsideDir(file, File(cacheDir, "imports")) ||
+    if (SaveHelper.isInsideDir(file, File(cacheDir, "imports")) ||
       SaveHelper.isInsideDir(file, File(cacheDir, "outputs"))
+    ) {
+      return true
+    }
+    return try {
+      val canonical = file.canonicalPath
+      allowedDirectInputs.containsKey(canonical) && file.canonicalFile.isFile
+    } catch (_: Exception) {
+      false
+    }
   }
 
   private fun handleMediaClient(socket: Socket) {
@@ -1185,6 +1280,9 @@ class MainActivity : TauriActivity() {
     super.onCreate(savedInstanceState)
 
     applySystemBars(isSystemDark())
+    writeDeviceCapabilities()
+    registerThermalListener()
+    registerSaveResultReceiver()
 
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
       override fun handleOnBackPressed() {
@@ -1214,27 +1312,219 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     ensureWebViewConfigured(0)
+    writeDeviceCapabilities()
     if (bridgeAttached) {
       dispatchJs("window.dispatchEvent(new CustomEvent('dropshrink:android-theme'));")
     }
   }
 
   override fun onDestroy() {
+    unregisterThermalListener()
+    unregisterSaveResultReceiver()
     try { mediaServer?.close() } catch (_: Exception) {}
     try { mediaPool.shutdownNow() } catch (_: Exception) {}
     allowedPreviewMedia.clear()
     super.onDestroy()
   }
 
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    super.onConfigurationChanged(newConfig)
+    writeDeviceCapabilities()
+    dispatchJs("window.dispatchEvent(new CustomEvent('dropshrink:android-theme'));")
+  }
+
+  private fun registerSaveResultReceiver() {
+    if (saveResultRegistered.getAndSet(true)) return
+    val receiver = object : BroadcastReceiver() {
+      override fun onReceive(context: Context, intent: Intent) {
+        val jobId = JSONObject.quote(intent.getStringExtra("jobId") ?: "")
+        val generation = intent.getLongExtra("generation", 0L)
+        val ok = intent.getBooleanExtra("ok", false)
+        val err = JSONObject.quote(intent.getStringExtra("error") ?: "")
+        val folder = JSONObject.quote(intent.getStringExtra("folder") ?: "Download/DropShrink")
+        val fileName = JSONObject.quote(intent.getStringExtra("fileName") ?: "")
+        dispatchJs(
+          "window.dispatchEvent(new CustomEvent('dropshrink:android-save-result', { detail: { jobId: \$jobId, generation: \$generation, ok: \$ok, error: \$err, folder: \$folder, fileName: \$fileName } }));"
+        )
+      }
+    }
+    saveResultReceiver = receiver
+    val filter = IntentFilter(CompressionService.ACTION_SAVE_RESULT)
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+      } else {
+        @Suppress("UnspecifiedRegisterReceiverFlag")
+        registerReceiver(receiver, filter)
+      }
+    } catch (_: Exception) {
+      saveResultRegistered.set(false)
+    }
+  }
+
+  private fun unregisterSaveResultReceiver() {
+    val receiver = saveResultReceiver ?: return
+    if (saveResultRegistered.getAndSet(false)) {
+      try { unregisterReceiver(receiver) } catch (_: Exception) {}
+    }
+    saveResultReceiver = null
+  }
+
+  private fun registerThermalListener() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+    try {
+      val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+      val listener = PowerManager.OnThermalStatusChangedListener { status ->
+        writeDeviceCapabilities(status)
+      }
+      pm.addThermalStatusListener(listener)
+      thermalListener = listener
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun unregisterThermalListener() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+    val listener = thermalListener as? PowerManager.OnThermalStatusChangedListener ?: return
+    try {
+      val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+      pm?.removeThermalStatusListener(listener)
+    } catch (_: Exception) {
+    }
+    thermalListener = null
+  }
+
+  private fun writeDeviceCapabilities(thermalOverride: Int? = null) {
+    Thread {
+      try {
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(memInfo)
+        val freeStorageMb = try {
+          StatFs(cacheDir.absolutePath).availableBytes / (1024L * 1024L)
+        } catch (_: Exception) {
+          0L
+        }
+        val thermalStatus = thermalOverride ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.currentThermalStatus ?: 0
+          } catch (_: Exception) {
+            0
+          }
+        } else {
+          0
+        }
+
+        val hwEncoders = JSONArray()
+        val seenCodecs = mutableSetOf<String>()
+        try {
+          val list = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+          for (info in list) {
+            if (!info.isEncoder) continue
+            val isHw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+              info.isHardwareAccelerated && !info.isSoftwareOnly
+            } else {
+              val n = info.name.lowercase()
+              !n.startsWith("omx.google.") && !n.startsWith("c2.android.")
+            }
+            if (!isHw) continue
+            for (mime in info.supportedTypes) {
+              val (ffmpegEnc, codecKey) = when (mime.lowercase()) {
+                "video/avc" -> "h264_mediacodec" to "h264"
+                "video/hevc" -> "hevc_mediacodec" to "hevc"
+                else -> continue
+              }
+              if (!seenCodecs.add(ffmpegEnc)) continue
+              val caps = try { info.getCapabilitiesForType(mime) } catch (_: Exception) { continue }
+              val vc = caps.videoCapabilities
+              val formats = JSONArray()
+              for (cf in caps.colorFormats) {
+                if (cf == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar) {
+                  formats.put("nv12")
+                } else if (cf == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) {
+                  formats.put("yuv420p")
+                }
+              }
+              val entry = JSONObject().apply {
+                put("encoder", ffmpegEnc)
+                put("codecName", info.name)
+                put("codec", codecKey)
+                put("hardwareAccelerated", true)
+                if (vc != null) {
+                  put("maxWidth", vc.supportedWidths.upper)
+                  put("maxHeight", vc.supportedHeights.upper)
+                }
+                put("pixelFormats", formats)
+              }
+              hwEncoders.put(entry)
+            }
+          }
+        } catch (_: Exception) {
+        }
+
+        val payload = JSONObject().apply {
+          put("isAndroid", true)
+          put("cpuCores", Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
+          put("totalRamMb", memInfo.totalMem / (1024L * 1024L))
+          put("availableRamMb", memInfo.availMem / (1024L * 1024L))
+          put("freeStorageMb", freeStorageMb)
+          put("lowRamDevice", am?.isLowRamDevice ?: false)
+          put("thermalStatus", thermalStatus)
+          put("hwEncoders", hwEncoders)
+          put("updatedAtMs", System.currentTimeMillis())
+        }
+        val target = File(cacheDir, "android_device_caps.json")
+        val tmp = File(cacheDir, "android_device_caps.json.tmp")
+        tmp.writeText(payload.toString())
+        tmp.renameTo(target)
+      } catch (_: Exception) {
+      }
+    }.start()
+  }
+
+  private fun tryResolveDirectPath(uri: Uri): String? {
+    return try {
+      val dataRoot = File(applicationInfo.dataDir).canonicalPath
+      val candidate: String? = when {
+        uri.scheme.equals("file", ignoreCase = true) -> uri.path
+        uri.scheme.equals("content", ignoreCase = true) && uri.authority == "com.android.externalstorage.documents" -> {
+          val docId = DocumentsContract.getDocumentId(uri)
+          val parts = docId.split(":", limit = 2)
+          if (parts.size == 2 && parts[0].equals("primary", ignoreCase = true)) {
+            File(Environment.getExternalStorageDirectory(), parts[1]).path
+          } else null
+        }
+        uri.scheme.equals("content", ignoreCase = true) -> {
+          var found: String? = null
+          contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+              val idx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+              if (idx >= 0 && !cursor.isNull(idx)) {
+                found = cursor.getString(idx)
+              }
+            }
+          }
+          found
+        }
+        else -> null
+      }
+      if (candidate.isNullOrBlank()) return null
+      val f = File(candidate).canonicalFile
+      if (!f.path.startsWith(dataRoot) && f.isFile && f.canRead() && f.length() > 0L) {
+        f.path
+      } else {
+        null
+      }
+    } catch (_: Exception) {
+      null
+    }
+  }
+
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
     handleIncomingIntent(intent)
-  }
-
-  override fun onConfigurationChanged(newConfig: Configuration) {
-    super.onConfigurationChanged(newConfig)
-    dispatchJs("window.dispatchEvent(new CustomEvent('dropshrink:android-theme'));")
   }
 
   private fun findWebView(root: View?): WebView? {
@@ -1302,10 +1592,42 @@ class MainActivity : TauriActivity() {
           @JavascriptInterface
           fun startCompressionService() {
             maybeRequestNotificationPermission()
+            writeDeviceCapabilities()
             try {
               val svc = Intent(this@MainActivity, CompressionService::class.java)
               ContextCompat.startForegroundService(this@MainActivity, svc)
             } catch (_: Exception) {
+            }
+          }
+
+          @JavascriptInterface
+          fun shareFile(cachePath: String, rawFileName: String): String {
+            return try {
+              val outputsRoot = File(cacheDir, "outputs")
+              val src = File(cachePath)
+              if (!SaveHelper.isInsideDir(src, outputsRoot)) {
+                return "error:unauthorized_share"
+              }
+              val suffix = try {
+                val id = resources.getIdentifier("dropshrink_fp_suffix", "string", packageName)
+                if (id != 0) getString(id) else ".fileprovider"
+              } catch (_: Exception) {
+                ".fileprovider"
+              }
+              val uri = FileProvider.getUriForFile(this@MainActivity, packageName + suffix, src)
+              val safeName = SaveHelper.sanitizeFileName(rawFileName, src.name)
+              val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = SaveHelper.mimeForFileName(safeName)
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+              }
+              val chooser = Intent.createChooser(shareIntent, safeName).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+              }
+              startActivity(chooser)
+              "ok"
+            } catch (e: Exception) {
+              "error:\${e.message ?: "share_failed"}"
             }
           }
 
@@ -1483,6 +1805,11 @@ class MainActivity : TauriActivity() {
           }
         }
       } catch (_: Exception) {
+      }
+      val direct = tryResolveDirectPath(uri)
+      if (direct != null) {
+        allowedDirectInputs[direct] = true
+        obj.put("directPath", direct)
       }
       entries.put(obj)
     }

@@ -137,10 +137,12 @@ pub fn refine_output_ext(
 }
 
 /// The full ffmpeg invocation for a job, plus whether a hardware encoder is
-/// used (so the runner can fall back to CPU when the encoder fails).
+/// used (so the runner can fall back to CPU when the encoder fails) and the
+/// human-readable encoder identifier for metrics.
 pub struct EncodePlan {
     pub args: Vec<String>,
     pub hw_encoder: Option<&'static str>,
+    pub encoder_label: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,20 +154,47 @@ pub enum HwCodec {
 
 fn hw_candidates(codec: HwCodec) -> &'static [&'static str] {
     match codec {
-        HwCodec::H264 => &["h264_nvenc", "h264_qsv", "h264_vaapi", "h264_videotoolbox"],
-        HwCodec::Hevc => &["hevc_nvenc", "hevc_qsv", "hevc_vaapi", "hevc_videotoolbox"],
+        HwCodec::H264 => &[
+            "h264_mediacodec",
+            "h264_nvenc",
+            "h264_qsv",
+            "h264_vaapi",
+            "h264_videotoolbox",
+        ],
+        HwCodec::Hevc => &[
+            "hevc_mediacodec",
+            "hevc_nvenc",
+            "hevc_qsv",
+            "hevc_vaapi",
+            "hevc_videotoolbox",
+        ],
         HwCodec::Av1 => &["av1_nvenc", "av1_qsv", "av1_vaapi"],
     }
 }
 
-/// Pick the first *verified* hardware encoder for a codec class.
-pub fn pick_hw_encoder(codec: HwCodec, hw: &HwAccelStatus) -> Option<&'static str> {
+/// Pick the first verified hardware encoder whose real device capability limits
+/// (e.g. Android `MediaCodecList` max width/height) can accept this media.
+pub fn pick_hw_encoder_for_media(
+    codec: HwCodec,
+    hw: &HwAccelStatus,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Option<&'static str> {
     if !hw.available {
         return None;
     }
     hw_candidates(codec)
         .iter()
-        .find(|e| hw.encoders.iter().any(|have| have == *e))
+        .find(|e| {
+            if !hw.encoders.iter().any(|have| have == *e) {
+                return false;
+            }
+            if let Some(cap) = hw.capabilities.iter().find(|cap| cap.encoder == **e) {
+                crate::resources::capability_allows_dimensions(cap, width, height)
+            } else {
+                true
+            }
+        })
         .copied()
 }
 
@@ -337,11 +366,49 @@ fn audio_vorbis(args: &mut Vec<String>, kbps: u32, mono: bool, status: &FfmpegSt
     }
 }
 
+/// Estimate a sensible VBR bitrate (kbps) for Android MediaCodec hardware
+/// encoders, which do not reliably honor `-crf` across OEMs.
+fn estimate_mediacodec_kbps(
+    preset: Preset,
+    settings: &Settings,
+    info: &MediaInfo,
+    is_hevc: bool,
+) -> u32 {
+    let w = settings.resize_width.or(info.width).unwrap_or(1280) as f64;
+    let h = settings.resize_height.or(info.height).unwrap_or(720) as f64;
+    let (cap_w, cap_h) = match preset {
+        Preset::Telegram => (1280.0, 1280.0),
+        Preset::Web => (1920.0, 1080.0),
+        Preset::Balanced => (1920.0, 1080.0),
+        Preset::High | Preset::Extreme | Preset::Lossless => (8192.0, 8192.0),
+    };
+    let ratio = (cap_w / w.max(1.0)).min(cap_h / h.max(1.0)).min(1.0);
+    let eff_w = w * ratio;
+    let eff_h = h * ratio;
+    let fps = info.fps.unwrap_or(30.0).clamp(15.0, 60.0) as f64;
+    let base_bpp = match settings.quality_mode {
+        QualityMode::Quality => 0.03 + (settings.quality.clamp(1, 100) as f64 / 100.0) * 0.14,
+        _ => match preset {
+            Preset::Extreme => 0.045,
+            Preset::Telegram => 0.065,
+            Preset::Web => 0.06,
+            Preset::Balanced => 0.085,
+            Preset::High => 0.135,
+            Preset::Lossless => 0.18,
+        },
+    };
+    let codec_factor = if is_hevc { 0.72 } else { 1.0 };
+    let kbps = (eff_w * eff_h * fps * base_bpp * codec_factor) / 1000.0;
+    (kbps.round() as u32).clamp(300, 12_000)
+}
+
 fn hw_encoder_flags(
     args: &mut Vec<String>,
     encoder: &'static str,
     cq_override: Option<u32>,
     bitrate_kbps: Option<u32>,
+    mediacodec_fallback_kbps: u32,
+    container_ext: &str,
 ) {
     let is_hevc = encoder.starts_with("hevc_");
     let is_av1 = encoder.starts_with("av1_");
@@ -354,6 +421,27 @@ fn hw_encoder_flags(
     };
     let q = cq_override.unwrap_or(default_q);
     match encoder {
+        "h264_mediacodec" | "hevc_mediacodec" => {
+            let kbps = bitrate_kbps.unwrap_or(mediacodec_fallback_kbps);
+            args.extend([
+                "-c:v".into(),
+                encoder.into(),
+                "-ndk_codec".into(),
+                "1".into(),
+                "-bitrate_mode".into(),
+                "vbr".into(),
+                "-b:v".into(),
+                format!("{kbps}k"),
+                "-pix_fmt".into(),
+                "nv12".into(),
+            ]);
+            if matches!(container_ext, "mp4" | "m4v" | "mov" | "mkv") {
+                args.extend(["-bsf:v".into(), "extract_extradata".into()]);
+            }
+            if is_hevc {
+                args.extend(["-tag:v".into(), "hvc1".into()]);
+            }
+        }
         "h264_nvenc" | "hevc_nvenc" | "av1_nvenc" => {
             let preset = if is_hevc || is_av1 { "p4" } else { "p3" };
             args.extend([
@@ -427,7 +515,7 @@ fn hw_encoder_flags(
         }
         _ => {}
     }
-    if !encoder.ends_with("vaapi") {
+    if !encoder.ends_with("vaapi") && !encoder.ends_with("mediacodec") {
         args.extend(["-pix_fmt".into(), "yuv420p".into()]);
     }
 }
@@ -522,6 +610,7 @@ pub fn plan_video(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn plan_video_for_ext(
     mode: JobMode,
@@ -533,17 +622,44 @@ pub fn plan_video_for_ext(
     output: &str,
     info: &MediaInfo,
 ) -> EncodePlan {
+    plan_video_for_ext_with_threads(
+        mode, preset, target_ext, settings, status, input, output, info, 0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_video_for_ext_with_threads(
+    mode: JobMode,
+    preset: Preset,
+    target_ext: &str,
+    settings: &Settings,
+    status: &FfmpegStatus,
+    input: &str,
+    output: &str,
+    info: &MediaInfo,
+    ffmpeg_threads: u32,
+) -> EncodePlan {
     let ext = normalize_format(target_ext);
 
     // Video → Audio extraction!
     if AUDIO_FORMATS.contains(&ext.as_str()) {
-        let mut args = build_audio_args(
-            mode, preset, &ext, input, output, settings, status, info, true,
+        let mut args = build_audio_args_with_threads(
+            mode,
+            preset,
+            &ext,
+            input,
+            output,
+            settings,
+            status,
+            info,
+            true,
+            ffmpeg_threads,
         );
         args.extend(["-progress".into(), "pipe:1".into(), "-nostats".into()]);
         return EncodePlan {
             args,
             hw_encoder: None,
+            encoder_label: format!("audio-{ext}"),
         };
     }
 
@@ -557,6 +673,7 @@ pub fn plan_video_for_ext(
         return EncodePlan {
             args,
             hw_encoder: None,
+            encoder_label: "gif-palette".to_string(),
         };
     }
 
@@ -608,11 +725,15 @@ pub fn plan_video_for_ext(
     {
         match desired_codec {
             WebCodec::Vp9 | WebCodec::Vp8 | WebCodec::Mpeg4 => None,
-            WebCodec::Av1 if !is_3gp && !is_avi => pick_hw_encoder(HwCodec::Av1, &status.hw_accel),
-            WebCodec::H265 if !is_3gp && !is_avi => {
-                pick_hw_encoder(HwCodec::Hevc, &status.hw_accel)
+            WebCodec::Av1 if !is_3gp && !is_avi => {
+                pick_hw_encoder_for_media(HwCodec::Av1, &status.hw_accel, info.width, info.height)
             }
-            WebCodec::H264 if !is_webm => pick_hw_encoder(HwCodec::H264, &status.hw_accel),
+            WebCodec::H265 if !is_3gp && !is_avi => {
+                pick_hw_encoder_for_media(HwCodec::Hevc, &status.hw_accel, info.width, info.height)
+            }
+            WebCodec::H264 if !is_webm => {
+                pick_hw_encoder_for_media(HwCodec::H264, &status.hw_accel, info.width, info.height)
+            }
             _ => None,
         }
     } else {
@@ -620,16 +741,20 @@ pub fn plan_video_for_ext(
     };
 
     let mut pre_input: Vec<&str> = Vec::new();
-    if hw_encoder.is_some() && !hw_encoder.is_some_and(|e| e.ends_with("vaapi")) {
+    let is_vaapi = hw_encoder.is_some_and(|e| e.ends_with("vaapi"));
+    let is_mediacodec = hw_encoder.is_some_and(|e| e.ends_with("mediacodec"));
+    // Skip `-hwaccel auto` for standalone Android MediaCodec because there is
+    // no ANativeWindow/Surface target for zero-copy hardware decoding.
+    if hw_encoder.is_some() && !is_vaapi && !is_mediacodec {
         pre_input.extend(["-hwaccel", "auto"]);
     }
-    if hw_encoder.is_some_and(|e| e.ends_with("vaapi")) {
+    if is_vaapi {
         pre_input.extend(["-vaapi_device", "/dev/dri/renderD128"]);
     }
 
-    let vaapi = hw_encoder.is_some_and(|e| e.ends_with("vaapi"));
+    let vaapi = is_vaapi;
     let mut args = base_args(input, &pre_input);
-    args.extend(["-threads".into(), "0".into()]);
+    args.extend(["-threads".into(), ffmpeg_threads.to_string()]);
     apply_metadata(&mut args, settings.strip_metadata);
 
     let (
@@ -705,7 +830,9 @@ pub fn plan_video_for_ext(
         }
     };
 
+    let encoder_label: String;
     if is_wmv {
+        encoder_label = "wmv2".to_string();
         args.extend(["-c:v".into(), "wmv2".into()]);
         if let Some(kbps) = target_kbps {
             args.extend(["-b:v".into(), format!("{kbps}k")]);
@@ -713,6 +840,7 @@ pub fn plan_video_for_ext(
             args.extend(["-q:v".into(), "4".into()]);
         }
     } else if is_mpg {
+        encoder_label = "mpeg2video".to_string();
         args.extend(["-c:v".into(), "mpeg2video".into()]);
         if let Some(kbps) = target_kbps {
             args.extend(["-b:v".into(), format!("{kbps}k")]);
@@ -721,6 +849,7 @@ pub fn plan_video_for_ext(
         }
     } else if is_ogv {
         if status.has_vp8 {
+            encoder_label = "libvpx".to_string();
             args.extend([
                 "-c:v".into(),
                 "libvpx".into(),
@@ -728,9 +857,11 @@ pub fn plan_video_for_ext(
                 format!("{}k", target_kbps.unwrap_or(1400)),
             ]);
         } else {
+            encoder_label = "libtheora".to_string();
             args.extend(["-c:v".into(), "libtheora".into(), "-q:v".into(), "7".into()]);
         }
     } else if is_flv {
+        encoder_label = "flv".to_string();
         args.extend(["-c:v".into(), "flv".into()]);
         if let Some(kbps) = target_kbps {
             args.extend(["-b:v".into(), format!("{kbps}k")]);
@@ -739,6 +870,7 @@ pub fn plan_video_for_ext(
         }
     } else if preset == Preset::Lossless && !is_3gp && !is_avi && !is_webm {
         if status.has_x265 {
+            encoder_label = "libx265-lossless".to_string();
             args.extend([
                 "-c:v".into(),
                 "libx265".into(),
@@ -750,6 +882,7 @@ pub fn plan_video_for_ext(
                 "hvc1".into(),
             ]);
         } else {
+            encoder_label = "libx264-lossless".to_string();
             args.extend([
                 "-c:v".into(),
                 "libx264".into(),
@@ -760,6 +893,9 @@ pub fn plan_video_for_ext(
             ]);
         }
     } else if let Some(encoder) = hw_encoder {
+        encoder_label = encoder.to_string();
+        let mc_kbps =
+            estimate_mediacodec_kbps(preset, settings, info, encoder.starts_with("hevc_"));
         hw_encoder_flags(
             &mut args,
             encoder,
@@ -771,8 +907,14 @@ pub fn plan_video_for_ext(
                 custom_h264_crf
             },
             target_kbps,
+            mc_kbps,
+            &ext,
         );
-        if preset == Preset::Telegram && target_kbps.is_none() && custom_h264_crf.is_none() {
+        if preset == Preset::Telegram
+            && !encoder.ends_with("mediacodec")
+            && target_kbps.is_none()
+            && custom_h264_crf.is_none()
+        {
             args.extend([
                 "-maxrate".into(),
                 "2400k".into(),
@@ -783,6 +925,7 @@ pub fn plan_video_for_ext(
     } else {
         match desired_codec {
             WebCodec::Vp9 if status.has_vp9 => {
+                encoder_label = "libvpx-vp9".to_string();
                 args.extend(["-c:v".into(), "libvpx-vp9".into()]);
                 if let Some(kbps) = target_kbps {
                     args.extend(["-b:v".into(), format!("{kbps}k")]);
@@ -804,6 +947,7 @@ pub fn plan_video_for_ext(
                 ]);
             }
             WebCodec::Vp8 if status.has_vp8 => {
+                encoder_label = "libvpx".to_string();
                 args.extend(["-c:v".into(), "libvpx".into()]);
                 let kbps = target_kbps.unwrap_or(1500);
                 args.extend([
@@ -819,6 +963,7 @@ pub fn plan_video_for_ext(
             }
             WebCodec::Av1 if status.has_av1 && !is_3gp && !is_avi => {
                 if let Some(enc) = &status.av1_encoder {
+                    encoder_label = enc.clone();
                     args.extend(["-c:v".into(), enc.clone()]);
                     if enc == "libsvtav1" {
                         args.extend(["-preset".into(), "8".into()]);
@@ -839,9 +984,12 @@ pub fn plan_video_for_ext(
                         push_rc(&mut args, default_av1_crf, custom_av1_crf);
                     }
                     args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+                } else {
+                    encoder_label = "libx264".to_string();
                 }
             }
             WebCodec::H265 if status.has_x265 && !is_3gp && !is_avi => {
+                encoder_label = "libx265".to_string();
                 args.extend([
                     "-c:v".into(),
                     "libx265".into(),
@@ -857,6 +1005,7 @@ pub fn plan_video_for_ext(
                 ]);
             }
             WebCodec::Mpeg4 if status.has_mpeg4 => {
+                encoder_label = "mpeg4".to_string();
                 args.extend(["-c:v".into(), "mpeg4".into()]);
                 if let Some(kbps) = target_kbps {
                     args.extend(["-b:v".into(), format!("{kbps}k")]);
@@ -866,6 +1015,7 @@ pub fn plan_video_for_ext(
                 args.extend(["-pix_fmt".into(), "yuv420p".into()]);
             }
             _ => {
+                encoder_label = "libx264".to_string();
                 args.extend([
                     "-c:v".into(),
                     "libx264".into(),
@@ -903,13 +1053,18 @@ pub fn plan_video_for_ext(
 
     args.extend(["-progress".into(), "pipe:1".into(), "-nostats".into()]);
     args.push(output.into());
-    EncodePlan { args, hw_encoder }
+    EncodePlan {
+        args,
+        hw_encoder,
+        encoder_label,
+    }
 }
 
 /// Build the full ffmpeg argument list for an audio compression or conversion job.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn build_audio_args(
-    _mode: JobMode,
+    mode: JobMode,
     preset: Preset,
     target_ext: &str,
     input: &str,
@@ -919,9 +1074,36 @@ pub fn build_audio_args(
     info: &MediaInfo,
     strip_video: bool,
 ) -> Vec<String> {
+    build_audio_args_with_threads(
+        mode,
+        preset,
+        target_ext,
+        input,
+        output,
+        settings,
+        status,
+        info,
+        strip_video,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_audio_args_with_threads(
+    _mode: JobMode,
+    preset: Preset,
+    target_ext: &str,
+    input: &str,
+    output: &str,
+    settings: &Settings,
+    status: &FfmpegStatus,
+    info: &MediaInfo,
+    strip_video: bool,
+    ffmpeg_threads: u32,
+) -> Vec<String> {
     let ext = normalize_format(target_ext);
     let mut args = base_args(input, &[]);
-    args.extend(["-threads".into(), "0".into()]);
+    args.extend(["-threads".into(), ffmpeg_threads.to_string()]);
     if strip_video {
         args.push("-vn".into());
     }
@@ -1485,6 +1667,7 @@ mod tests {
             available: true,
             encoders: vec!["h264_nvenc".into()],
             vendor: Some("nvidia".into()),
+            capabilities: Vec::new(),
         };
         let mut hw_settings = settings();
         hw_settings.hw_accel = true;
@@ -1507,6 +1690,63 @@ mod tests {
             &media(1280, 720, 30.0),
         );
         assert_eq!(plan.hw_encoder, None);
+    }
+
+    #[test]
+    fn mediacodec_uses_ndk_vbr_nv12_and_respects_resolution_limits() {
+        use crate::resources::HwEncoderCapability;
+        let mut st = status(true, false);
+        st.hw_accel = HwAccelStatus {
+            available: true,
+            encoders: vec!["h264_mediacodec".into(), "hevc_mediacodec".into()],
+            vendor: Some("android".into()),
+            capabilities: vec![HwEncoderCapability {
+                encoder: "h264_mediacodec".into(),
+                codec_name: Some("c2.qti.avc.encoder".into()),
+                codec: "h264".into(),
+                hardware_accelerated: true,
+                max_width: Some(1920),
+                max_height: Some(1080),
+                pixel_formats: vec!["nv12".into()],
+            }],
+        };
+        let mut s = settings();
+        s.hw_accel = true;
+
+        let plan_1080 = plan_video_for_ext_with_threads(
+            JobMode::Compress,
+            Preset::Balanced,
+            "mp4",
+            &s,
+            &st,
+            "/in.mp4",
+            "/out.mp4",
+            &media(1920, 1080, 30.0),
+            3,
+        );
+        assert_eq!(plan_1080.hw_encoder, Some("h264_mediacodec"));
+        assert_eq!(arg(&plan_1080.args, "-ndk_codec").unwrap(), "1");
+        assert_eq!(arg(&plan_1080.args, "-bitrate_mode").unwrap(), "vbr");
+        assert_eq!(arg(&plan_1080.args, "-pix_fmt").unwrap(), "nv12");
+        assert_eq!(arg(&plan_1080.args, "-bsf:v").unwrap(), "extract_extradata");
+        assert_eq!(arg(&plan_1080.args, "-threads").unwrap(), "3");
+        assert!(arg(&plan_1080.args, "-hwaccel").is_none());
+
+        // 4K video exceeds declared 1080p MediaCodec cap → falls back straight to libx264.
+        let plan_4k = plan_video_for_ext_with_threads(
+            JobMode::Compress,
+            Preset::High,
+            "mp4",
+            &s,
+            &st,
+            "/in4k.mp4",
+            "/out4k.mp4",
+            &media(3840, 2160, 30.0),
+            2,
+        );
+        assert_eq!(plan_4k.hw_encoder, None);
+        assert_eq!(arg(&plan_4k.args, "-c:v").unwrap(), "libx264");
+        assert_eq!(arg(&plan_4k.args, "-threads").unwrap(), "2");
     }
 
     #[test]

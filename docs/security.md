@@ -32,7 +32,8 @@ form-action 'self'
   - validates the `Host` header against `127.0.0.1:<port>` / `localhost:<port>`,
   - verifies a per-session random token using constant-time comparison,
   - serves only `GET`/`HEAD` requests from an LRU-capped allowlist of canonical
-    files inside `cacheDir/imports` or `cacheDir/outputs`, and
+    files inside `cacheDir/imports`, `cacheDir/outputs`, or OS-intent-resolved
+    zero-copy input paths (`allowedDirectInputs`, never populated by JS strings), and
   - uses a bounded 4-thread executor pool.
 - Android `network_security_config.xml` enables cleartext traffic **only** for
   `127.0.0.1` and `localhost`; all external traffic must use HTTPS.
@@ -97,7 +98,11 @@ allowlists:
   persisted SAF tree URI with write permission. Partial MediaStore `IS_PENDING`
   rows and failed SAF documents are deleted automatically on any error.
 - `registerPreviewVideo`: source must be a regular file inside
-  `cacheDir/imports` or `cacheDir/outputs`.
+  `cacheDir/imports`, `cacheDir/outputs`, or the session's natively resolved
+  `allowedDirectInputs` set (never populated from arbitrary JS strings).
+- `shareFile`: source must be a regular file strictly inside `cacheDir/outputs`,
+  shared via `FileProvider` (`dropshrink_outputs` cache root) with temporary
+  `FLAG_GRANT_READ_URI_PERMISSION`.
 - `installApk`: source must be a regular `.apk` file strictly inside
   `cacheDir/updates`.
 

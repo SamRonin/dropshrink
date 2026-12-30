@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 
+import type { JobUpdate } from '../types'
 import {
   api,
   listenJobUpdate,
@@ -8,15 +9,17 @@ import {
 } from '../lib/tauri'
 import { translateBackendError } from '../lib/jobActions'
 import { formatNumber } from '../lib/format'
-import { useAppStore } from '../store/useAppStore'
+import { isProgressOnlyUpdate, useAppStore } from '../store/useAppStore'
 import { useI18n } from '../i18n'
+
+/** Coalesce pure progress ticks to ~3 Hz so WebView/React stay silky smooth. */
+const PROGRESS_FLUSH_MS = 330
 
 /**
  * Single bridge between the Tauri backend and the zustand store.
  * On mount: reconnect to any live background jobs (`getJobs`), load persisted
- * settings, detect FFmpeg, sync UI language, and listen for `job-update` events.
- * Android auto-save runs natively inside Rust + CompressionService so it keeps
- * working even when the Activity/WebView is destroyed or swiped away.
+ * settings, detect FFmpeg, sync UI language, load resource policy & recovery
+ * jobs, and listen for `job-update` events with 3 Hz progress coalescing.
  */
 export function useTauriEvents(): void {
   const { t, lang } = useI18n()
@@ -33,12 +36,16 @@ export function useTauriEvents(): void {
     const {
       setSettings,
       setFfmpeg,
+      setResourcePolicy,
+      setQueuePaused,
+      setRecoveryJobs,
       setAppVersion,
       setDefaultOutputDir,
       setUpdateInfo,
       setUpdateModalOpen,
       replaceJobs,
       applyUpdate,
+      applyProgressBatch,
       toast,
     } = useAppStore.getState()
 
@@ -50,6 +57,27 @@ export function useTauriEvents(): void {
       .getJobs()
       .then((existing) => {
         if (active && existing.length > 0) replaceJobs(existing)
+      })
+      .catch(() => undefined)
+
+    api
+      .getResourceStatus()
+      .then((policy) => {
+        if (active) setResourcePolicy(policy)
+      })
+      .catch(() => undefined)
+
+    api
+      .getQueuePaused()
+      .then((paused) => {
+        if (active) setQueuePaused(paused)
+      })
+      .catch(() => undefined)
+
+    api
+      .takeRecoveryJobs()
+      .then((recovered) => {
+        if (active && recovered.length > 0) setRecoveryJobs(recovered)
       })
       .catch(() => undefined)
 
@@ -98,6 +126,18 @@ export function useTauriEvents(): void {
         console.error('[dropshrink] detect_ffmpeg failed:', err)
         if (active) toast('error', tRef.current('ffmpeg.missing.toast'))
       })
+
+    // Refresh resource policy / thermal status periodically while jobs exist.
+    const resourceTimer = window.setInterval(() => {
+      if (!active) return
+      if (useAppStore.getState().jobs.length === 0) return
+      api
+        .getResourceStatus()
+        .then((policy) => {
+          if (active) setResourcePolicy(policy)
+        })
+        .catch(() => undefined)
+    }, 8000)
 
     const drainOpenFiles = () => {
       api
@@ -148,13 +188,54 @@ export function useTauriEvents(): void {
         })
     }
 
+    // Coalesce high-frequency progress updates in a map and flush at ~3 Hz.
+    const pendingProgress = new Map<string, JobUpdate>()
+    let flushTimer: number | null = null
+
+    const flushProgress = () => {
+      flushTimer = null
+      if (!active || pendingProgress.size === 0) return
+      const batch = Array.from(pendingProgress.values())
+      pendingProgress.clear()
+      applyProgressBatch(batch)
+    }
+
+    const scheduleFlush = () => {
+      if (flushTimer !== null) return
+      flushTimer = window.setTimeout(flushProgress, PROGRESS_FLUSH_MS)
+    }
+
     const unlistenPromise = listenJobUpdate((update) => {
+      if (isProgressOnlyUpdate(update)) {
+        const prev = pendingProgress.get(update.id)
+        pendingProgress.set(update.id, prev ? { ...prev, ...update } : update)
+        scheduleFlush()
+        return
+      }
+      // Structural update: drop any stale buffered progress for the same job
+      // and apply the lifecycle change immediately.
+      pendingProgress.delete(update.id)
       applyUpdate(update)
     })
 
     const onAndroidSaveResult = (event: Event) => {
-      const detail = (event as CustomEvent<{ ok?: boolean; error?: string; folder?: string }>).detail
+      const detail = (
+        event as CustomEvent<{
+          jobId?: string
+          generation?: number
+          ok?: boolean
+          error?: string
+          folder?: string
+        }>
+      ).detail
       const store = useAppStore.getState()
+      if (detail?.jobId) {
+        store.applyUpdate({
+          id: detail.jobId,
+          generation: detail.generation,
+          saveStatus: detail.ok ? 'saved' : 'error',
+        })
+      }
       if (detail?.ok) {
         store.toast('success', tRef.current('toast.autoSaved'))
       } else if (detail?.error) {
@@ -171,6 +252,8 @@ export function useTauriEvents(): void {
     return () => {
       active = false
       window.clearTimeout(updateTimer)
+      window.clearInterval(resourceTimer)
+      if (flushTimer !== null) window.clearTimeout(flushTimer)
       window.removeEventListener('dropshrink:android-intent', onAndroidIntent)
       window.removeEventListener('dropshrink:android-save-result', onAndroidSaveResult)
       unlistenPromise

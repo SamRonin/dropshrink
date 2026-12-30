@@ -5,6 +5,8 @@
 
 export type JobMode = 'compress' | 'convert'
 
+export type UiMode = 'simple' | 'advanced'
+
 export type Preset =
   | 'telegram'
   | 'web'
@@ -25,6 +27,24 @@ export type JobStatus =
   | 'done'
   | 'error'
   | 'canceled'
+
+export type SaveStatus = 'saving' | 'saved' | 'error'
+
+export interface StageMetrics {
+  importMs?: number | null
+  probeMs?: number | null
+  encodeMs?: number | null
+  saveMs?: number | null
+  encoderUsed?: string | null
+  hwFallbackReason?: string | null
+}
+
+export interface JobProgress {
+  progress: number | null
+  etaSecs: number | null
+  fps: number | null
+  kbps: number | null
+}
 
 export interface Job {
   id: string
@@ -50,6 +70,10 @@ export interface Job {
   /** Attempt counter; bumped on every retry. Events from older attempts are
    *  rejected by the store so a stale worker can never repaint a new run. */
   generation: number
+  /** Android auto-save state tracked independently per job. */
+  saveStatus?: SaveStatus | null
+  /** Optional measured timing and encoder diagnostics. */
+  metrics?: StageMetrics | null
 }
 
 /** Payload of the `job-update` event emitted by the Rust backend. */
@@ -67,15 +91,50 @@ export interface JobUpdate {
   outputSize?: number | null
   warning?: string | null
   error?: string | null
+  saveStatus?: SaveStatus | null
+  metrics?: StageMetrics | null
 }
 
 export type FfmpegSource = 'sidecar' | 'bundled' | 'system' | 'custom' | 'none'
+
+export interface HwEncoderCapability {
+  encoder: string
+  codecName?: string | null
+  codec: string
+  hardwareAccelerated: boolean
+  maxWidth?: number | null
+  maxHeight?: number | null
+  pixelFormats: string[]
+}
 
 /** Hardware encoders detected (and verified) on this machine. */
 export interface HwAccelStatus {
   available: boolean
   encoders: string[]
-  vendor: 'nvidia' | 'intel' | 'vaapi' | 'apple' | null
+  vendor: 'nvidia' | 'intel' | 'vaapi' | 'apple' | 'android' | null
+  capabilities?: HwEncoderCapability[]
+}
+
+export interface ResourcePolicy {
+  ffmpegThreads: number
+  effectiveMaxConcurrent: number
+  allowThumbnails: boolean
+  throttleLevel: 'none' | 'moderate' | 'severe'
+  thermalStatus: number
+  lowRam: boolean
+  availableRamMb: number
+  freeStorageMb: number
+  cpuCores: number
+  hwFallbackCounts: Record<string, number>
+}
+
+export interface RecoveryJobEntry {
+  inputPath: string
+  fileName: string
+  kind: JobKind
+  mode: JobMode
+  preset: Preset
+  targetFormat: string | null
 }
 
 export interface FfmpegStatus {
