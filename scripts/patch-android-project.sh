@@ -18,7 +18,7 @@
 #      `NotificationActionReceiver.kt`, and hardened `MainActivity.kt` with
 #      strict canonical path allowlists, Host/token/thread-pool guards,
 #      filename sanitization, MediaStore/SAF cleanup on failure, localized
-#      notifications (`fa`/`en`), background/swiped-away continuity, and
+#      notifications (`fa`/`en`/`ar`), background/swiped-away continuity, and
 #      proper Back button handling across all dialogs (incl. UpdateDialog).
 set -euo pipefail
 
@@ -558,6 +558,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
@@ -675,7 +676,11 @@ class CompressionService : Service() {
     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
     val progressChannel = NotificationChannel(
       CHANNEL_PROGRESS,
-      if (lastLang == "fa") "پیشرفت پردازش" else "Processing progress",
+      when (lastLang) {
+        "fa" -> "پیشرفت پردازش"
+        "ar" -> "تقدم المعالجة"
+        else -> "Processing progress"
+      },
       NotificationManager.IMPORTANCE_LOW
     ).apply {
       setShowBadge(false)
@@ -684,7 +689,11 @@ class CompressionService : Service() {
     }
     val completeChannel = NotificationChannel(
       CHANNEL_COMPLETE,
-      if (lastLang == "fa") "اتمام پردازش" else "Processing complete",
+      when (lastLang) {
+        "fa" -> "اتمام پردازش"
+        "ar" -> "اكتمال المعالجة"
+        else -> "Processing complete"
+      },
       NotificationManager.IMPORTANCE_DEFAULT
     )
     nm.createNotificationChannel(progressChannel)
@@ -709,7 +718,7 @@ class CompressionService : Service() {
       if (f.isFile) {
         val obj = JSONObject(f.readText())
         val l = obj.optString("lang", "")
-        if (l == "en" || l == "fa") l else lastLang
+        if (l == "en" || l == "fa" || l == "ar") l else lastLang
       } else {
         lastLang
       }
@@ -796,7 +805,7 @@ class CompressionService : Service() {
     val currentPercent = if (obj.isNull("currentPercent")) null else obj.optInt("currentPercent")
     val currentEta = if (obj.isNull("currentEtaSecs")) null else obj.optLong("currentEtaSecs")
     val stateLang = obj.optString("lang", langPref)
-    val lang = if (stateLang == "en" || stateLang == "fa") stateLang else langPref
+    val lang = if (stateLang == "en" || stateLang == "fa" || stateLang == "ar") stateLang else langPref
     lastLang = lang
     lastPaused = paused
     lastThrottle = throttleLevel
@@ -852,9 +861,22 @@ class CompressionService : Service() {
     return sb.toString()
   }
 
+  private fun toArDigits(input: String): String {
+    val ar = charArrayOf('٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩')
+    val sb = StringBuilder(input.length)
+    for (ch in input) {
+      if (ch in '0'..'9') sb.append(ar[ch - '0']) else sb.append(ch)
+    }
+    return sb.toString()
+  }
+
   private fun fmtNum(n: Int, lang: String): String {
     val s = n.toString()
-    return if (lang == "fa") toFaDigits(s) else s
+    return when (lang) {
+      "fa" -> toFaDigits(s)
+      "ar" -> toArDigits(s)
+      else -> s
+    }
   }
 
   private fun fmtEta(secs: Long, lang: String): String {
@@ -862,7 +884,11 @@ class CompressionService : Service() {
     val m = clamped / 60L
     val s = clamped % 60L
     val raw = String.format("%d:%02d", m, s)
-    return if (lang == "fa") toFaDigits(raw) else raw
+    return when (lang) {
+      "fa" -> toFaDigits(raw)
+      "ar" -> toArDigits(raw)
+      else -> raw
+    }
   }
 
   private fun openAppIntent(): PendingIntent {
@@ -902,24 +928,28 @@ class CompressionService : Service() {
     throttleLevel: String
   ): Notification {
     val isFa = lang == "fa"
+    val isAr = lang == "ar"
     val isConvert = mode == "convert"
     val isFinalizing = status == "processing" && (percent ?: 0) >= 98
     val title = when {
-      paused -> if (isFa) "صف موقتاً متوقف شده" else "Queue paused"
-      status == "importing" -> if (isFa) "در حال آماده‌سازی فایل…" else "Preparing file…"
-      status == "probing" -> if (isFa) "در حال بررسی مشخصات…" else "Analyzing file…"
-      status == "canceling" -> if (isFa) "در حال لغو…" else "Canceling…"
-      status == "queued" -> if (isFa) "در صف پردازش…" else "Waiting in queue…"
-      isFinalizing -> if (isFa) "در حال نهایی‌سازی…" else "Finalizing…"
+      paused -> when { isFa -> "صف موقتاً متوقف شده"; isAr -> "القائمة متوقفة مؤقتاً"; else -> "Queue paused" }
+      status == "importing" -> when { isFa -> "در حال آماده‌سازی فایل…"; isAr -> "جارٍ تحضير الملف…"; else -> "Preparing file…" }
+      status == "probing" -> when { isFa -> "در حال بررسی مشخصات…"; isAr -> "جارٍ تحليل الملف…"; else -> "Analyzing file…" }
+      status == "canceling" -> when { isFa -> "در حال لغو…"; isAr -> "جارٍ الإلغاء…"; else -> "Canceling…" }
+      status == "queued" -> when { isFa -> "در صف پردازش…"; isAr -> "في انتظار المعالجة…"; else -> "Waiting in queue…" }
+      isFinalizing -> when { isFa -> "در حال نهایی‌سازی…"; isAr -> "جارٍ الإنهاء…"; else -> "Finalizing…" }
       else -> if (isConvert) {
-        if (isFa) "در حال تبدیل فرمت" else "Converting file"
+        when { isFa -> "در حال تبدیل فرمت"; isAr -> "جارٍ تحويل الصيغة"; else -> "Converting file" }
       } else {
-        if (isFa) "در حال فشرده‌سازی" else "Compressing file"
+        when { isFa -> "در حال فشرده‌سازی"; isAr -> "جارٍ الضغط"; else -> "Compressing file" }
       }
     }
 
     val titleWithPct = if (percent != null && status == "processing" && !isFinalizing) {
-      if (isFa) "\$title · \${fmtNum(percent, lang)}٪" else "\$title · \${percent}%"
+      when {
+        isFa || isAr -> "\$title · \${fmtNum(percent, lang)}٪"
+        else -> "\$title · \${percent}%"
+      }
     } else {
       title
     }
@@ -927,27 +957,47 @@ class CompressionService : Service() {
     val bodyParts = mutableListOf<String>()
     if (!fileName.isNullOrBlank()) bodyParts.add(fileName)
     if (etaSecs != null && etaSecs > 0L && status == "processing" && (percent ?: 0) >= 2) {
-      bodyParts.add(if (isFa) "\${fmtEta(etaSecs, lang)} باقی‌مانده" else "\${fmtEta(etaSecs, lang)} left")
+      bodyParts.add(
+        when {
+          isFa -> "\${fmtEta(etaSecs, lang)} باقی‌مانده"
+          isAr -> "المتبقي \${fmtEta(etaSecs, lang)}"
+          else -> "\${fmtEta(etaSecs, lang)} left"
+        }
+      )
     }
     if (throttleLevel == "moderate" || throttleLevel == "severe") {
-      bodyParts.add(if (isFa) "کاهش سرعت برای خنک ماندن دستگاه" else "Throttled for device temperature")
+      bodyParts.add(
+        when {
+          isFa -> "کاهش سرعت برای خنک ماندن دستگاه"
+          isAr -> "تم تقليل السرعة للحفاظ على برودة الجهاز"
+          else -> "Throttled for device temperature"
+        }
+      )
     }
     val bodyText = if (bodyParts.isEmpty()) {
-      if (isFa) "پردازش به‌صورت آفلاین ادامه دارد" else "Processing continues offline"
+      when {
+        isFa -> "پردازش به‌صورت آفلاین ادامه دارد"
+        isAr -> "تستمر المعالجة بدون إنترنت"
+        else -> "Processing continues offline"
+      }
     } else {
       bodyParts.joinToString(" · ")
     }
 
     val subText = if (total > 0) {
-      if (isFa) "\${fmtNum(done, lang)} از \${fmtNum(total, lang)}" else "\$done / \$total"
+      when {
+        isFa -> "\${fmtNum(done, lang)} از \${fmtNum(total, lang)}"
+        isAr -> "\${fmtNum(done, lang)} من \${fmtNum(total, lang)}"
+        else -> "\$done / \$total"
+      }
     } else null
 
     val indeterminate = percent == null || status != "processing"
-    val cancelLabel = if (isFa) "لغو همه" else "Cancel all"
+    val cancelLabel = when { isFa -> "لغو همه"; isAr -> "إلغاء الكل"; else -> "Cancel all" }
     val pauseLabel = if (paused) {
-      if (isFa) "ادامه صف" else "Resume queue"
+      when { isFa -> "ادامه صف"; isAr -> "استئناف القائمة"; else -> "Resume queue" }
     } else {
-      if (isFa) "توقف صف" else "Pause queue"
+      when { isFa -> "توقف صف"; isAr -> "إيقاف مؤقت"; else -> "Pause queue" }
     }
 
     val builder = NotificationCompat.Builder(this, CHANNEL_PROGRESS)
@@ -975,27 +1025,58 @@ class CompressionService : Service() {
     total: Int
   ): Notification {
     val isFa = lang == "fa"
+    val isAr = lang == "ar"
     val title = when {
-      errors > 0 && done == 0 -> if (isFa) "پردازش با خطا متوقف شد" else "Processing failed"
-      canceled > 0 && done == 0 -> if (isFa) "پردازش لغو شد" else "Processing canceled"
-      errors > 0 -> if (isFa) "پردازش کامل شد (با چند خطا)" else "Completed with errors"
-      else -> if (isFa) "پردازش کامل شد" else "Processing complete"
+      errors > 0 && done == 0 -> when { isFa -> "پردازش با خطا متوقف شد"; isAr -> "فشلت المعالجة"; else -> "Processing failed" }
+      canceled > 0 && done == 0 -> when { isFa -> "پردازش لغو شد"; isAr -> "تم إلغاء المعالجة"; else -> "Processing canceled" }
+      errors > 0 -> when { isFa -> "پردازش کامل شد (با چند خطا)"; isAr -> "اكتملت المعالجة مع أخطاء"; else -> "Completed with errors" }
+      else -> when { isFa -> "پردازش کامل شد"; isAr -> "اكتملت المعالجة"; else -> "Processing complete" }
     }
     val details = mutableListOf<String>()
     if (done > 0) {
-      details.add(if (isFa) "\${fmtNum(done, lang)} فایل موفق" else "\$done succeeded")
+      details.add(
+        when {
+          isFa -> "\${fmtNum(done, lang)} فایل موفق"
+          isAr -> "نجح \${fmtNum(done, lang)}"
+          else -> "\$done succeeded"
+        }
+      )
     }
     if (errors > 0) {
-      details.add(if (isFa) "\${fmtNum(errors, lang)} خطا" else "\$errors failed")
+      details.add(
+        when {
+          isFa -> "\${fmtNum(errors, lang)} خطا"
+          isAr -> "فشل \${fmtNum(errors, lang)}"
+          else -> "\$errors failed"
+        }
+      )
     }
     if (canceled > 0) {
-      details.add(if (isFa) "\${fmtNum(canceled, lang)} لغوشده" else "\$canceled canceled")
+      details.add(
+        when {
+          isFa -> "\${fmtNum(canceled, lang)} لغوشده"
+          isAr -> "ملغى \${fmtNum(canceled, lang)}"
+          else -> "\$canceled canceled"
+        }
+      )
     }
     if (details.isEmpty()) {
-      details.add(if (isFa) "\${fmtNum(total, lang)} فایل بررسی شد" else "\$total processed")
+      details.add(
+        when {
+          isFa -> "\${fmtNum(total, lang)} فایل بررسی شد"
+          isAr -> "تمت معالجة \${fmtNum(total, lang)}"
+          else -> "\$total processed"
+        }
+      )
     }
     if (savedCount > 0) {
-      details.add(if (isFa) "ذخیره شد در پوشه DropShrink" else "Saved to DropShrink folder")
+      details.add(
+        when {
+          isFa -> "ذخیره شد در پوشه DropShrink"
+          isAr -> "تم الحفظ في مجلد DropShrink"
+          else -> "Saved to DropShrink folder"
+        }
+      )
     }
 
     return NotificationCompat.Builder(this, CHANNEL_COMPLETE)
@@ -1023,6 +1104,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.net.Uri
@@ -1063,6 +1145,7 @@ import java.util.concurrent.Executors
 class MainActivity : TauriActivity() {
   private var cachedWebView: WebView? = null
   private var bridgeAttached = false
+  private var lastAppliedDark: Boolean? = null
   private var mediaServer: ServerSocket? = null
   private var mediaServerPort = 0
   private val mediaServerToken = UUID.randomUUID().toString().replace("-", "")
@@ -1123,7 +1206,10 @@ class MainActivity : TauriActivity() {
   }
 
   private fun applySystemBars(dark: Boolean) {
+    if (lastAppliedDark == dark) return
+    lastAppliedDark = dark
     val barColor = if (dark) Color.parseColor("#09090B") else Color.parseColor("#F3F4F6")
+    window.setBackgroundDrawable(ColorDrawable(barColor))
     window.statusBarColor = barColor
     window.navigationBarColor = barColor
     WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -1578,6 +1664,14 @@ class MainActivity : TauriActivity() {
     wv.isHorizontalScrollBarEnabled = false
     wv.isLongClickable = false
     wv.setOnLongClickListener { true }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      try {
+        // Keep the UI renderer responsive while FFmpeg runs in background service,
+        // while allowing the OS to waive priority whenever the activity is hidden.
+        wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
+      } catch (_: Exception) {
+      }
+    }
     if (!bridgeAttached) {
       wv.addJavascriptInterface(
         object {

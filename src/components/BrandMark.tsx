@@ -23,7 +23,7 @@ export function BrandMark({ size = 28, showText = true }: BrandMarkProps) {
         viewBox="0 0 1024 1024"
         role="img"
         aria-hidden="true"
-        className="shrink-0 drop-shadow-[0_4px_12px_rgba(61,249,202,0.22)]"
+        className="shrink-0 sm:drop-shadow-[0_4px_12px_rgba(61,249,202,0.22)]"
       >
         <rect x="0" y="0" width="1024" height="1024" rx="236" fill="#151A20" />
         <g fill="#3DF9CA">

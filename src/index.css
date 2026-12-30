@@ -52,8 +52,18 @@
   --rose-300: 190 18 60;
 }
 
-html[lang='fa'] {
+html[lang='fa'],
+html[lang='ar'] {
   --font-main: 'Vazirmatn', 'Inter', ui-sans-serif, system-ui, sans-serif;
+}
+
+/* Disable color/property transitions for a single paint frame during theme switch
+   so all surfaces flip instantaneously without sluggish interpolation. */
+html.theme-switching,
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
 }
 
 html,
@@ -121,6 +131,9 @@ textarea,
 @layer components {
   .panel {
     @apply rounded-2xl border border-overlay/[0.06] bg-ink-850 shadow-card;
+  }
+  .panel-card {
+    contain: layout style;
   }
   .icon-btn {
     @apply inline-flex h-9 w-9 items-center justify-center rounded-xl text-zinc-400 transition-colors hover:bg-overlay/[0.06] hover:text-zinc-100 active:scale-95;

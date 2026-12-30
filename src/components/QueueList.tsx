@@ -273,7 +273,7 @@ export function QueueList() {
       {jobIds.length > 0 && (
         <ul ref={listRef} className="flex flex-col gap-3">
           {topPad > 0 && <li aria-hidden="true" style={{ height: topPad }} />}
-          <AnimatePresence mode="popLayout" initial={false}>
+          <AnimatePresence initial={false}>
             {visibleIds.map((id) => (
               <FileCardRow key={id} id={id} />
             ))}
@@ -284,7 +284,7 @@ export function QueueList() {
 
       {/* One-handed mobile sticky primary CTA bar */}
       {startable > 0 && (
-        <div className="fixed inset-x-0 bottom-0 z-30 border-t border-overlay/10 bg-ink-950/95 px-4 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] pt-3 backdrop-blur-md sm:hidden">
+        <div className="fixed inset-x-0 bottom-0 z-30 border-t border-overlay/10 bg-ink-950/95 px-4 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] pt-3 sm:hidden">
           <button
             type="button"
             onClick={onStartAll}

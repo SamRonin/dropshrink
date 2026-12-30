@@ -1,4 +1,4 @@
-import { forwardRef, memo, useEffect, useState } from 'react'
+import { forwardRef, memo, useEffect, useRef, useState } from 'react'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import { save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { motion } from 'framer-motion'
@@ -96,6 +96,7 @@ export const FileCard = memo(
 
     const [thumbUrl, setThumbUrl] = useState<string | null>(null)
     const [showDetails, setShowDetails] = useState(false)
+    const thumbRequestedForRef = useRef<string | null>(null)
 
     const isMobile = isMobilePlatform()
     const useSaveAction = isMobile || !autoSave
@@ -107,17 +108,22 @@ export const FileCard = memo(
     const { canStart, canCancel, canReveal, canCompare, canRetry, canRemove } =
       jobActions(job)
 
-    // Lazy, cached, pressure-aware thumbnail (skipped during importing/audio/throttling).
+    const isImporting = job.status === 'importing'
+
+    // Lazy, cached, pressure-aware thumbnail fetched once per input file
+    // (avoids redundant IPC calls on queued -> probing -> processing -> done).
     useEffect(() => {
       if (
         !allowThumbnails ||
         job.kind === 'audio' ||
-        job.status === 'importing' ||
+        isImporting ||
         !job.inputPath ||
-        typeof api.getThumbnail !== 'function'
+        typeof api.getThumbnail !== 'function' ||
+        thumbRequestedForRef.current === job.inputPath
       ) {
         return
       }
+      thumbRequestedForRef.current = job.inputPath
       let active = true
       api
         .getThumbnail(job.inputPath, job.kind)
@@ -130,7 +136,7 @@ export const FileCard = memo(
       return () => {
         active = false
       }
-    }, [allowThumbnails, job.inputPath, job.kind, job.status])
+    }, [allowThumbnails, job.inputPath, job.kind, isImporting])
 
     const showError = (err: unknown) => {
       toast('error', translateBackendError(String(err), t))
@@ -228,7 +234,7 @@ export const FileCard = memo(
         transition={{ duration: isMobile ? 0.1 : 0.14, ease: 'easeOut' }}
         className="list-none"
       >
-        <div className="panel p-3.5 sm:p-4">
+        <div className="panel panel-card p-3.5 sm:p-4">
           {/* Row 1 — identity + cached thumbnail */}
           <div className="flex items-start gap-3">
             <div

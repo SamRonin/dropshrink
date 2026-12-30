@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, render, waitFor } from '@testing-library/react'
+import { act, cleanup, render, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useAppStore } from '../store/useAppStore'
@@ -84,9 +84,11 @@ describe('useTheme', () => {
     })
     delete document.documentElement.dataset.theme
     document.documentElement.style.colorScheme = ''
+    document.documentElement.classList.remove('theme-switching')
   })
 
   afterEach(() => {
+    cleanup()
     vi.clearAllMocks()
   })
 
@@ -170,5 +172,74 @@ describe('useTheme', () => {
     })
     expect(useAppStore.getState().themePreview).toBeNull()
     expect(document.documentElement.dataset.theme).toBe('dark')
+  })
+
+  it('adds theme-switching class briefly and clears it on the next animation frame', async () => {
+    const rafCallbacks: FrameRequestCallback[] = []
+    const origRaf = window.requestAnimationFrame
+    const origCancelRaf = window.cancelAnimationFrame
+    window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafCallbacks.push(cb)
+      return rafCallbacks.length
+    }) as typeof window.requestAnimationFrame
+    window.cancelAnimationFrame = vi.fn()
+
+    try {
+      useAppStore.setState({ settings: makeSettings('dark') })
+      render(<ThemeHarness />)
+      rafCallbacks.splice(0).forEach((cb) => cb(0))
+      expect(document.documentElement.classList.contains('theme-switching')).toBe(false)
+
+      act(() => {
+        useAppStore.getState().setSettings(makeSettings('light'))
+      })
+      expect(document.documentElement.dataset.theme).toBe('light')
+      expect(document.documentElement.classList.contains('theme-switching')).toBe(true)
+
+      act(() => {
+        rafCallbacks.splice(0).forEach((cb) => cb(16))
+      })
+      expect(document.documentElement.classList.contains('theme-switching')).toBe(false)
+    } finally {
+      window.requestAnimationFrame = origRaf
+      window.cancelAnimationFrame = origCancelRaf
+    }
+  })
+
+  it('resolves Android system theme synchronously without calling desktop window IPC', () => {
+    const origUa = navigator.userAgent
+    const win = window as Window & {
+      __DROPSHRINK_ANDROID__?: {
+        getSystemTheme: () => string
+        setResolvedTheme: (theme: string) => void
+      }
+    }
+    const prevBridge = win.__DROPSHRINK_ANDROID__
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (Linux; Android 14)',
+    })
+    const setResolvedTheme = vi.fn()
+    win.__DROPSHRINK_ANDROID__ = {
+      getSystemTheme: () => 'light',
+      setResolvedTheme,
+    }
+
+    try {
+      useAppStore.setState({ settings: makeSettings('system') })
+      render(<ThemeHarness />)
+
+      expect(document.documentElement.dataset.theme).toBe('light')
+      expect(setThemeMock).not.toHaveBeenCalled()
+      expect(themeMock).not.toHaveBeenCalled()
+      expect(setResolvedTheme).toHaveBeenCalledWith('light')
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', {
+        configurable: true,
+        value: origUa,
+      })
+      if (prevBridge === undefined) delete win.__DROPSHRINK_ANDROID__
+      else win.__DROPSHRINK_ANDROID__ = prevBridge
+    }
   })
 })

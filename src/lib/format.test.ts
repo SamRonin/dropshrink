@@ -10,9 +10,10 @@ import {
 } from './format'
 
 describe('formatNumber', () => {
-  it('uses Persian digits for fa and Latin for en', () => {
+  it('uses Persian digits for fa, Arabic-Indic for ar, and Latin for en', () => {
     expect(formatNumber(1234, 'en')).toBe('1,234')
     expect(formatNumber(1234, 'fa')).toBe('۱٬۲۳۴')
+    expect(formatNumber(1234, 'ar')).toBe('١٬٢٣٤')
   })
 })
 
@@ -23,8 +24,9 @@ describe('formatBytes', () => {
     expect(formatBytes(1024 * 1024, 'en')).toBe('1 MB')
   })
 
-  it('formats Persian units', () => {
+  it('formats Persian and Arabic units', () => {
     expect(formatBytes(1024, 'fa')).toContain('کیلوبایت')
+    expect(formatBytes(1024, 'ar')).toContain('كيلوبايت')
   })
 
   it('falls back to a dash for missing values', () => {
@@ -42,8 +44,9 @@ describe('formatEta', () => {
     expect(formatEta(Number.NaN, 'en')).toBe('—')
   })
 
-  it('renders Persian digits for fa', () => {
+  it('renders Persian and Arabic-Indic digits', () => {
     expect(formatEta(125, 'fa')).toBe('۰۲:۰۵')
+    expect(formatEta(125, 'ar')).toBe('٠٢:٠٥')
   })
 })
 

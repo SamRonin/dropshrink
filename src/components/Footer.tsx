@@ -31,7 +31,7 @@ export function Footer() {
         <span
           aria-hidden="true"
           className={`h-2 w-2 shrink-0 rounded-full ${
-            healthy ? 'animate-pulse bg-emerald-400' : 'bg-rose-400'
+            healthy ? 'bg-emerald-400 sm:animate-pulse' : 'bg-rose-400'
           }`}
         />
         <span className="truncate">

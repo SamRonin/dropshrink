@@ -26,7 +26,7 @@ export const JobProgressSection = memo(function JobProgressSection({
 }: JobProgressSectionProps) {
   const { t, lang } = useI18n()
   const slice = useAppStore((s) => s.jobProgress[jobId]) ?? fallback
-  const percentSuffix = lang === 'fa' ? '٪' : '%'
+  const percentSuffix = lang === 'fa' || lang === 'ar' ? '٪' : '%'
 
   if (status !== 'processing' && status !== 'importing') {
     return null

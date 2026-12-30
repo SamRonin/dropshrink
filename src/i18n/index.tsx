@@ -10,15 +10,21 @@ import {
 
 import fa from './fa.json'
 import en from './en.json'
+import ar from './ar.json'
 import { api } from '../lib/tauri'
 
-export type Lang = 'fa' | 'en'
+export type Lang = 'fa' | 'en' | 'ar'
+
+export function isRtlLang(lang: Lang): boolean {
+  return lang === 'fa' || lang === 'ar'
+}
 
 const LS_KEY = 'dropshrink.lang'
 
 const dictionaries: Record<Lang, Record<string, string>> = {
   fa: fa as Record<string, string>,
   en: en as Record<string, string>,
+  ar: ar as Record<string, string>,
 }
 
 interface I18nContextValue {
@@ -53,16 +59,20 @@ export function translate(
 function detectInitialLang(): Lang {
   try {
     const saved = localStorage.getItem(LS_KEY)
-    if (saved === 'fa' || saved === 'en') return saved
+    if (saved === 'fa' || saved === 'en' || saved === 'ar') return saved
   } catch {
     /* ignore */
   }
-  const nav = typeof navigator !== 'undefined' ? navigator.language : 'en'
-  return nav?.toLowerCase().startsWith('fa') ? 'fa' : 'en'
+  const nav = typeof navigator !== 'undefined' ? navigator.language?.toLowerCase() ?? 'en' : 'en'
+  if (nav.startsWith('fa')) return 'fa'
+  if (nav.startsWith('ar')) return 'ar'
+  return 'en'
 }
 
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [lang, setLangState] = useState<Lang>(detectInitialLang)
+
+  const dir = isRtlLang(lang) ? 'rtl' : 'ltr'
 
   useEffect(() => {
     try {
@@ -71,9 +81,9 @@ export function I18nProvider({ children }: { children: ReactNode }) {
       /* ignore */
     }
     document.documentElement.lang = lang
-    document.documentElement.dir = lang === 'fa' ? 'rtl' : 'ltr'
+    document.documentElement.dir = dir
     void api.setUiLang(lang).catch(() => undefined)
-  }, [lang])
+  }, [lang, dir])
 
   const setLang = useCallback((l: Lang) => setLangState(l), [])
 
@@ -83,7 +93,6 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     [lang],
   )
 
-  const dir = lang === 'fa' ? 'rtl' : 'ltr'
   const value = useMemo<I18nContextValue>(
     () => ({ lang, dir, t, setLang }),
     [lang, dir, t, setLang],

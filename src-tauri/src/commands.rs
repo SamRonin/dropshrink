@@ -983,11 +983,11 @@ pub fn take_recovery_jobs(
     crate::android_sync::take_queue_recovery(&cache_dir)
 }
 
-/// Sync the active UI language (`"fa"` or `"en"`) to Rust + Android
+/// Sync the active UI language (`"fa"`, `"en"`, or `"ar"`) to Rust + Android
 /// `CompressionService` so foreground notifications match the in-app language.
 #[tauri::command]
 pub fn set_ui_lang(app: AppHandle, state: State<'_, AppState>, lang: String) {
-    let normalized = if lang == "en" { "en" } else { "fa" };
+    let normalized = crate::android_sync::normalize_lang(&lang);
     *state.ui_lang.lock().unwrap() = normalized.to_string();
     let settings = state.settings.lock().unwrap().clone();
     if let Some(cache_dir) = state.app_cache_dir.lock().unwrap().clone() {

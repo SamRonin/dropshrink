@@ -11,7 +11,7 @@ export const PICK_FILES_EVENT = 'dropshrink:pick-files'
  * Global keyboard shortcuts (ignored when a modal dialog is open):
  * - Ctrl/Cmd + O → open the native file picker
  * - Ctrl/Cmd + , → open the settings dialog
- * - Ctrl/Cmd + L → toggle UI language (fa <-> en)
+ * - Ctrl/Cmd + L → cycle UI language (fa -> en -> ar -> fa)
  */
 export function useHotkeys(): void {
   const { lang, setLang } = useI18n()
@@ -29,7 +29,7 @@ export function useHotkeys(): void {
         useAppStore.getState().setSettingsOpen(true)
       } else if (key === 'l') {
         event.preventDefault()
-        setLang(lang === 'fa' ? 'en' : 'fa')
+        setLang(lang === 'fa' ? 'en' : lang === 'en' ? 'ar' : 'fa')
       }
     }
 

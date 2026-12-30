@@ -159,6 +159,8 @@
   "settings.theme.light": "Light",
   "settings.theme.system": "System",
   "settings.themeHint": "Applies to the app window; “System” follows your operating system",
+  "settings.language": "Language",
+  "settings.languageHint": "Applies to the interface and Android background notifications",
   "settings.autoSave": "Auto-save after compression",
   "settings.autoSaveHint": "When enabled, outputs are saved automatically into the DropShrink folder; turn off to save each file manually",
   "settings.outputDir": "Output folder",

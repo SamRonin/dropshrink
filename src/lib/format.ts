@@ -1,8 +1,14 @@
 import type { Lang } from '../i18n'
 
-/** Locale-aware number formatting (Persian digits for fa). */
+function numberLocale(lang: Lang): string {
+  if (lang === 'fa') return 'fa-IR'
+  if (lang === 'ar') return 'ar-EG'
+  return 'en-US'
+}
+
+/** Locale-aware number formatting (Persian digits for fa, Arabic-Indic for ar). */
 export function formatNumber(value: number, lang: Lang): string {
-  return value.toLocaleString(lang === 'fa' ? 'fa-IR' : 'en-US')
+  return value.toLocaleString(numberLocale(lang))
 }
 
 export function formatBytes(
@@ -10,9 +16,12 @@ export function formatBytes(
   lang: Lang,
 ): string {
   if (bytes == null || Number.isNaN(bytes)) return '—'
-  const units = lang === 'fa'
-    ? ['بایت', 'کیلوبایت', 'مگابایت', 'گیگابایت']
-    : ['B', 'KB', 'MB', 'GB']
+  const units =
+    lang === 'fa'
+      ? ['بایت', 'کیلوبایت', 'مگابایت', 'گیگابایت']
+      : lang === 'ar'
+        ? ['بايت', 'كيلوبايت', 'ميجابايت', 'جيجابايت']
+        : ['B', 'KB', 'MB', 'GB']
   let value = bytes
   let unit = 0
   while (value >= 1024 && unit < units.length - 1) {
@@ -20,15 +29,15 @@ export function formatBytes(
     unit += 1
   }
   const digits = value >= 100 || unit === 0 ? 0 : value >= 10 ? 1 : 2
-  const formatted = value.toLocaleString(lang === 'fa' ? 'fa-IR' : 'en-US', {
+  const formatted = value.toLocaleString(numberLocale(lang), {
     maximumFractionDigits: digits,
     minimumFractionDigits: 0,
   })
-  return lang === 'fa' ? `${formatted} ${units[unit]}` : `${formatted} ${units[unit]}`
+  return `${formatted} ${units[unit]}`
 }
 
 function twoDigits(n: number, lang: Lang): string {
-  return formatNumber(Math.floor(n), lang).padStart(2, lang === 'fa' ? '۰' : '0')
+  return formatNumber(Math.floor(n), lang).padStart(2, formatNumber(0, lang))
 }
 
 /** 125 → "2:05" (or Persian digits). Over an hour → "1:02:05". */

@@ -40,7 +40,7 @@ export default function App() {
   return (
     <div className="flex h-full flex-col overflow-hidden bg-ink-950">
       <Header />
-      <main className="flex-1 overflow-y-auto px-4 py-5 sm:px-6 sm:py-6">
+      <main className="flex-1 overflow-y-auto overscroll-contain px-4 py-5 sm:px-6 sm:py-6">
         <div className="mx-auto flex w-full max-w-2xl flex-col gap-5">
           {/* File selection comes FIRST so users immediately pick files without facing settings */}
           <DropZone />
