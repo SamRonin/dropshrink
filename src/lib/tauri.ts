@@ -58,7 +58,7 @@ export const api = {
   setReadyConfig: (preset: Preset, mode: JobMode, targetFormat: string | null) =>
     invoke<void>('set_ready_config', { preset, mode, targetFormat }),
 
-  setUiLang: (lang: 'fa' | 'en') => invoke<void>('set_ui_lang', { lang }),
+  setUiLang: (lang: 'fa' | 'en' | 'ar') => invoke<void>('set_ui_lang', { lang }),
 
   shouldAutostart: () => invoke<boolean>('should_autostart'),
 

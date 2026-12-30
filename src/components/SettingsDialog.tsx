@@ -12,7 +12,7 @@ import {
 } from '../lib/tauri'
 import { translateBackendError } from '../lib/jobActions'
 import { formatNumber } from '../lib/format'
-import { useI18n } from '../i18n'
+import { useI18n, type Lang } from '../i18n'
 import { useAppStore } from '../store/useAppStore'
 
 const MAX_CONCURRENT_RANGE = 8
@@ -41,6 +41,12 @@ const THEME_LABEL_KEYS: Record<ThemeMode, string> = {
   system: 'settings.theme.system',
 }
 
+const LANGUAGE_OPTIONS: Array<{ id: Lang; label: string }> = [
+  { id: 'fa', label: 'فارسی' },
+  { id: 'en', label: 'English' },
+  { id: 'ar', label: 'العربية' },
+]
+
 const DEFAULT_SETTINGS: AppSettings = {
   maxConcurrent: 2,
   webCodec: 'h264',
@@ -60,7 +66,7 @@ const DEFAULT_SETTINGS: AppSettings = {
 }
 
 export function SettingsDialog() {
-  const { t, lang } = useI18n()
+  const { t, lang, setLang } = useI18n()
   const settingsOpen = useAppStore((s) => s.settingsOpen)
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen)
   const settings = useAppStore((s) => s.settings)
@@ -120,9 +126,15 @@ export function SettingsDialog() {
   }, [])
 
   const pickOutputDir = async () => {
-    const androidPicker = getAndroidBridge()?.pickSaveFolder
-    if (androidPicker) {
-      androidPicker()
+    const bridge = getAndroidBridge()
+    if (typeof bridge?.pickSaveFolder === 'function') {
+      try {
+        // Call directly on the bridge object: detaching a WebView
+        // @JavascriptInterface method loses `this` and throws Illegal invocation.
+        bridge.pickSaveFolder()
+      } catch (err) {
+        toast('error', String(err))
+      }
       return
     }
     try {
@@ -278,6 +290,40 @@ export function SettingsDialog() {
                 </div>
                 <p className="mt-1.5 text-xs text-zinc-500">
                   {t('settings.themeHint')}
+                </p>
+              </div>
+
+              {/* Language */}
+              <div>
+                <p className="text-sm font-medium text-zinc-200">
+                  {t('settings.language')}
+                </p>
+                <div
+                  role="group"
+                  aria-label={t('settings.language')}
+                  className="mt-2 grid grid-cols-3 gap-2"
+                >
+                  {LANGUAGE_OPTIONS.map((option) => {
+                    const selected = lang === option.id
+                    return (
+                      <button
+                        key={option.id}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => setLang(option.id)}
+                        className={`inline-flex h-9 items-center justify-center rounded-xl border px-3 text-xs font-medium ${
+                          selected
+                            ? 'border-accent-400/60 bg-accent-400/10 text-accent-200'
+                            : 'border-overlay/[0.06] bg-ink-900 text-zinc-400 hover:border-overlay/15 hover:text-zinc-200'
+                        }`}
+                      >
+                        {option.label}
+                      </button>
+                    )
+                  })}
+                </div>
+                <p className="mt-1.5 text-xs text-zinc-500">
+                  {t('settings.languageHint')}
                 </p>
               </div>
 

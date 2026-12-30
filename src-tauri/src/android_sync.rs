@@ -79,6 +79,15 @@ pub struct RecoveryJobEntry {
     pub target_format: Option<String>,
 }
 
+/// Normalize UI language tags to supported app languages (`"fa"`, `"en"`, `"ar"`).
+pub fn normalize_lang(lang: &str) -> &'static str {
+    match lang {
+        "en" => "en",
+        "ar" => "ar",
+        _ => "fa",
+    }
+}
+
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -161,11 +170,7 @@ pub fn build_snapshot(
         .and_then(|m| m.encoder_used.clone());
 
     ServiceStateSnapshot {
-        lang: if lang == "en" {
-            "en".to_string()
-        } else {
-            "fa".to_string()
-        },
+        lang: normalize_lang(lang).to_string(),
         paused,
         throttle_level: throttle_level.to_string(),
         active_count,
@@ -248,11 +253,7 @@ pub fn write_android_prefs(
     output_dir: Option<&str>,
 ) {
     let prefs = AndroidPrefs {
-        lang: if lang == "en" {
-            "en".to_string()
-        } else {
-            "fa".to_string()
-        },
+        lang: normalize_lang(lang).to_string(),
         auto_save,
         output_dir: output_dir.map(String::from),
     };
@@ -265,7 +266,7 @@ pub fn load_saved_lang(cache_dir: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(cache_dir.join(ANDROID_PREFS_FILE)).ok()?;
     let prefs: AndroidPrefs = serde_json::from_str(&raw).ok()?;
     match prefs.lang.as_str() {
-        "fa" | "en" => Some(prefs.lang),
+        "fa" | "en" | "ar" => Some(prefs.lang),
         _ => None,
     }
 }
@@ -395,6 +396,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         write_android_prefs(&dir, "en", true, Some("content://tree/abc"));
         assert_eq!(load_saved_lang(&dir).as_deref(), Some("en"));
+        write_android_prefs(&dir, "ar", true, Some("content://tree/xyz"));
+        assert_eq!(load_saved_lang(&dir).as_deref(), Some("ar"));
+        let snap_ar = build_snapshot("ar", &[], false, "none");
+        assert_eq!(snap_ar.lang, "ar");
         write_service_state(
             &dir,
             "en",

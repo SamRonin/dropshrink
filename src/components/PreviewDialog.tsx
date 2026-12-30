@@ -44,10 +44,10 @@ const clampPercent = (value: number): number => Math.max(0, Math.min(100, value)
 function PaneLabel({ text, tone }: { text: string; tone: 'original' | 'compressed' }) {
   return (
     <span
-      className={`pointer-events-none absolute top-2 z-10 rounded-full px-2.5 py-1 text-[11px] font-medium backdrop-blur-sm ${
+      className={`pointer-events-none absolute top-2 z-10 rounded-full px-2.5 py-1 text-[11px] font-medium sm:backdrop-blur-sm ${
         tone === 'original'
-          ? 'start-2 bg-black/55 text-zinc-100'
-          : 'end-2 bg-emerald-500/25 text-emerald-100'
+          ? 'start-2 bg-black/70 text-zinc-100 sm:bg-black/55'
+          : 'end-2 bg-emerald-700/80 text-emerald-100 sm:bg-emerald-500/25'
       }`}
     >
       {text}
@@ -901,7 +901,7 @@ export function PreviewDialog() {
     <AnimatePresence>
       {open && job && (
         <motion.div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 sm:bg-black/60 sm:backdrop-blur-sm"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}

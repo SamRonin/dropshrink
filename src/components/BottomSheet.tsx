@@ -41,11 +41,11 @@ export function BottomSheet({
     <AnimatePresence>
       {open && (
         <motion.div
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-sm sm:items-center sm:p-4"
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 sm:items-center sm:bg-black/60 sm:p-4 sm:backdrop-blur-sm"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.14 }}
+          transition={{ duration: 0.12 }}
           onClick={onClose}
         >
           <motion.div
@@ -55,10 +55,10 @@ export function BottomSheet({
             aria-labelledby={`${id}-title`}
             tabIndex={-1}
             className="panel flex max-h-[88dvh] w-full flex-col rounded-b-none rounded-t-3xl p-5 pb-[calc(env(safe-area-inset-bottom)+1.25rem)] outline-none sm:max-h-[calc(100dvh-2rem)] sm:max-w-md sm:rounded-2xl sm:p-6"
-            initial={{ opacity: 0, y: 24 }}
+            initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 18 }}
-            transition={{ duration: 0.18, ease: 'easeOut' }}
+            exit={{ opacity: 0, y: 14 }}
+            transition={{ duration: 0.15, ease: 'easeOut' }}
             onClick={(event) => event.stopPropagation()}
           >
             <div className="mx-auto mb-3 h-1 w-10 shrink-0 rounded-full bg-overlay/15 sm:hidden" />

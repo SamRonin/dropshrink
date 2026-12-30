@@ -118,7 +118,7 @@ export function QualityResizePanel() {
 
   const qualitySummary =
     settings.qualityMode === 'quality'
-      ? `${formatNumber(draftQuality, lang)}${lang === 'fa' ? '٪' : '%'}`
+      ? `${formatNumber(draftQuality, lang)}${lang === 'fa' || lang === 'ar' ? '٪' : '%'}`
       : settings.qualityMode === 'targetsize' && settings.targetSizeMb != null
         ? `${formatNumber(settings.targetSizeMb, lang)} MB`
         : t('advanced.mode.preset')

@@ -199,7 +199,7 @@ pub struct AppState {
     pub device_caps: RwLock<Option<DeviceCapabilities>>,
     /// Local-only count of runtime HW encoder fallbacks by encoder name.
     pub hw_fallback_counts: Mutex<HashMap<String, u32>>,
-    /// Current UI language (`"fa"` or `"en"`), used for Android notifications.
+    /// Current UI language (`"fa"`, `"en"`, or `"ar"`), used for Android notifications.
     pub ui_lang: Mutex<String>,
     /// App cache directory (used on Android to persist ForegroundService state).
     pub app_cache_dir: Mutex<Option<PathBuf>>,

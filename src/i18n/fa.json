@@ -149,6 +149,8 @@
   "settings.theme.light": "روشن",
   "settings.theme.system": "خودکار (سیستم)",
   "settings.themeHint": "روی پنجره برنامه اعمال می‌شود؛ «خودکار» از تنظیم تم سیستم‌عامل پیروی می‌کند",
+  "settings.language": "زبان برنامه",
+  "settings.languageHint": "روی رابط کاربری و اعلان‌های پس‌زمینه اندروید اعمال می‌شود",
   "settings.autoSave": "ذخیره خودکار پس از فشرده‌سازی",
   "settings.autoSaveHint": "در صورت فعال بودن، خروجی به‌صورت خودکار در پوشه DropShrink ذخیره می‌شود؛ با خاموش کردن، پس از فشرده‌سازی دستی ذخیره می‌کنید",
   "settings.outputDir": "پوشه خروجی",
