@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
@@ -14,6 +15,7 @@ import {
   Film,
   Image as ImageIcon,
   Loader2,
+  Music,
   Pause,
   Play,
   SlidersHorizontal,
@@ -21,6 +23,7 @@ import {
 } from 'lucide-react'
 
 import type { Job } from '../types'
+import { useDialog } from '../hooks/useDialog'
 import { api, getAndroidBridge } from '../lib/tauri'
 import { translateBackendError } from '../lib/jobActions'
 import {
@@ -263,6 +266,24 @@ function DualVideoPlayer({
     return () => window.clearInterval(interval)
   }, [playing])
 
+  // Explicitly release hardware media decoders on unmount.
+  useEffect(() => {
+    const a = originalRef.current
+    const b = compressedRef.current
+    return () => {
+      if (a) {
+        a.pause()
+        a.removeAttribute('src')
+        a.load()
+      }
+      if (b) {
+        b.pause()
+        b.removeAttribute('src')
+        b.load()
+      }
+    }
+  }, [])
+
   return (
     <div dir="ltr">
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -336,7 +357,164 @@ function DualVideoPlayer({
   )
 }
 
-/** Stats line shared by both media kinds. */
+interface DualAudioPlayerProps {
+  originalUrl: string
+  compressedUrl: string
+  originalLabel: string
+  compressedLabel: string
+}
+
+/** Side-by-side audio A/B player with synchronized transport. */
+function DualAudioPlayer({
+  originalUrl,
+  compressedUrl,
+  originalLabel,
+  compressedLabel,
+}: DualAudioPlayerProps) {
+  const { t, lang } = useI18n()
+  const originalRef = useRef<HTMLAudioElement>(null)
+  const compressedRef = useRef<HTMLAudioElement>(null)
+  const [activeTrack, setActiveTrack] = useState<'original' | 'compressed'>('original')
+  const [playing, setPlaying] = useState(false)
+  const [time, setTime] = useState(0)
+  const [duration, setDuration] = useState(0)
+  const [audioError, setAudioError] = useState(false)
+
+  useEffect(() => {
+    const a = originalRef.current
+    const b = compressedRef.current
+    if (!a || !b) return
+    a.muted = activeTrack !== 'original'
+    b.muted = activeTrack !== 'compressed'
+  }, [activeTrack])
+
+  useEffect(() => {
+    const a = originalRef.current
+    const b = compressedRef.current
+    return () => {
+      if (a) {
+        a.pause()
+        a.removeAttribute('src')
+      }
+      if (b) {
+        b.pause()
+        b.removeAttribute('src')
+      }
+    }
+  }, [])
+
+  const toggle = () => {
+    const a = originalRef.current
+    const b = compressedRef.current
+    if (!a || !b) return
+    if (playing) {
+      a.pause()
+      b.pause()
+      setPlaying(false)
+    } else {
+      setAudioError(false)
+      b.currentTime = a.currentTime
+      void Promise.allSettled([a.play(), b.play()]).then((results) => {
+        if (results.some((r) => r.status === 'fulfilled')) setPlaying(true)
+        else setAudioError(true)
+      })
+    }
+  }
+
+  const seek = (value: number) => {
+    if (originalRef.current) originalRef.current.currentTime = value
+    if (compressedRef.current) compressedRef.current.currentTime = value
+    setTime(value)
+  }
+
+  useEffect(() => {
+    if (!playing) return
+    const interval = window.setInterval(() => {
+      const a = originalRef.current
+      if (!a) return
+      setTime(a.currentTime)
+      if (a.duration && Number.isFinite(a.duration)) setDuration(a.duration)
+    }, 250)
+    return () => window.clearInterval(interval)
+  }, [playing])
+
+  return (
+    <div className="rounded-xl bg-ink-900 p-4" dir="ltr">
+      <audio
+        ref={originalRef}
+        src={originalUrl}
+        preload="auto"
+        onLoadedMetadata={(e) => {
+          const d = e.currentTarget.duration
+          if (Number.isFinite(d)) setDuration(d)
+        }}
+        onError={() => setAudioError(true)}
+        onEnded={() => setPlaying(false)}
+      />
+      <audio
+        ref={compressedRef}
+        src={compressedUrl}
+        preload="auto"
+        muted
+        onError={() => setAudioError(true)}
+      />
+      <div className="mb-3 grid grid-cols-2 gap-2">
+        <button
+          type="button"
+          aria-pressed={activeTrack === 'original'}
+          onClick={() => setActiveTrack('original')}
+          className={`h-9 rounded-xl border text-xs font-medium transition-colors ${
+            activeTrack === 'original'
+              ? 'border-accent-400/60 bg-accent-400/15 text-accent-200'
+              : 'border-overlay/[0.06] bg-ink-850 text-zinc-400'
+          }`}
+        >
+          {originalLabel}
+        </button>
+        <button
+          type="button"
+          aria-pressed={activeTrack === 'compressed'}
+          onClick={() => setActiveTrack('compressed')}
+          className={`h-9 rounded-xl border text-xs font-medium transition-colors ${
+            activeTrack === 'compressed'
+              ? 'border-emerald-400/60 bg-emerald-400/15 text-emerald-200'
+              : 'border-overlay/[0.06] bg-ink-850 text-zinc-400'
+          }`}
+        >
+          {compressedLabel}
+        </button>
+      </div>
+      {audioError && (
+        <p className="mb-2 text-center text-xs text-rose-300">{t('error.preview_decode')}</p>
+      )}
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={toggle}
+          aria-label={playing ? t('preview.pause') : t('preview.play')}
+          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-accent-500 text-zinc-950 transition-all hover:bg-accent-400 active:scale-95"
+        >
+          {playing ? <Pause className="h-5 w-5" aria-hidden="true" /> : <Play className="h-5 w-5 translate-x-px" aria-hidden="true" />}
+        </button>
+        <input
+          type="range"
+          min={0}
+          max={duration || 0}
+          step={0.05}
+          value={Math.min(time, duration || 0)}
+          onChange={(e) => seek(Number(e.target.value))}
+          aria-label={originalLabel}
+          className="h-1.5 w-full cursor-pointer accent-accent-500"
+        />
+        <span className="w-24 shrink-0 text-end font-mono text-xs text-zinc-400">
+          {formatDuration(time, lang)} / {formatDuration(duration, lang)}
+        </span>
+      </div>
+    </div>
+  )
+}
+
+/** Stats line shared by all media kinds. */
 function StatsRow({
   job,
   originalDims,
@@ -427,7 +605,37 @@ export function PreviewDialog() {
   })
 
   const isVideo = kind === 'video'
+  const isAudio = kind === 'audio'
   const open = Boolean(job && job.status === 'done' && outputPath)
+  const panelRef = useRef<HTMLDivElement>(null)
+
+  useDialog({
+    id: 'preview-dialog',
+    open,
+    onClose: () => setPreviewJobId(null),
+    panelRef,
+  })
+
+  // Memoize Android loopback preview URLs so they are registered once per open
+  // instead of on every 250ms playback progress re-render.
+  const mediaOriginalUrl = useMemo(() => {
+    if (!inputPath || !open || (!isVideo && !isAudio)) return ''
+    return getAndroidBridge()?.registerPreviewVideo?.(inputPath) || convertFileSrc(inputPath)
+  }, [inputPath, open, isVideo, isAudio])
+
+  const mediaCompressedUrl = useMemo(() => {
+    if (!outputPath || !open || (!isVideo && !isAudio)) return ''
+    return getAndroidBridge()?.registerPreviewVideo?.(outputPath) || convertFileSrc(outputPath)
+  }, [outputPath, open, isVideo, isAudio])
+
+  // Revoke loopback preview tokens and cancel any in-flight FFmpeg preview when closing.
+  useEffect(() => {
+    if (!open) return
+    return () => {
+      void api.cancelPreview?.().catch?.(() => undefined)
+      getAndroidBridge()?.clearPreviewVideos?.()
+    }
+  }, [open])
 
   // Reset transient state whenever a different job opens.
   useEffect(() => {
@@ -441,11 +649,11 @@ export function PreviewDialog() {
     setDims({ original: null, output: null })
   }, [jobId])
 
-  // Verify image files exist/are readable and grant asset-protocol access
-  // before rendering <img>, so missing files vs asset-scope errors vs image
+  // Verify image & audio files exist/are readable and grant asset-protocol access
+  // before rendering <img>/<audio>, so missing files vs asset-scope errors vs
   // decode failures are each reported with their real cause.
   useEffect(() => {
-    if (!jobId || kind !== 'image' || !inputPath || !open) return
+    if (!jobId || (kind !== 'image' && kind !== 'audio') || !inputPath || !open) return
     let active = true
     setLoading(true)
     setFailed(false)
@@ -511,18 +719,9 @@ export function PreviewDialog() {
       })
     return () => {
       active = false
+      void api.cancelPreview?.().catch?.(() => undefined)
     }
   }, [jobId, kind, inputPath, outputPath])
-
-  // Esc closes the dialog.
-  useEffect(() => {
-    if (!previewJobId) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setPreviewJobId(null)
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [previewJobId, setPreviewJobId])
 
   const captureDims = useCallback(
     (which: 'original' | 'output') =>
@@ -617,22 +816,45 @@ export function PreviewDialog() {
             ))}
           </div>
 
-          {inputPath && outputPath && !loading && !failed && (
+          {inputPath && outputPath && !loading && !failed && mediaOriginalUrl && mediaCompressedUrl && (
             <DualVideoPlayer
-              originalUrl={
-                getAndroidBridge()?.registerPreviewVideo?.(inputPath) ||
-                convertFileSrc(inputPath)
-              }
-              compressedUrl={
-                getAndroidBridge()?.registerPreviewVideo?.(outputPath) ||
-                convertFileSrc(outputPath)
-              }
+              originalUrl={mediaOriginalUrl}
+              compressedUrl={mediaCompressedUrl}
               originalLabel={t('preview.original')}
               compressedLabel={t('preview.compressed')}
             />
           )}
         </div>
       )
+    } else if (isAudio && inputPath && outputPath) {
+      if (loading) {
+        body = (
+          <div className="flex h-36 items-center justify-center gap-2 text-sm text-zinc-400">
+            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            {t('preview.loading')}
+          </div>
+        )
+      } else if (failed) {
+        body = (
+          <div className="flex min-h-24 flex-col items-center justify-center gap-1 px-4 text-center text-sm text-rose-300">
+            <span>{t('preview.failed')}</span>
+            {failureReason && (
+              <span className="font-mono text-xs text-rose-300/80" dir="auto">
+                {translateBackendError(failureReason, t)}
+              </span>
+            )}
+          </div>
+        )
+      } else if (imageReady) {
+        body = (
+          <DualAudioPlayer
+            originalUrl={mediaOriginalUrl}
+            compressedUrl={mediaCompressedUrl}
+            originalLabel={t('preview.original')}
+            compressedLabel={t('preview.compressed')}
+          />
+        )
+      }
     } else if (inputPath) {
       if (loading) {
         body = (
@@ -687,9 +909,10 @@ export function PreviewDialog() {
           onClick={() => setPreviewJobId(null)}
         >
           <motion.div
+            ref={panelRef}
             role="dialog"
             aria-modal="true"
-            aria-label={t('preview.title')}
+            aria-labelledby="preview-dialog-title"
             tabIndex={-1}
             className="panel max-h-[calc(100dvh-2rem)] w-full max-w-3xl overflow-y-auto p-4 sm:p-6 outline-none"
             initial={{ opacity: 0, scale: 0.96, y: 8 }}
@@ -700,9 +923,14 @@ export function PreviewDialog() {
           >
             {/* header */}
             <div className="flex items-center justify-between gap-3">
-              <h2 className="flex min-w-0 items-center gap-2 text-base font-semibold text-zinc-100">
+              <h2
+                id="preview-dialog-title"
+                className="flex min-w-0 items-center gap-2 text-base font-semibold text-zinc-100"
+              >
                 {isVideo ? (
                   <Film className="h-4 w-4 shrink-0 text-accent-300" aria-hidden="true" />
+                ) : isAudio ? (
+                  <Music className="h-4 w-4 shrink-0 text-sky-300" aria-hidden="true" />
                 ) : (
                   <ImageIcon className="h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
                 )}
@@ -711,7 +939,7 @@ export function PreviewDialog() {
                 </span>
               </h2>
               <div className="flex shrink-0 items-center gap-2">
-                {/* mode switch */}
+                {!isAudio && (
                 <div
                   role="group"
                   aria-label={t('preview.title')}
@@ -746,6 +974,7 @@ export function PreviewDialog() {
                     <span className="hidden sm:inline">{t('preview.mode.split')}</span>
                   </button>
                 </div>
+                )}
                 <button
                   type="button"
                   className="icon-btn"

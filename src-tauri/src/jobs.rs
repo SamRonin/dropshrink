@@ -1,12 +1,24 @@
 use serde::{Deserialize, Serialize};
 
+/// Operation mode: compress (reduce size with size guard) or convert (change format/container).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum JobMode {
+    #[default]
+    Compress,
+    Convert,
+}
+
 /// Compression preset chosen in the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Preset {
     Telegram,
     Web,
+    Balanced,
+    High,
     Extreme,
+    Lossless,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,6 +26,7 @@ pub enum Preset {
 pub enum JobKind {
     Video,
     Image,
+    Audio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,7 +69,9 @@ pub struct Job {
     pub output_path: Option<String>,
     pub file_name: String,
     pub kind: JobKind,
+    pub mode: JobMode,
     pub preset: Preset,
+    pub target_format: Option<String>,
     pub input_size: u64,
     pub status: JobStatus,
     pub progress: Option<f32>,

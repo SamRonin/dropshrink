@@ -1,10 +1,18 @@
-//! Lightweight cross-platform in-app updater backed by GitHub Releases.
+//! Hardened cross-platform in-app updater backed strictly by official
+//! GitHub Releases of `SamRonin/dropshrink`.
 //!
-//! Uses `ureq` (with bundled rustls/webpki roots) so there are zero OpenSSL
-//! dependencies across Windows, macOS, Linux, and Android, and no external
-//! signing key configuration is required to check for or download official
-//! releases. Downloads are restricted to HTTPS GitHub release hosts and
-//! streamed directly into `$APPCACHE/updates/` with live progress events.
+//! Security guarantees:
+//! - Only fetches metadata from `https://api.github.com/repos/SamRonin/dropshrink/releases/latest`.
+//! - Restricts initial download URLs strictly to
+//!   `https://github.com/SamRonin/dropshrink/releases/download/v<ver>/<asset>`.
+//! - Validates every redirect hop manually (`redirects(0)`), allowing only
+//!   HTTPS, default port 443, no userinfo (`@`), and exact allowlisted GitHub hosts.
+//! - Verifies version monotonicity (no downgrades) and exact OS/architecture match.
+//! - Verifies integrity via SHA-256 (GitHub Release asset `digest` and/or
+//!   `SHA256SUMS.txt` from the exact same release), failing closed if absent
+//!   or mismatched, and checks file-header magic bytes before install/open.
+//! - Streams into `$APPCACHE/updates/` with a hard 512 MiB cap, atomic rename,
+//!   and guaranteed `.part` cleanup on error.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -13,15 +21,26 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
+use uuid::Uuid;
 
+use crate::state::AppState;
+
+const REPO_OWNER_NAME: &str = "SamRonin/dropshrink";
 const REPO_API_LATEST: &str = "https://api.github.com/repos/SamRonin/dropshrink/releases/latest";
+const OFFICIAL_RELEASE_PAGE_PREFIX: &str = "https://github.com/SamRonin/dropshrink/releases/";
+const OFFICIAL_DOWNLOAD_PREFIX: &str = "https://github.com/SamRonin/dropshrink/releases/download/";
+const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
 
-const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
-    "github.com",
+const ALLOWED_REDIRECT_HOSTS: &[&str] = &[
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 ];
+
+const MAX_REDIRECTS: usize = 5;
+const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB hard ceiling
+const MAX_CHECKSUMS_BYTES: u64 = 256 * 1024; // 256 KiB cap for SHA256SUMS.txt
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +52,19 @@ pub struct UpdateInfo {
     pub asset_name: Option<String>,
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
+    pub asset_sha256: Option<String>,
+}
+
+/// Verified update snapshot stored server-side by `check_for_update`.
+/// `download_and_install` verifies incoming arguments against this snapshot so
+/// the frontend cannot substitute an arbitrary URL, version, or asset.
+#[derive(Debug, Clone)]
+pub struct VerifiedUpdate {
+    pub version: String,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub expected_size: Option<u64>,
+    pub expected_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +88,8 @@ struct GithubAsset {
     name: String,
     browser_download_url: String,
     size: Option<u64>,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,14 +109,17 @@ pub fn current_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-/// Parse a semver-like string (`"v0.7.0"` or `"0.7.0"`) into `(major, minor, patch)`.
+/// Parse a strict semver string (`"v0.8.0"` or `"0.8.0"`) into `(major, minor, patch)`.
 pub(crate) fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
     let core = trimmed.split(['-', '+']).next()?;
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let major = parts[0].parse().ok()?;
+    let minor = parts[1].parse().ok()?;
+    let patch = parts[2].parse().ok()?;
     Some((major, minor, patch))
 }
 
@@ -93,34 +130,162 @@ pub(crate) fn is_newer_version(latest: &str, current: &str) -> bool {
     }
 }
 
-/// Verify a download URL uses HTTPS and points to an allowed GitHub host.
-pub(crate) fn validate_download_url(raw: &str) -> Result<(), String> {
+/// Split an `https://` URL into `(authority, path_and_query)` and reject
+/// malformed authorities, userinfo (`@`), backslashes, and non-443 ports.
+fn split_https_authority(raw: &str) -> Result<(String, String), String> {
+    if raw.contains('\\') || raw.chars().any(|c| c.is_control()) {
+        return Err("update_invalid_url: forbidden characters".to_string());
+    }
     let rest = raw
         .strip_prefix("https://")
         .ok_or_else(|| "update_invalid_url: must use https".to_string())?;
-    let host = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ALLOWED_DOWNLOAD_HOSTS.contains(&host.as_str()) {
-        Ok(())
-    } else {
-        Err(format!("update_invalid_url: disallowed host {host}"))
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err("update_invalid_url: invalid authority".to_string());
     }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port {
+        if p != "443" {
+            return Err(format!("update_invalid_url: disallowed port {p}"));
+        }
+    }
+    let host_lc = host.to_ascii_lowercase();
+    let path = tail.split(['?', '#']).next().unwrap_or("/").to_string();
+    Ok((host_lc, path))
 }
 
-/// Ensure an asset filename cannot traverse directories.
+/// Verify a release page URL points strictly to `SamRonin/dropshrink` releases.
+pub(crate) fn validate_release_page_url(raw: &str) -> Result<(), String> {
+    let (host, path) = split_https_authority(raw)?;
+    if host != "github.com" || !raw.starts_with(OFFICIAL_RELEASE_PAGE_PREFIX) || path.contains("..")
+    {
+        return Err("update_invalid_url: disallowed release page".to_string());
+    }
+    Ok(())
+}
+
+/// Verify an initial asset download URL points strictly to the official
+/// `SamRonin/dropshrink` release download path for the given tag & asset.
+pub(crate) fn validate_official_asset_url(
+    raw: &str,
+    version: &str,
+    asset_name: &str,
+) -> Result<(), String> {
+    let (host, path) = split_https_authority(raw)?;
+    if host != "github.com" || path.contains("..") {
+        return Err(format!("update_invalid_url: disallowed host/path {host}"));
+    }
+    let expected = format!(
+        "{OFFICIAL_DOWNLOAD_PREFIX}v{}/{asset_name}",
+        version.trim().trim_start_matches(['v', 'V'])
+    );
+    let url_no_query = raw.split(['?', '#']).next().unwrap_or(raw);
+    if url_no_query != expected {
+        return Err(format!(
+            "update_invalid_url: asset URL does not match official {REPO_OWNER_NAME} release"
+        ));
+    }
+    Ok(())
+}
+
+/// Verify a redirect target URL during download (allows only GitHub's official
+/// asset CDN hosts or the exact official repo download prefix).
+pub(crate) fn validate_redirect_url(raw: &str) -> Result<(), String> {
+    let (host, path) = split_https_authority(raw)?;
+    if ALLOWED_REDIRECT_HOSTS.contains(&host.as_str()) {
+        return Ok(());
+    }
+    if host == "github.com"
+        && path.starts_with("/SamRonin/dropshrink/releases/download/")
+        && !path.contains("..")
+    {
+        return Ok(());
+    }
+    Err(format!("update_invalid_url: disallowed redirect host {host}"))
+}
+
+/// Ensure an asset filename cannot traverse directories or inject control chars.
 pub(crate) fn sanitize_asset_name(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
     if trimmed.is_empty()
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control())
+        || trimmed.len() > 128
+    {
+        return Err(format!("update_invalid_asset_name: {name}"));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
     {
         return Err(format!("update_invalid_asset_name: {name}"));
     }
     Ok(trimmed.to_string())
+}
+
+/// Normalize a GitHub API digest string (`"sha256:<64 hex>"`) into lowercase hex.
+pub(crate) fn parse_sha256_digest(raw: &str) -> Option<String> {
+    let hex = raw.trim().strip_prefix("sha256:").or_else(|| {
+        raw.trim()
+            .strip_prefix("SHA256:")
+    })?;
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Parse a `SHA256SUMS.txt` file and return the lowercase 64-hex digest for `target`.
+pub(crate) fn lookup_sha256sum(contents: &str, target: &str) -> Option<String> {
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let file = parts.next()?.trim_start_matches('*').trim_start_matches("./");
+        if file == target && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Verify magic bytes match the downloaded installer/package extension.
+pub(crate) fn verify_magic_bytes(asset_name: &str, header: &[u8]) -> Result<(), String> {
+    let lower = asset_name.to_ascii_lowercase();
+    let ok = if lower.ends_with(".apk") {
+        header.len() >= 4 && header.starts_with(b"PK\x03\x04")
+    } else if lower.ends_with(".exe") {
+        header.len() >= 2 && header.starts_with(b"MZ")
+    } else if lower.ends_with(".msi") {
+        header.len() >= 8 && header.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+    } else if lower.ends_with(".appimage") {
+        header.len() >= 4 && header.starts_with(b"\x7fELF")
+    } else if lower.ends_with(".deb") {
+        header.len() >= 8 && header.starts_with(b"!<arch>\n")
+    } else if lower.ends_with(".dmg") {
+        header.len() >= 4
+    } else {
+        false
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "update_integrity_failed: unexpected file signature for {asset_name}"
+        ))
+    }
 }
 
 /// Pick the best release asset name for the given platform tuple.
@@ -135,102 +300,281 @@ pub(crate) fn select_asset_index(
 
     match os {
         "android" => {
-            find(&|n| n.ends_with("_arm64.apk")).or_else(|| find(&|n| n.ends_with(".apk")))
+            if arch == "aarch64" {
+                find(&|n| n.ends_with("_arm64.apk"))
+            } else {
+                None
+            }
         }
         "windows" => {
             if arch == "aarch64" {
                 find(&|n| n.ends_with("_arm64-setup.exe"))
-                    .or_else(|| find(&|n| n.contains("arm64") && n.ends_with(".msi")))
-            } else {
+                    .or_else(|| find(&|n| n.ends_with("_arm64_en-us.msi")))
+            } else if arch == "x86_64" {
                 find(&|n| n.ends_with("_x64-setup.exe"))
-                    .or_else(|| find(&|n| n.contains("x64") && n.ends_with(".msi")))
+                    .or_else(|| find(&|n| n.ends_with("_x64_en-us.msi")))
+            } else {
+                None
             }
         }
         "macos" => {
             if arch == "aarch64" {
                 find(&|n| n.ends_with("_aarch64.dmg"))
-            } else {
+            } else if arch == "x86_64" {
                 find(&|n| n.ends_with("_x64.dmg"))
+            } else {
+                None
             }
         }
         "linux" => {
+            if arch != "x86_64" {
+                return None;
+            }
             if is_appimage {
-                find(&|n| n.ends_with(".appimage")).or_else(|| find(&|n| n.ends_with(".deb")))
+                find(&|n| n.ends_with("_amd64.appimage"))
+                    .or_else(|| find(&|n| n.ends_with("_amd64.deb")))
             } else {
-                find(&|n| n.ends_with(".deb")).or_else(|| find(&|n| n.ends_with(".appimage")))
+                find(&|n| n.ends_with("_amd64.deb"))
+                    .or_else(|| find(&|n| n.ends_with("_amd64.appimage")))
             }
         }
         _ => None,
     }
 }
 
+/// Ensure the asset name contains the matching release version (when versioned)
+/// and matches this device's exact OS/arch selection rules.
+pub(crate) fn verify_asset_matches_platform(
+    asset_name: &str,
+    version: &str,
+    os: &str,
+    arch: &str,
+    is_appimage: bool,
+) -> Result<(), String> {
+    let safe = sanitize_asset_name(asset_name)?;
+    if select_asset_index(&[safe.as_str()], os, arch, is_appimage).is_none() {
+        return Err(format!(
+            "update_arch_mismatch: asset {safe} does not match {os}/{arch}"
+        ));
+    }
+    let prefix = format!("DropShrink_{version}_");
+    if !safe.starts_with(&prefix) {
+        return Err(format!(
+            "update_version_mismatch: asset {safe} does not match version {version}"
+        ));
+    }
+    Ok(())
+}
+
 fn http_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(120))
-        .redirects(5)
+        .timeout_read(Duration::from_secs(60))
+        .redirects(0)
         .build()
 }
 
-pub async fn check_for_update() -> Result<Option<UpdateInfo>, String> {
-    let current = current_version();
-    tauri::async_runtime::spawn_blocking(move || {
-        let agent = http_agent();
-        let response = agent
-            .get(REPO_API_LATEST)
-            .set("Accept", "application/vnd.github+json")
-            .set("User-Agent", &format!("DropShrink/{current}"))
+/// Fetch a URL while manually validating every redirect hop.
+fn get_validated(
+    agent: &ureq::Agent,
+    initial_url: &str,
+    user_agent: &str,
+    validate_initial: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<ureq::Response, String> {
+    validate_initial(initial_url)?;
+    let mut current_url = initial_url.to_string();
+    for _ in 0..=MAX_REDIRECTS {
+        let resp = agent
+            .get(&current_url)
+            .set("User-Agent", user_agent)
             .call()
-            .map_err(|e| format!("update_check_failed: {e}"))?;
-
-        let release: GithubRelease = response
-            .into_json()
-            .map_err(|e| format!("update_parse_failed: {e}"))?;
-
-        if release.draft || release.prerelease {
-            return Ok(None);
+            .map_err(|e| format!("update_download_failed: {e}"))?;
+        let status = resp.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let location = resp
+                .header("Location")
+                .ok_or_else(|| "update_invalid_url: redirect missing Location".to_string())?
+                .to_string();
+            validate_redirect_url(&location)?;
+            current_url = location;
+            continue;
         }
-
-        let latest_clean = release
-            .tag_name
-            .trim()
-            .trim_start_matches(['v', 'V'])
-            .to_string();
-        if !is_newer_version(&latest_clean, &current) {
-            return Ok(None);
+        if !(200..300).contains(&status) {
+            return Err(format!("update_download_failed: HTTP {status}"));
         }
+        return Ok(resp);
+    }
+    Err("update_download_failed: too many redirects".to_string())
+}
 
-        let names: Vec<&str> = release.assets.iter().map(|a| a.name.as_str()).collect();
-        let is_appimage = std::env::var_os("APPIMAGE").is_some();
-        let asset = select_asset_index(
-            &names,
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            is_appimage,
-        )
-        .and_then(|idx| release.assets.get(idx));
+fn fetch_checksums_txt(
+    agent: &ureq::Agent,
+    release: &GithubRelease,
+    version: &str,
+    user_agent: &str,
+) -> Option<String> {
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| a.name == CHECKSUMS_ASSET_NAME)?;
+    if validate_official_asset_url(&asset.browser_download_url, version, CHECKSUMS_ASSET_NAME)
+        .is_err()
+    {
+        return None;
+    }
+    let resp = get_validated(agent, &asset.browser_download_url, user_agent, |_| Ok(())).ok()?;
+    let mut buf = Vec::new();
+    let mut limited = resp.into_reader().take(MAX_CHECKSUMS_BYTES + 1);
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_CHECKSUMS_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
 
-        Ok(Some(UpdateInfo {
-            version: latest_clean,
-            current_version: current,
-            release_notes: release.body.unwrap_or_default(),
-            release_url: release.html_url,
-            asset_name: asset.map(|a| a.name.clone()),
-            asset_url: asset.map(|a| a.browser_download_url.clone()),
-            asset_size: asset.and_then(|a| a.size),
-        }))
-    })
+pub async fn check_for_update(state: &AppState) -> Result<Option<UpdateInfo>, String> {
+    let current = current_version();
+    let (info, verified) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(Option<UpdateInfo>, Option<VerifiedUpdate>), String> {
+            let agent = http_agent();
+            let ua = format!("DropShrink/{current}");
+            let response = agent
+                .get(REPO_API_LATEST)
+                .set("Accept", "application/vnd.github+json")
+                .set("User-Agent", &ua)
+                .call()
+                .map_err(|e| format!("update_check_failed: {e}"))?;
+
+            let release: GithubRelease = response
+                .into_json()
+                .map_err(|e| format!("update_parse_failed: {e}"))?;
+
+            if release.draft || release.prerelease {
+                return Ok((None, None));
+            }
+            validate_release_page_url(&release.html_url)?;
+
+            let latest_clean = release
+                .tag_name
+                .trim()
+                .trim_start_matches(['v', 'V'])
+                .to_string();
+            if !is_newer_version(&latest_clean, &current) {
+                return Ok((None, None));
+            }
+
+            let names: Vec<&str> = release.assets.iter().map(|a| a.name.as_str()).collect();
+            let is_appimage = std::env::var_os("APPIMAGE").is_some();
+            let selected = select_asset_index(
+                &names,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                is_appimage,
+            )
+            .and_then(|idx| release.assets.get(idx));
+
+            let (asset_name, asset_url, asset_size, asset_sha256, verified) =
+                if let Some(asset) = selected {
+                    let safe_name = sanitize_asset_name(&asset.name)?;
+                    verify_asset_matches_platform(
+                        &safe_name,
+                        &latest_clean,
+                        std::env::consts::OS,
+                        std::env::consts::ARCH,
+                        is_appimage,
+                    )?;
+                    validate_official_asset_url(
+                        &asset.browser_download_url,
+                        &latest_clean,
+                        &safe_name,
+                    )?;
+                    let api_sha = asset.digest.as_deref().and_then(parse_sha256_digest);
+                    let sums_sha = fetch_checksums_txt(&agent, &release, &latest_clean, &ua)
+                        .and_then(|txt| lookup_sha256sum(&txt, &safe_name));
+                    let resolved_sha = match (api_sha, sums_sha) {
+                        (Some(a), Some(b)) if a != b => {
+                            return Err("update_integrity_failed: checksum mismatch".to_string());
+                        }
+                        (Some(a), _) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    let verified = resolved_sha.clone().map(|sha| VerifiedUpdate {
+                        version: latest_clean.clone(),
+                        asset_name: safe_name.clone(),
+                        asset_url: asset.browser_download_url.clone(),
+                        expected_size: asset.size,
+                        expected_sha256: sha,
+                    });
+                    (
+                        Some(safe_name),
+                        Some(asset.browser_download_url.clone()),
+                        asset.size,
+                        resolved_sha,
+                        verified,
+                    )
+                } else {
+                    (None, None, None, None, None)
+                };
+
+            Ok((
+                Some(UpdateInfo {
+                    version: latest_clean,
+                    current_version: current,
+                    release_notes: release.body.unwrap_or_default(),
+                    release_url: release.html_url,
+                    asset_name,
+                    asset_url,
+                    asset_size,
+                    asset_sha256,
+                }),
+                verified,
+            ))
+        },
+    )
     .await
-    .map_err(|e| format!("update_check_failed: {e}"))?
+    .map_err(|e| format!("update_check_failed: {e}"))??;
+
+    *state.verified_update.lock().unwrap() = verified;
+    Ok(info)
 }
 
 pub async fn download_and_install<R: Runtime>(
     app: &AppHandle<R>,
+    state: &AppState,
     asset_url: String,
     asset_name: String,
 ) -> Result<InstallResult, String> {
-    validate_download_url(&asset_url)?;
+    let verified = state
+        .verified_update
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "update_integrity_missing: check for updates first".to_string())?;
+
     let safe_name = sanitize_asset_name(&asset_name)?;
+    if safe_name != verified.asset_name || asset_url != verified.asset_url {
+        return Err("update_invalid_url: requested asset does not match verified release".into());
+    }
+    let current = current_version();
+    if !is_newer_version(&verified.version, &current) {
+        return Err("update_version_mismatch: target is not newer than current version".into());
+    }
+    let is_appimage = std::env::var_os("APPIMAGE").is_some();
+    verify_asset_matches_platform(
+        &safe_name,
+        &verified.version,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        is_appimage,
+    )?;
+    validate_official_asset_url(&verified.asset_url, &verified.version, &safe_name)?;
+
+    if let Some(expected) = verified.expected_size {
+        if expected == 0 || expected > MAX_UPDATE_BYTES {
+            return Err("update_download_failed: invalid asset size".into());
+        }
+    }
 
     let updates_dir = app
         .path()
@@ -239,75 +583,115 @@ pub async fn download_and_install<R: Runtime>(
         .join("updates");
     std::fs::create_dir_all(&updates_dir).map_err(|e| format!("cache_dir_failed: {e}"))?;
     let dest_path = updates_dir.join(&safe_name);
-    let temp_path = updates_dir.join(format!("{safe_name}.part"));
+    let temp_path = updates_dir.join(format!("{safe_name}.part-{}", Uuid::new_v4().simple()));
 
     let app_for_dl = app.clone();
     let dl_path = temp_path.clone();
     let final_path = dest_path.clone();
-    let current = current_version();
+    let expected_sha = verified.expected_sha256.clone();
+    let expected_size = verified.expected_size;
+    let dl_asset_name = safe_name.clone();
 
     tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
         let agent = http_agent();
-        let response = agent
-            .get(&asset_url)
-            .set("User-Agent", &format!("DropShrink/{current}"))
-            .call()
-            .map_err(|e| format!("update_download_failed: {e}"))?;
+        let ua = format!("DropShrink/{current}");
+        let response = get_validated(&agent, &asset_url, &ua, |u| {
+            validate_official_asset_url(u, &verified.version, &dl_asset_name)
+        })?;
 
-        let final_url = response.get_url().to_string();
-        validate_download_url(&final_url)?;
-
-        let total = response
-            .header("Content-Length")
-            .and_then(|v| v.parse::<u64>().ok());
+        let total = expected_size.or_else(|| {
+            response
+                .header("Content-Length")
+                .and_then(|v| v.parse::<u64>().ok())
+        });
+        if let Some(t) = total {
+            if t > MAX_UPDATE_BYTES {
+                return Err("update_download_failed: file exceeds safety limit".to_string());
+            }
+        }
 
         let mut reader = response.into_reader();
         let mut file =
             std::fs::File::create(&dl_path).map_err(|e| format!("update_download_failed: {e}"))?;
+        let mut hasher = Sha256::new();
+        let mut header = Vec::with_capacity(16);
         let mut buf = vec![0u8; 64 * 1024];
         let mut downloaded: u64 = 0;
         let mut last_emit = Instant::now();
 
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| format!("update_download_failed: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n])
-                .map_err(|e| format!("update_download_failed: {e}"))?;
-            downloaded += n as u64;
+        let download_res: Result<(), String> = (|| {
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| format!("update_download_failed: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                downloaded += n as u64;
+                if downloaded > MAX_UPDATE_BYTES {
+                    return Err("update_download_failed: file exceeds safety limit".to_string());
+                }
+                if header.len() < 16 {
+                    let take = (16 - header.len()).min(n);
+                    header.extend_from_slice(&buf[..take]);
+                }
+                hasher.update(&buf[..n]);
+                file.write_all(&buf[..n])
+                    .map_err(|e| format!("update_download_failed: {e}"))?;
 
-            if last_emit.elapsed() >= Duration::from_millis(120) {
-                last_emit = Instant::now();
-                let percent = total
-                    .filter(|&t| t > 0)
-                    .map(|t| ((downloaded as f64 / t as f64) * 100.0).clamp(0.0, 99.9) as f32);
-                let _ = app_for_dl.emit(
-                    "update-progress",
-                    UpdateProgress {
-                        downloaded,
-                        total,
-                        percent,
-                    },
-                );
+                if last_emit.elapsed() >= Duration::from_millis(120) {
+                    last_emit = Instant::now();
+                    let percent = total
+                        .filter(|&t| t > 0)
+                        .map(|t| ((downloaded as f64 / t as f64) * 100.0).clamp(0.0, 99.9) as f32);
+                    let _ = app_for_dl.emit(
+                        "update-progress",
+                        UpdateProgress {
+                            downloaded,
+                            total,
+                            percent,
+                        },
+                    );
+                }
             }
-        }
-        file.flush()
-            .map_err(|e| format!("update_download_failed: {e}"))?;
-        drop(file);
+            file.flush()
+                .map_err(|e| format!("update_download_failed: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("update_download_failed: {e}"))?;
+            drop(file);
 
-        if downloaded == 0 {
+            if downloaded == 0 {
+                return Err("update_download_failed: empty file".to_string());
+            }
+            if let Some(exp) = expected_size {
+                if downloaded != exp {
+                    return Err(format!(
+                        "update_integrity_failed: size mismatch ({downloaded} != {exp})"
+                    ));
+                }
+            }
+            verify_magic_bytes(&dl_asset_name, &header)?;
+
+            let digest_bytes = hasher.finalize();
+            let actual_sha: String = digest_bytes.iter().map(|b| format!("{b:02x}")).collect();
+            if actual_sha != expected_sha {
+                return Err("update_integrity_failed: SHA-256 checksum mismatch".to_string());
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = download_res {
             let _ = std::fs::remove_file(&dl_path);
-            return Err("update_download_failed: empty file".to_string());
+            return Err(err);
         }
 
         if final_path.exists() {
             let _ = std::fs::remove_file(&final_path);
         }
-        std::fs::rename(&dl_path, &final_path)
-            .map_err(|e| format!("update_download_failed: {e}"))?;
+        std::fs::rename(&dl_path, &final_path).map_err(|e| {
+            let _ = std::fs::remove_file(&dl_path);
+            format!("update_download_failed: {e}")
+        })?;
 
         let _ = app_for_dl.emit(
             "update-progress",
@@ -376,33 +760,38 @@ fn install_downloaded<R: Runtime>(
     if let Some(appimage_env) = std::env::var_os("APPIMAGE") {
         if path_str.to_ascii_lowercase().ends_with(".appimage") {
             let target = PathBuf::from(appimage_env);
-            if let Some(parent) = target.parent() {
-                let staged = parent.join(format!(
-                    ".dropshrink-update-{}.AppImage",
-                    std::process::id()
-                ));
-                std::fs::copy(path, &staged).map_err(|e| format!("update_install_failed: {e}"))?;
-                let mut perms = std::fs::metadata(&staged)
-                    .map_err(|e| format!("update_install_failed: {e}"))?
-                    .permissions();
-                perms.set_mode(0o755);
-                std::fs::set_permissions(&staged, perms)
-                    .map_err(|e| format!("update_install_failed: {e}"))?;
-                std::fs::rename(&staged, &target)
-                    .map_err(|e| format!("update_install_failed: {e}"))?;
-                let _ = std::fs::remove_file(path);
-                std::process::Command::new(&target)
-                    .spawn()
-                    .map_err(|e| format!("update_install_failed: {e}"))?;
-                let app_exit = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(400)).await;
-                    app_exit.exit(0);
-                });
-                return Ok(InstallResult {
-                    action: "restarting".to_string(),
-                    path: target.to_string_lossy().to_string(),
-                });
+            if target.is_file() {
+                if let Some(parent) = target.parent() {
+                    let staged = parent.join(format!(
+                        ".dropshrink-update-{}.AppImage",
+                        Uuid::new_v4().simple()
+                    ));
+                    std::fs::copy(path, &staged)
+                        .map_err(|e| format!("update_install_failed: {e}"))?;
+                    let mut perms = std::fs::metadata(&staged)
+                        .map_err(|e| format!("update_install_failed: {e}"))?
+                        .permissions();
+                    perms.set_mode(0o755);
+                    std::fs::set_permissions(&staged, perms)
+                        .map_err(|e| format!("update_install_failed: {e}"))?;
+                    if let Err(err) = std::fs::rename(&staged, &target) {
+                        let _ = std::fs::remove_file(&staged);
+                        return Err(format!("update_install_failed: {err}"));
+                    }
+                    let _ = std::fs::remove_file(path);
+                    std::process::Command::new(&target)
+                        .spawn()
+                        .map_err(|e| format!("update_install_failed: {e}"))?;
+                    let app_exit = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        app_exit.exit(0);
+                    });
+                    return Ok(InstallResult {
+                        action: "restarting".to_string(),
+                        path: target.to_string_lossy().to_string(),
+                    });
+                }
             }
         }
     }
@@ -450,75 +839,117 @@ mod tests {
     use super::*;
 
     #[test]
-    fn semver_comparison_handles_prefixes_and_ordering() {
-        assert!(is_newer_version("v0.7.1", "0.7.0"));
+    fn semver_comparison_handles_prefixes_and_strict_triplets() {
+        assert!(is_newer_version("v0.8.0", "0.7.0"));
         assert!(is_newer_version("0.10.0", "0.7.9"));
         assert!(is_newer_version("1.0.0", "0.99.99"));
-        assert!(!is_newer_version("0.7.0", "0.7.0"));
-        assert!(!is_newer_version("0.6.1", "0.7.0"));
+        assert!(!is_newer_version("0.8.0", "0.8.0"));
+        assert!(!is_newer_version("0.7.1", "0.8.0"));
+        assert!(!is_newer_version("0.8", "0.7.0"));
         assert!(!is_newer_version("invalid", "0.7.0"));
     }
 
     #[test]
-    fn validate_download_url_restricts_to_https_github() {
-        assert!(validate_download_url(
-            "https://github.com/SamRonin/dropshrink/releases/download/v0.7.1/DropShrink_0.7.1_x64-setup.exe"
+    fn official_url_and_redirect_validation_blocks_other_repos_ports_and_userinfo() {
+        assert!(validate_official_asset_url(
+            "https://github.com/SamRonin/dropshrink/releases/download/v0.8.0/DropShrink_0.8.0_x64-setup.exe",
+            "0.8.0",
+            "DropShrink_0.8.0_x64-setup.exe"
         )
         .is_ok());
-        assert!(validate_download_url("https://objects.githubusercontent.com/abc/xyz").is_ok());
-        assert!(validate_download_url("http://github.com/SamRonin/dropshrink").is_err());
-        assert!(validate_download_url("https://evil.example.com/app.exe").is_err());
+        // Different repo on github.com MUST be rejected.
+        assert!(validate_official_asset_url(
+            "https://github.com/attacker/dropshrink/releases/download/v0.8.0/DropShrink_0.8.0_x64-setup.exe",
+            "0.8.0",
+            "DropShrink_0.8.0_x64-setup.exe"
+        )
+        .is_err());
+        // Userinfo / custom port / HTTP / traversal MUST be rejected.
+        assert!(validate_official_asset_url(
+            "https://github.com@evil.example/SamRonin/dropshrink/releases/download/v0.8.0/DropShrink_0.8.0_x64-setup.exe",
+            "0.8.0",
+            "DropShrink_0.8.0_x64-setup.exe"
+        )
+        .is_err());
+        assert!(validate_official_asset_url(
+            "https://github.com:8443/SamRonin/dropshrink/releases/download/v0.8.0/DropShrink_0.8.0_x64-setup.exe",
+            "0.8.0",
+            "DropShrink_0.8.0_x64-setup.exe"
+        )
+        .is_err());
+        assert!(validate_official_asset_url(
+            "http://github.com/SamRonin/dropshrink/releases/download/v0.8.0/DropShrink_0.8.0_x64-setup.exe",
+            "0.8.0",
+            "DropShrink_0.8.0_x64-setup.exe"
+        )
+        .is_err());
+
+        assert!(validate_redirect_url("https://objects.githubusercontent.com/bucket/item?sig=1").is_ok());
+        assert!(validate_redirect_url("https://release-assets.githubusercontent.com/a/b").is_ok());
+        assert!(validate_redirect_url("https://evil.example.com/app.exe").is_err());
+        assert!(validate_redirect_url("https://github.com/other/repo/releases/download/v1/a.exe").is_err());
+        assert!(validate_release_page_url("https://github.com/SamRonin/dropshrink/releases/tag/v0.8.0").is_ok());
+        assert!(validate_release_page_url("https://github.com/evil/repo/releases/tag/v0.8.0").is_err());
     }
 
     #[test]
-    fn sanitize_asset_name_blocks_traversal() {
+    fn checksum_and_digest_parsing_work() {
+        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(parse_sha256_digest(&format!("sha256:{hex}")), Some(hex.to_string()));
+        assert!(parse_sha256_digest("md5:abc").is_none());
+        assert!(parse_sha256_digest("sha256:short").is_none());
+
+        let sums = format!(
+            "# comment\n{hex}  DropShrink_0.8.0_arm64.apk\n{hex} *./DropShrink_0.8.0_x64-setup.exe\n"
+        );
+        assert_eq!(lookup_sha256sum(&sums, "DropShrink_0.8.0_arm64.apk"), Some(hex.to_string()));
+        assert_eq!(lookup_sha256sum(&sums, "DropShrink_0.8.0_x64-setup.exe"), Some(hex.to_string()));
+        assert!(lookup_sha256sum(&sums, "other.apk").is_none());
+    }
+
+    #[test]
+    fn verify_magic_bytes_and_platform_match_reject_mismatch() {
+        assert!(verify_magic_bytes("DropShrink_0.8.0_arm64.apk", b"PK\x03\x04\x14\x00").is_ok());
+        assert!(verify_magic_bytes("DropShrink_0.8.0_arm64.apk", b"<html>bad</html>").is_err());
+        assert!(verify_magic_bytes("DropShrink_0.8.0_x64-setup.exe", b"MZ\x90\x00").is_ok());
+        assert!(verify_magic_bytes("DropShrink_0.8.0_amd64.AppImage", b"\x7fELF\x02").is_ok());
+        assert!(verify_magic_bytes("DropShrink_0.8.0_amd64.deb", b"!<arch>\n").is_ok());
+
+        assert!(verify_asset_matches_platform("DropShrink_0.8.0_arm64.apk", "0.8.0", "android", "aarch64", false).is_ok());
+        assert!(verify_asset_matches_platform("DropShrink_0.8.0_x64-setup.exe", "0.8.0", "windows", "aarch64", false).is_err());
+        assert!(verify_asset_matches_platform("DropShrink_0.7.0_arm64.apk", "0.8.0", "android", "aarch64", false).is_err());
+    }
+
+    #[test]
+    fn sanitize_asset_name_blocks_traversal_and_symbols() {
         assert_eq!(
-            sanitize_asset_name("DropShrink_0.7.0_arm64.apk").unwrap(),
-            "DropShrink_0.7.0_arm64.apk"
+            sanitize_asset_name("DropShrink_0.8.0_arm64.apk").unwrap(),
+            "DropShrink_0.8.0_arm64.apk"
         );
         assert!(sanitize_asset_name("../evil.apk").is_err());
         assert!(sanitize_asset_name("a/b.apk").is_err());
+        assert!(sanitize_asset_name("a;b.apk").is_err());
         assert!(sanitize_asset_name("").is_err());
     }
 
     #[test]
     fn select_asset_index_picks_matching_platform_artifact() {
         let assets = [
-            "DropShrink_0.7.1_aarch64.dmg",
-            "DropShrink_0.7.1_x64.dmg",
-            "DropShrink_0.7.1_arm64-setup.exe",
-            "DropShrink_0.7.1_x64-setup.exe",
-            "DropShrink_0.7.1_amd64.AppImage",
-            "DropShrink_0.7.1_amd64.deb",
-            "DropShrink_0.7.1_arm64.apk",
+            "DropShrink_0.8.0_aarch64.dmg",
+            "DropShrink_0.8.0_x64.dmg",
+            "DropShrink_0.8.0_arm64-setup.exe",
+            "DropShrink_0.8.0_x64-setup.exe",
+            "DropShrink_0.8.0_amd64.AppImage",
+            "DropShrink_0.8.0_amd64.deb",
+            "DropShrink_0.8.0_arm64.apk",
         ];
-        assert_eq!(
-            select_asset_index(&assets, "macos", "aarch64", false),
-            Some(0)
-        );
-        assert_eq!(
-            select_asset_index(&assets, "macos", "x86_64", false),
-            Some(1)
-        );
-        assert_eq!(
-            select_asset_index(&assets, "windows", "aarch64", false),
-            Some(2)
-        );
-        assert_eq!(
-            select_asset_index(&assets, "windows", "x86_64", false),
-            Some(3)
-        );
-        assert_eq!(
-            select_asset_index(&assets, "linux", "x86_64", true),
-            Some(4)
-        );
-        assert_eq!(
-            select_asset_index(&assets, "linux", "x86_64", false),
-            Some(5)
-        );
-        assert_eq!(
-            select_asset_index(&assets, "android", "aarch64", false),
-            Some(6)
-        );
+        assert_eq!(select_asset_index(&assets, "macos", "aarch64", false), Some(0));
+        assert_eq!(select_asset_index(&assets, "macos", "x86_64", false), Some(1));
+        assert_eq!(select_asset_index(&assets, "windows", "aarch64", false), Some(2));
+        assert_eq!(select_asset_index(&assets, "windows", "x86_64", false), Some(3));
+        assert_eq!(select_asset_index(&assets, "linux", "x86_64", true), Some(4));
+        assert_eq!(select_asset_index(&assets, "linux", "x86_64", false), Some(5));
+        assert_eq!(select_asset_index(&assets, "android", "aarch64", false), Some(6));
+        assert_eq!(select_asset_index(&assets, "android", "x86_64", false), None);
     }
 }

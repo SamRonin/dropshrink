@@ -28,6 +28,7 @@ function makeSettings(theme: ThemeMode): AppSettings {
   return {
     maxConcurrent: 2,
     webCodec: 'h264',
+    audioCodec: 'auto',
     autoSave: true,
     outputDir: null,
     stripMetadata: true,

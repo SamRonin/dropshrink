@@ -23,6 +23,8 @@ import { useAppStore } from '../store/useAppStore'
 export function DropZone() {
   const { t, lang } = useI18n()
   const preset = useAppStore((s) => s.preset)
+  const mode = useAppStore((s) => s.mode)
+  const targetFormat = useAppStore((s) => s.targetFormat)
   const isEmpty = useAppStore((s) => s.jobs.length === 0)
   const isDragging = useAppStore((s) => s.isDragging)
   const setDragging = useAppStore((s) => s.setDragging)
@@ -46,7 +48,12 @@ export function DropZone() {
       }
 
       api
-        .enqueueFiles(validPaths, preset)
+        .enqueueFiles(
+          validPaths,
+          preset,
+          mode,
+          mode === 'convert' ? targetFormat : null,
+        )
         .then((newJobs) => {
           addJobs(newJobs)
           void api.beginImports(
@@ -67,7 +74,7 @@ export function DropZone() {
           }
         })
     },
-    [addJobs, lang, preset, t, toast],
+    [addJobs, lang, mode, preset, t, targetFormat, toast],
   )
 
   // Native OS drag & drop (Tauri webview events).

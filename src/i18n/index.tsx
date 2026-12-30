@@ -10,6 +10,7 @@ import {
 
 import fa from './fa.json'
 import en from './en.json'
+import { api } from '../lib/tauri'
 
 export type Lang = 'fa' | 'en'
 
@@ -71,6 +72,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     }
     document.documentElement.lang = lang
     document.documentElement.dir = lang === 'fa' ? 'rtl' : 'ltr'
+    void api.setUiLang(lang).catch(() => undefined)
   }, [lang])
 
   const setLang = useCallback((l: Lang) => setLangState(l), [])

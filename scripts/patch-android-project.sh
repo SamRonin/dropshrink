@@ -2,24 +2,31 @@
 #
 # patch-android-project.sh — patches the generated Tauri Android project
 # (src-tauri/gen/android) after `npx tauri android init` so that:
-#   1. `npx tauri icon assets/icon-manifest.json` overwrites Tauri's default
-#      template mipmap-* launcher icons with DropShrink's adaptive & legacy icons.
-#   2. `useLegacyPackaging = true` is set in `app/build.gradle.kts` (extracts
-#      `libffmpeg.so` & `libffprobe.so` to `nativeLibraryDir` with +x).
-#   3. `AndroidManifest.xml` sets `android:launchMode="singleTask"` and adds
-#      `<intent-filter>` blocks for `ACTION_VIEW`, `ACTION_SEND`, and
-#      `ACTION_SEND_MULTIPLE` (`video/*` & `image/*`) so "Open with" and Share
-#      sheet work on Android.
-#   4. `MainActivity.kt` exports `DROPSHRINK_NATIVE_LIB_DIR`, locks WebView zoom
-#      & overscroll, wires Android Back button to close open modals, and
-#      forwards incoming `ACTION_VIEW`/`ACTION_SEND` URIs + metadata into
-#      `cacheDir/pending_intents.json` for Rust/UI consumption.
+#   1. `npx tauri icon assets/icon-manifest.json` installs DropShrink's exact
+#      adaptive, round, legacy, and monochrome launcher icons.
+#   2. `res/drawable/ic_stat_dropshrink.xml` provides the crisp white
+#      monochrome notification icon matching the canonical logo emblem.
+#   3. `useLegacyPackaging = true` extracts `libffmpeg.so` & `libffprobe.so`
+#      to `nativeLibraryDir` with +x.
+#   4. `AndroidManifest.xml` declares `REQUEST_INSTALL_PACKAGES`,
+#      `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`,
+#      `POST_NOTIFICATIONS`, `WAKE_LOCK`, `CompressionService`
+#      (`stopWithTask="false"`), `NotificationActionReceiver`, scoped loopback
+#      `network_security_config.xml`, `FileProvider`, `singleTask`, and
+#      VIEW/SEND/SEND_MULTIPLE intent filters for video/*, image/*, audio/*.
+#   5. Generates shared `SaveHelper.kt`, `CompressionService.kt`,
+#      `NotificationActionReceiver.kt`, and hardened `MainActivity.kt` with
+#      strict canonical path allowlists, Host/token/thread-pool guards,
+#      filename sanitization, MediaStore/SAF cleanup on failure, localized
+#      notifications (`fa`/`en`), background/swiped-away continuity, and
+#      proper Back button handling across all dialogs (incl. UpdateDialog).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 ANDROID_DIR="$REPO_ROOT/src-tauri/gen/android"
 GRADLE="$ANDROID_DIR/app/build.gradle.kts"
 MANIFEST="$ANDROID_DIR/app/src/main/AndroidManifest.xml"
+RES_DIR="$ANDROID_DIR/app/src/main/res"
 
 if [[ ! -f "$GRADLE" ]]; then
   echo "ERROR: $GRADLE not found — did npx tauri android init succeed?" >&2
@@ -32,10 +39,37 @@ if [[ -f "$REPO_ROOT/assets/icon-manifest.json" ]]; then
   echo "✓ Regenerated Android launcher icons from assets/icon-manifest.json"
 fi
 
-# Verify launcher icons exist
 for DENSITY in hdpi mdpi xhdpi xxhdpi xxxhdpi; do
-  test -f "$ANDROID_DIR/app/src/main/res/mipmap-$DENSITY/ic_launcher.png"
+  test -f "$RES_DIR/mipmap-$DENSITY/ic_launcher.png"
 done
+
+# 1b. Generate crisp monochrome notification small icon matching the exact logo emblem
+mkdir -p "$RES_DIR/drawable"
+cat > "$RES_DIR/drawable/ic_stat_dropshrink.xml" << 'XMLEOF'
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M144.0 226.0 Q144.0 162.0 208.0 162.0 L372.4 162.0 Q396.0 162.0 412.9 178.5 L464.5 228.9 Q482.0 246.0 482.0 270.4 L482.0 356.2 Q482.0 416.0 440.7 372.7 L359.7 288.0 Q352.0 280.0 340.9 280.0 L292.0 280.0 Q266.0 280.0 266.0 306.0 L266.0 344.8 Q266.0 356.0 274.2 363.7 L360.0 444.5 Q404.0 486.0 343.5 486.0 L249.5 486.0 Q228.0 486.0 211.7 472.0 L164.3 431.4 Q144.0 414.0 144.0 387.3 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M880.0 226.0 Q880.0 162.0 816.0 162.0 L651.6 162.0 Q628.0 162.0 611.1 178.5 L559.5 228.9 Q542.0 246.0 542.0 270.4 L542.0 356.2 Q542.0 416.0 583.3 372.7 L664.3 288.0 Q672.0 280.0 683.1 280.0 L732.0 280.0 Q758.0 280.0 758.0 306.0 L758.0 344.8 Q758.0 356.0 749.8 363.7 L664.0 444.5 Q620.0 486.0 680.5 486.0 L774.5 486.0 Q796.0 486.0 812.3 472.0 L859.7 431.4 Q880.0 414.0 880.0 387.3 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M144.0 798.0 Q144.0 862.0 208.0 862.0 L372.4 862.0 Q396.0 862.0 412.9 845.5 L464.5 795.1 Q482.0 778.0 482.0 753.6 L482.0 667.8 Q482.0 608.0 440.7 651.3 L359.7 736.0 Q352.0 744.0 340.9 744.0 L292.0 744.0 Q266.0 744.0 266.0 718.0 L266.0 679.2 Q266.0 668.0 274.2 660.3 L360.0 579.5 Q404.0 538.0 343.5 538.0 L249.5 538.0 Q228.0 538.0 211.7 552.0 L164.3 592.6 Q144.0 610.0 144.0 636.7 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M880.0 798.0 Q880.0 862.0 816.0 862.0 L651.6 862.0 Q628.0 862.0 611.1 845.5 L559.5 795.1 Q542.0 778.0 542.0 753.6 L542.0 667.8 Q542.0 608.0 583.3 651.3 L664.3 736.0 Q672.0 744.0 683.1 744.0 L732.0 744.0 Q758.0 744.0 758.0 718.0 L758.0 679.2 Q758.0 668.0 749.8 660.3 L664.0 579.5 Q620.0 538.0 680.5 538.0 L774.5 538.0 Q796.0 538.0 812.3 552.0 L859.7 592.6 Q880.0 610.0 880.0 636.7 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M476 446 H548 A30 30 0 0 1 578 476 V548 A30 30 0 0 1 548 578 H476 A30 30 0 0 1 446 548 V476 A30 30 0 0 1 476 446 Z" />
+</vector>
+XMLEOF
+echo "✓ Generated monochrome notification icon ic_stat_dropshrink.xml"
 
 # 2. Configure useLegacyPackaging = true inside android { ... }
 if ! grep -q "useLegacyPackaging" "$GRADLE"; then
@@ -61,12 +95,12 @@ patch = """
 src = src[:insert_pos] + patch + src[insert_pos:]
 p.write_text(src)
 PYEOF
-  echo "✓ Patched $GRADLE (useLegacyPackaging = true inside android block)"
+  echo "✓ Patched $GRADLE (useLegacyPackaging = true)"
 fi
 
-# 3. Patch AndroidManifest.xml with REQUEST_INSTALL_PACKAGES, FileProvider, singleTask + VIEW/SEND/SEND_MULTIPLE intent filters
+# 3. Patch AndroidManifest.xml
 if [[ -f "$MANIFEST" ]]; then
-  python3 - "$MANIFEST" "$ANDROID_DIR/app/src/main/res/xml" << 'PYEOF'
+  python3 - "$MANIFEST" "$RES_DIR/xml" << 'PYEOF'
 import re, sys, pathlib
 
 p = pathlib.Path(sys.argv[1])
@@ -74,13 +108,20 @@ xml_dir = pathlib.Path(sys.argv[2])
 xml_dir.mkdir(parents=True, exist_ok=True)
 src = p.read_text()
 
-# Ensure REQUEST_INSTALL_PACKAGES permission exists for in-app APK updates
-if "android.permission.REQUEST_INSTALL_PACKAGES" not in src:
-    perm_line = '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n'
-    src = src.replace("<application", perm_line + "    <application", 1)
+required_perms = [
+    "android.permission.REQUEST_INSTALL_PACKAGES",
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.WAKE_LOCK",
+]
+perm_lines = []
+for perm in required_perms:
+    if perm not in src:
+        perm_lines.append(f'    <uses-permission android:name="{perm}" />')
+if perm_lines:
+    src = src.replace("<application", "\n".join(perm_lines) + "\n    <application", 1)
 
-# Register network_security_config.xml allowing cleartext ONLY to loopback 127.0.0.1
-# so the local HTTP byte-range server can stream seekable preview videos to <video>.
 nsc_file = xml_dir / "dropshrink_network_security_config.xml"
 nsc_file.write_text(
     '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -98,7 +139,6 @@ if "android:networkSecurityConfig=" not in src:
         1,
     )
 
-# Reuse existing FileProvider if present, otherwise register one safely
 provider_auth = "${applicationId}.fileprovider"
 fp_match = re.search(
     r'<provider\b[^>]*android:name="androidx\.core\.content\.FileProvider"[^>]*>.*?</provider>',
@@ -127,7 +167,6 @@ if fp_match:
             '<?xml version="1.0" encoding="utf-8"?>\n'
             '<paths>\n'
             '    <cache-path name="dropshrink_updates" path="updates/" />\n'
-            '    <external-path name="external_files" path="." />\n'
             '</paths>\n'
         )
 else:
@@ -151,7 +190,19 @@ else:
     )
     src = src.replace("</application>", provider_block + "    </application>", 1)
 
-# Persist the resolved authority in res/values/dropshrink_provider.xml so Kotlin matches it exactly
+if ".CompressionService" not in src:
+    service_block = (
+        '\n        <service\n'
+        '            android:name=".CompressionService"\n'
+        '            android:exported="false"\n'
+        '            android:stopWithTask="false"\n'
+        '            android:foregroundServiceType="dataSync" />\n'
+        '        <receiver\n'
+        '            android:name=".NotificationActionReceiver"\n'
+        '            android:exported="false" />\n'
+    )
+    src = src.replace("</application>", service_block + "    </application>", 1)
+
 values_dir = xml_dir.parent / "values"
 values_dir.mkdir(parents=True, exist_ok=True)
 resolved_auth_note = provider_auth.replace("${applicationId}", "")
@@ -163,7 +214,6 @@ resolved_auth_note = provider_auth.replace("${applicationId}", "")
 )
 
 if "android.intent.action.SEND" not in src:
-    # Ensure singleTask launchMode on MainActivity so onNewIntent receives subsequent files
     if 'android:launchMode=' not in src:
         src = re.sub(
             r'(<activity\b[^>]*android:name="[^"]*MainActivity")',
@@ -181,51 +231,735 @@ if "android.intent.action.SEND" not in src:
                 <data android:scheme="file" />
                 <data android:mimeType="video/*" />
                 <data android:mimeType="image/*" />
+                <data android:mimeType="audio/*" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="video/*" />
                 <data android:mimeType="image/*" />
+                <data android:mimeType="audio/*" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="video/*" />
                 <data android:mimeType="image/*" />
+                <data android:mimeType="audio/*" />
             </intent-filter>"""
 
-    # Insert before closing </activity> of MainActivity
     src = src.replace("</activity>", intent_filters + "\n        </activity>", 1)
 
 p.write_text(src)
 PYEOF
-  echo "✓ Patched $MANIFEST (updater permissions/FileProvider + singleTask + intent filters)"
+  echo "✓ Patched $MANIFEST (permissions, service, receiver, FileProvider, intent filters)"
 fi
 
-# 4. Patch MainActivity.kt with native WebView settings, Back handling, and Intent URI forwarding
+# 4. Generate shared SaveHelper.kt, NotificationActionReceiver.kt, CompressionService.kt, and hardened MainActivity.kt
 MAIN_KT="$(find "$ANDROID_DIR/app/src/main/java" -name "MainActivity.kt" | head -n1)"
 if [[ -z "$MAIN_KT" || ! -f "$MAIN_KT" ]]; then
   echo "ERROR: MainActivity.kt not found under src-tauri/gen/android/app/src/main/java" >&2
   exit 1
 fi
-
+KT_DIR="$(dirname "$MAIN_KT")"
 PKG_LINE="$(grep -m1 '^package ' "$MAIN_KT")"
+
+cat > "$KT_DIR/SaveHelper.kt" << EOF
+$PKG_LINE
+
+import android.content.ContentValues
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.net.URLDecoder
+import java.util.UUID
+
+object SaveHelper {
+  private val RESERVED_NAMES = setOf(
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+  )
+
+  fun sanitizeFileName(raw: String, fallback: String = "output"): String {
+    val leaf = raw.substringAfterLast('/').substringAfterLast('\\\\')
+    val sb = StringBuilder(leaf.length)
+    for (ch in leaf) {
+      val code = ch.code
+      if (code < 0x20 || code == 0x7F || ch in listOf('\u200E', '\u200F', '\u061C', '\uFEFF') || code in 0x202A..0x202E || code in 0x2066..0x2069) {
+        continue
+      }
+      if (ch in listOf('<', '>', ':', '"', '/', '\\\\', '|', '?', '*')) {
+        sb.append('_')
+      } else {
+        sb.append(ch)
+      }
+    }
+    val cleaned = sb.toString().trim('.', ' ').replace("..", "_")
+    if (cleaned.isEmpty()) return fallback
+    val dot = cleaned.lastIndexOf('.')
+    val stem = if (dot > 0) cleaned.substring(0, dot).trim('.', ' ') else cleaned
+    val ext = if (dot > 0 && dot + 1 < cleaned.length) {
+      cleaned.substring(dot + 1).filter { it.isLetterOrDigit() && it.code < 128 }.lowercase().take(16)
+    } else ""
+    var safeStem = if (stem.isEmpty()) fallback else stem
+    if (safeStem.substringBefore('.').uppercase() in RESERVED_NAMES) {
+      safeStem = "_\$safeStem"
+    }
+    val maxStem = (140 - if (ext.isNotEmpty()) ext.length + 1 else 0).coerceAtLeast(16)
+    if (safeStem.length > maxStem) safeStem = safeStem.substring(0, maxStem).trimEnd('.', ' ')
+    return if (ext.isNotEmpty()) "\$safeStem.\$ext" else safeStem
+  }
+
+  fun mimeForFileName(fileName: String): String {
+    return when (fileName.substringAfterLast('.', "").lowercase()) {
+      "mp4", "m4v" -> "video/mp4"
+      "webm" -> "video/webm"
+      "mkv" -> "video/x-matroska"
+      "mov" -> "video/quicktime"
+      "avi" -> "video/x-msvideo"
+      "wmv" -> "video/x-ms-wmv"
+      "flv" -> "video/x-flv"
+      "ts" -> "video/mp2t"
+      "mpg", "mpeg" -> "video/mpeg"
+      "3gp" -> "video/3gpp"
+      "ogv" -> "video/ogg"
+      "jpg", "jpeg" -> "image/jpeg"
+      "png" -> "image/png"
+      "webp" -> "image/webp"
+      "gif" -> "image/gif"
+      "bmp" -> "image/bmp"
+      "tif", "tiff" -> "image/tiff"
+      "avif" -> "image/avif"
+      "heic", "heif" -> "image/heic"
+      "ico" -> "image/x-icon"
+      "tga" -> "image/x-tga"
+      "mp3" -> "audio/mpeg"
+      "m4a" -> "audio/mp4"
+      "aac" -> "audio/aac"
+      "ogg" -> "audio/ogg"
+      "opus" -> "audio/opus"
+      "flac" -> "audio/flac"
+      "wav" -> "audio/wav"
+      "wma" -> "audio/x-ms-wma"
+      "ac3" -> "audio/ac3"
+      "aiff" -> "audio/aiff"
+      else -> "application/octet-stream"
+    }
+  }
+
+  fun isInsideDir(file: File, rootDir: File): Boolean {
+    return try {
+      val rootCanonical = rootDir.canonicalFile.path
+      val fileCanonical = file.canonicalFile.path
+      val prefix = if (rootCanonical.endsWith(File.separator)) rootCanonical else rootCanonical + File.separator
+      fileCanonical.startsWith(prefix) && file.canonicalFile.isFile
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  fun formatTreeLabel(uri: Uri): String {
+    return try {
+      val docId = DocumentsContract.getTreeDocumentId(uri)
+      val decoded = URLDecoder.decode(docId, "UTF-8")
+      val idx = decoded.indexOf(':')
+      if (idx >= 0 && idx + 1 < decoded.length) decoded.substring(idx + 1) else decoded
+    } catch (_: Exception) {
+      "DropShrink"
+    }
+  }
+
+  private fun hasPersistedWritePermission(context: Context, treeUri: Uri): Boolean {
+    return try {
+      context.contentResolver.persistedUriPermissions.any { it.uri == treeUri && it.isWritePermission }
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  fun saveOutput(context: Context, cachePath: String, rawFileName: String, treeUriStr: String): String {
+    val outputsRoot = File(context.cacheDir, "outputs")
+    val src = File(cachePath)
+    if (!isInsideDir(src, outputsRoot)) {
+      return "error:unauthorized_source"
+    }
+    val safeName = sanitizeFileName(rawFileName, "output")
+    val mimeType = mimeForFileName(safeName)
+    return try {
+      if (treeUriStr.startsWith("content://")) {
+        saveFileToTree(context, src, treeUriStr, safeName, mimeType)
+      } else {
+        saveFileToDownloads(context, src, safeName, mimeType)
+      }
+    } catch (e: Exception) {
+      "error:\${e.message ?: "save_failed"}"
+    }
+  }
+
+  private fun saveFileToTree(
+    context: Context,
+    src: File,
+    treeUriStr: String,
+    fileName: String,
+    mimeType: String
+  ): String {
+    val treeUri = Uri.parse(treeUriStr)
+    if (!hasPersistedWritePermission(context, treeUri)) {
+      return "error:saf_permission_revoked"
+    }
+    val resolver = context.contentResolver
+    val docId = DocumentsContract.getTreeDocumentId(treeUri)
+    val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+    val createdUri = DocumentsContract.createDocument(resolver, parentDocUri, mimeType, fileName)
+      ?: return "error:saf_create_failed"
+    try {
+      val stream = resolver.openOutputStream(createdUri)
+        ?: throw IllegalStateException("saf_stream_failed")
+      val copied = stream.use { out ->
+        FileInputStream(src).use { input -> input.copyTo(out, 256 * 1024) }
+      }
+      if (copied <= 0L) {
+        throw IllegalStateException("saf_empty_write")
+      }
+      return "ok"
+    } catch (e: Exception) {
+      try {
+        DocumentsContract.deleteDocument(resolver, createdUri)
+      } catch (_: Exception) {
+      }
+      throw e
+    }
+  }
+
+  private fun saveFileToDownloads(
+    context: Context,
+    src: File,
+    fileName: String,
+    mimeType: String
+  ): String {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      val resolver = context.contentResolver
+      val values = ContentValues().apply {
+        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+        put(MediaStore.Downloads.MIME_TYPE, mimeType)
+        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/DropShrink")
+        put(MediaStore.Downloads.IS_PENDING, 1)
+      }
+      val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        ?: return "error:mediastore_insert_failed"
+      try {
+        val stream = resolver.openOutputStream(uri)
+          ?: throw IllegalStateException("mediastore_stream_failed")
+        val copied = stream.use { out ->
+          FileInputStream(src).use { input -> input.copyTo(out, 256 * 1024) }
+        }
+        if (copied <= 0L) {
+          throw IllegalStateException("mediastore_empty_write")
+        }
+        values.clear()
+        values.put(MediaStore.Downloads.IS_PENDING, 0)
+        val updated = resolver.update(uri, values, null, null)
+        if (updated <= 0) {
+          throw IllegalStateException("mediastore_finalize_failed")
+        }
+        "ok"
+      } catch (e: Exception) {
+        try {
+          resolver.delete(uri, null, null)
+        } catch (_: Exception) {
+        }
+        throw e
+      }
+    } else {
+      @Suppress("DEPRECATION")
+      val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DropShrink")
+      if (!dir.exists()) dir.mkdirs()
+      var dest = File(dir, fileName)
+      var counter = 1
+      val dot = fileName.lastIndexOf('.')
+      val base = if (dot > 0) fileName.substring(0, dot) else fileName
+      val ext = if (dot > 0) fileName.substring(dot) else ""
+      while (dest.exists()) {
+        dest = File(dir, "\$base-\$counter\$ext")
+        counter++
+      }
+      val part = File(dir, ".dropshrink-\${UUID.randomUUID().toString().replace("-", "")}.part")
+      try {
+        val copied = FileInputStream(src).use { input ->
+          FileOutputStream(part).use { out ->
+            val n = input.copyTo(out, 256 * 1024)
+            out.fd.sync()
+            n
+          }
+        }
+        if (copied <= 0L) {
+          throw IllegalStateException("legacy_empty_write")
+        }
+        if (!part.renameTo(dest)) {
+          throw IllegalStateException("legacy_rename_failed")
+        }
+        "ok"
+      } catch (e: Exception) {
+        part.delete()
+        throw e
+      }
+    }
+  }
+}
+EOF
+
+cat > "$KT_DIR/NotificationActionReceiver.kt" << EOF
+$PKG_LINE
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import java.io.File
+
+class NotificationActionReceiver : BroadcastReceiver() {
+  override fun onReceive(context: Context, intent: Intent) {
+    if (intent.action == CompressionService.ACTION_CANCEL_ALL) {
+      try {
+        File(context.cacheDir, "cancel_all.flag").writeText("1")
+      } catch (_: Exception) {
+      }
+    }
+  }
+}
+EOF
+
+cat > "$KT_DIR/CompressionService.kt" << EOF
+$PKG_LINE
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+
+class CompressionService : Service() {
+  companion object {
+    const val CHANNEL_PROGRESS = "dropshrink_progress"
+    const val CHANNEL_COMPLETE = "dropshrink_complete"
+    const val NOTIF_PROGRESS_ID = 7001
+    const val NOTIF_COMPLETE_ID = 7002
+    const val ACTION_CANCEL_ALL = "app.dropshrink.desktop.ACTION_CANCEL_ALL"
+  }
+
+  private var scheduler: ScheduledExecutorService? = null
+  private var wakeLock: PowerManager.WakeLock? = null
+  private var startedAtMs = 0L
+  private var sawActive = false
+  private var lastLang = "fa"
+  private var lastDone = 0
+  private var lastErrors = 0
+  private var lastCanceled = 0
+  private var lastTotal = 0
+  private var savedCount = 0
+  private var lastNotifKey = ""
+
+  override fun onBind(intent: Intent?): IBinder? = null
+
+  override fun onCreate() {
+    super.onCreate()
+    startedAtMs = System.currentTimeMillis()
+    lastLang = readPreferredLang()
+    createChannels()
+    acquireWakeLock()
+  }
+
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    if (intent?.action == ACTION_CANCEL_ALL) {
+      try {
+        File(cacheDir, "cancel_all.flag").writeText("1")
+      } catch (_: Exception) {
+      }
+    }
+    val initial = buildProgressNotification(
+      lang = readPreferredLang(),
+      fileName = null,
+      status = "queued",
+      mode = "compress",
+      percent = null,
+      done = lastDone,
+      total = lastTotal,
+      etaSecs = null
+    )
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      startForeground(NOTIF_PROGRESS_ID, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+    } else {
+      startForeground(NOTIF_PROGRESS_ID, initial)
+    }
+    startPolling()
+    return START_NOT_STICKY
+  }
+
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    // Deliberately do NOT stop here: compression continues seamlessly even
+    // after the user swipes DropShrink away from Recents.
+    super.onTaskRemoved(rootIntent)
+  }
+
+  override fun onDestroy() {
+    scheduler?.shutdownNow()
+    scheduler = null
+    releaseWakeLock()
+    super.onDestroy()
+  }
+
+  private fun acquireWakeLock() {
+    try {
+      val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+      if (wakeLock?.isHeld == true) return
+      wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DropShrink::Compression").apply {
+        setReferenceCounted(false)
+        acquire(2 * 60 * 60 * 1000L) // 2-hour safety ceiling
+      }
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun releaseWakeLock() {
+    try {
+      wakeLock?.let { if (it.isHeld) it.release() }
+    } catch (_: Exception) {
+    }
+    wakeLock = null
+  }
+
+  private fun createChannels() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+    val progressChannel = NotificationChannel(
+      CHANNEL_PROGRESS,
+      if (lastLang == "fa") "پیشرفت پردازش" else "Processing progress",
+      NotificationManager.IMPORTANCE_LOW
+    ).apply {
+      setShowBadge(false)
+      enableVibration(false)
+      setSound(null, null)
+    }
+    val completeChannel = NotificationChannel(
+      CHANNEL_COMPLETE,
+      if (lastLang == "fa") "اتمام پردازش" else "Processing complete",
+      NotificationManager.IMPORTANCE_DEFAULT
+    )
+    nm.createNotificationChannel(progressChannel)
+    nm.createNotificationChannel(completeChannel)
+  }
+
+  private fun startPolling() {
+    if (scheduler != null) return
+    scheduler = Executors.newSingleThreadScheduledExecutor().also { exec ->
+      exec.scheduleWithFixedDelay({
+        try {
+          tick()
+        } catch (_: Exception) {
+        }
+      }, 0L, 350L, TimeUnit.MILLISECONDS)
+    }
+  }
+
+  private fun readPreferredLang(): String {
+    return try {
+      val f = File(cacheDir, "android_prefs.json")
+      if (f.isFile) {
+        val obj = JSONObject(f.readText())
+        val l = obj.optString("lang", "")
+        if (l == "en" || l == "fa") l else lastLang
+      } else {
+        lastLang
+      }
+    } catch (_: Exception) {
+      lastLang
+    }
+  }
+
+  private fun processPendingSaves() {
+    val dir = File(cacheDir, "pending_saves")
+    if (!dir.isDirectory) return
+    val files = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".json") } ?: return
+    val resultsDir = File(cacheDir, "save_results").apply { mkdirs() }
+    for (reqFile in files) {
+      try {
+        val obj = JSONObject(reqFile.readText())
+        reqFile.delete()
+        val cachePath = obj.optString("cachePath", "")
+        val fileName = obj.optString("fileName", "output")
+        val treeUri = obj.optString("treeUri", "")
+        val res = SaveHelper.saveOutput(this, cachePath, fileName, treeUri)
+        if (res == "ok") {
+          savedCount++
+        }
+        val folderLabel = if (treeUri.startsWith("content://")) {
+          SaveHelper.formatTreeLabel(Uri.parse(treeUri))
+        } else {
+          "Download/DropShrink"
+        }
+        val outObj = JSONObject().apply {
+          put("ok", res == "ok")
+          put("error", res)
+          put("folder", folderLabel)
+          put("fileName", fileName)
+        }
+        val resultFile = File(resultsDir, reqFile.name)
+        val tmp = File(resultsDir, "\${reqFile.name}.tmp")
+        tmp.writeText(outObj.toString())
+        tmp.renameTo(resultFile)
+      } catch (_: Exception) {
+        reqFile.delete()
+      }
+    }
+  }
+
+  private fun tick() {
+    processPendingSaves()
+    val stateFile = File(cacheDir, "service_state.json")
+    val langPref = readPreferredLang()
+    lastLang = langPref
+
+    if (!stateFile.isFile) {
+      if (System.currentTimeMillis() - startedAtMs > 5000L && !sawActive) {
+        finishAndStop(false)
+      }
+      return
+    }
+
+    val obj = JSONObject(stateFile.readText())
+    val activeCount = obj.optInt("activeCount", 0)
+    val doneCount = obj.optInt("doneCount", 0)
+    val errorCount = obj.optInt("errorCount", 0)
+    val canceledCount = obj.optInt("canceledCount", 0)
+    val totalCount = obj.optInt("totalCount", 0)
+    val currentFile = if (obj.isNull("currentFile")) null else obj.optString("currentFile", "")
+    val currentStatus = if (obj.isNull("currentStatus")) "queued" else obj.optString("currentStatus", "queued")
+    val currentMode = if (obj.isNull("currentMode")) "compress" else obj.optString("currentMode", "compress")
+    val currentPercent = if (obj.isNull("currentPercent")) null else obj.optInt("currentPercent")
+    val currentEta = if (obj.isNull("currentEtaSecs")) null else obj.optLong("currentEtaSecs")
+    val stateLang = obj.optString("lang", langPref)
+    val lang = if (stateLang == "en" || stateLang == "fa") stateLang else langPref
+    lastLang = lang
+
+    lastDone = doneCount
+    lastErrors = errorCount
+    lastCanceled = canceledCount
+    lastTotal = totalCount
+
+    if (activeCount > 0) {
+      sawActive = true
+      val key = "\$lang|\$currentFile|\$currentStatus|\$currentMode|\$currentPercent|\$doneCount|\$totalCount|\$currentEta"
+      if (key != lastNotifKey) {
+        lastNotifKey = key
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.notify(
+          NOTIF_PROGRESS_ID,
+          buildProgressNotification(lang, currentFile, currentStatus, currentMode, currentPercent, doneCount, totalCount, currentEta)
+        )
+      }
+      return
+    }
+
+    // No active jobs left: flush any remaining pending saves, then stop cleanly.
+    val pendingDir = File(cacheDir, "pending_saves")
+    val hasPending = pendingDir.isDirectory && (pendingDir.listFiles()?.any { it.name.endsWith(".json") } == true)
+    if (!hasPending && (sawActive || System.currentTimeMillis() - startedAtMs > 4000L)) {
+      finishAndStop(sawActive && totalCount > 0)
+    }
+  }
+
+  private fun finishAndStop(showSummary: Boolean) {
+    releaseWakeLock()
+    if (showSummary) {
+      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+      nm?.notify(NOTIF_COMPLETE_ID, buildCompleteNotification(lastLang, lastDone, lastErrors, lastCanceled, lastTotal))
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+      stopForeground(STOP_FOREGROUND_REMOVE)
+    } else {
+      @Suppress("DEPRECATION")
+      stopForeground(true)
+    }
+    stopSelf()
+  }
+
+  private fun toFaDigits(input: String): String {
+    val fa = charArrayOf('۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹')
+    val sb = StringBuilder(input.length)
+    for (ch in input) {
+      if (ch in '0'..'9') sb.append(fa[ch - '0']) else sb.append(ch)
+    }
+    return sb.toString()
+  }
+
+  private fun fmtNum(n: Int, lang: String): String {
+    val s = n.toString()
+    return if (lang == "fa") toFaDigits(s) else s
+  }
+
+  private fun fmtEta(secs: Long, lang: String): String {
+    val clamped = secs.coerceAtLeast(0L)
+    val m = clamped / 60L
+    val s = clamped % 60L
+    val raw = String.format("%d:%02d", m, s)
+    return if (lang == "fa") toFaDigits(raw) else raw
+  }
+
+  private fun openAppIntent(): PendingIntent {
+    val launch = Intent(this, MainActivity::class.java).apply {
+      flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+    }
+    val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+    return PendingIntent.getActivity(this, 100, launch, piFlags)
+  }
+
+  private fun cancelIntent(): PendingIntent {
+    val cancel = Intent(this, NotificationActionReceiver::class.java).apply {
+      action = ACTION_CANCEL_ALL
+    }
+    val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+    return PendingIntent.getBroadcast(this, 101, cancel, piFlags)
+  }
+
+  private fun buildProgressNotification(
+    lang: String,
+    fileName: String?,
+    status: String,
+    mode: String,
+    percent: Int?,
+    done: Int,
+    total: Int,
+    etaSecs: Long?
+  ): Notification {
+    val isFa = lang == "fa"
+    val isConvert = mode == "convert"
+    val title = when (status) {
+      "importing" -> if (isFa) "در حال آماده‌سازی فایل…" else "Preparing file…"
+      "probing" -> if (isFa) "در حال بررسی فایل…" else "Inspecting file…"
+      "canceling" -> if (isFa) "در حال لغو…" else "Canceling…"
+      "queued" -> if (isFa) "در صف پردازش…" else "Queued…"
+      else -> if (isConvert) {
+        if (isFa) "در حال تبدیل فرمت" else "Converting file"
+      } else {
+        if (isFa) "در حال فشرده‌سازی" else "Compressing file"
+      }
+    }
+
+    val titleWithPct = if (percent != null && status == "processing") {
+      if (isFa) "\$title · \${fmtNum(percent, lang)}٪" else "\$title · \${percent}%"
+    } else {
+      title
+    }
+
+    val bodyParts = mutableListOf<String>()
+    if (!fileName.isNullOrBlank()) bodyParts.add(fileName)
+    if (etaSecs != null && status == "processing") {
+      bodyParts.add(if (isFa) "\${fmtEta(etaSecs, lang)} باقی‌مانده" else "\${fmtEta(etaSecs, lang)} left")
+    }
+    val bodyText = if (bodyParts.isEmpty()) {
+      if (isFa) "پردازش به‌صورت آفلاین ادامه دارد" else "Processing continues offline"
+    } else {
+      bodyParts.joinToString(" · ")
+    }
+
+    val subText = if (total > 0) {
+      if (isFa) "\${fmtNum(done, lang)} از \${fmtNum(total, lang)}" else "\$done / \$total"
+    } else null
+
+    val indeterminate = percent == null || status != "processing"
+    val cancelLabel = if (isFa) "لغو همه" else "Cancel all"
+
+    val builder = NotificationCompat.Builder(this, CHANNEL_PROGRESS)
+      .setSmallIcon(R.drawable.ic_stat_dropshrink)
+      .setColor(Color.parseColor("#3DF9CA"))
+      .setContentTitle(titleWithPct)
+      .setContentText(bodyText)
+      .setOnlyAlertOnce(true)
+      .setOngoing(true)
+      .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+      .setContentIntent(openAppIntent())
+      .setProgress(100, (percent ?: 0).coerceIn(0, 100), indeterminate)
+      .addAction(0, cancelLabel, cancelIntent())
+
+    if (subText != null) builder.setSubText(subText)
+    return builder.build()
+  }
+
+  private fun buildCompleteNotification(
+    lang: String,
+    done: Int,
+    errors: Int,
+    canceled: Int,
+    total: Int
+  ): Notification {
+    val isFa = lang == "fa"
+    val title = when {
+      errors > 0 && done == 0 -> if (isFa) "پردازش با خطا متوقف شد" else "Processing failed"
+      canceled > 0 && done == 0 -> if (isFa) "پردازش لغو شد" else "Processing canceled"
+      errors > 0 -> if (isFa) "پردازش کامل شد (با چند خطا)" else "Completed with errors"
+      else -> if (isFa) "پردازش کامل شد" else "Processing complete"
+    }
+    val details = mutableListOf<String>()
+    if (done > 0) {
+      details.add(if (isFa) "\${fmtNum(done, lang)} فایل موفق" else "\$done succeeded")
+    }
+    if (errors > 0) {
+      details.add(if (isFa) "\${fmtNum(errors, lang)} خطا" else "\$errors failed")
+    }
+    if (canceled > 0) {
+      details.add(if (isFa) "\${fmtNum(canceled, lang)} لغوشده" else "\$canceled canceled")
+    }
+    if (details.isEmpty()) {
+      details.add(if (isFa) "\${fmtNum(total, lang)} فایل بررسی شد" else "\$total processed")
+    }
+    if (savedCount > 0) {
+      details.add(if (isFa) "ذخیره شد در پوشه DropShrink" else "Saved to DropShrink folder")
+    }
+
+    return NotificationCompat.Builder(this, CHANNEL_COMPLETE)
+      .setSmallIcon(R.drawable.ic_stat_dropshrink)
+      .setColor(Color.parseColor("#3DF9CA"))
+      .setContentTitle(title)
+      .setContentText(details.joinToString(" · "))
+      .setAutoCancel(true)
+      .setContentIntent(openAppIntent())
+      .build()
+  }
+}
+EOF
 
 cat > "$MAIN_KT" << EOF
 $PKG_LINE
 
+import android.Manifest
 import android.app.UiModeManager
-import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
-import android.provider.DocumentsContract
-import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.system.Os
@@ -235,22 +969,23 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.URLDecoder
+import java.security.MessageDigest
+import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 class MainActivity : TauriActivity() {
   private var cachedWebView: WebView? = null
@@ -258,7 +993,21 @@ class MainActivity : TauriActivity() {
   private var mediaServer: ServerSocket? = null
   private var mediaServerPort = 0
   private val mediaServerToken = UUID.randomUUID().toString().replace("-", "")
-  private val allowedPreviewVideos = ConcurrentHashMap<String, String>()
+  private val mediaPool = Executors.newFixedThreadPool(4)
+  private val pendingIntentLock = Any()
+
+  // LRU-capped allowlist (max 16 preview media paths) preventing unbounded growth.
+  private val allowedPreviewMedia: MutableMap<String, String> = Collections.synchronizedMap(
+    object : LinkedHashMap<String, String>(16, 0.75f, true) {
+      override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
+        return size > 16
+      }
+    }
+  )
+
+  private val notificationPermission = registerForActivityResult(
+    ActivityResultContracts.RequestPermission()
+  ) { }
 
   private val folderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
     if (uri == null) return@registerForActivityResult
@@ -268,19 +1017,8 @@ class MainActivity : TauriActivity() {
     } catch (_: Exception) {
     }
     val uriStr = JSONObject.quote(uri.toString())
-    val label = JSONObject.quote(formatTreeLabel(uri))
+    val label = JSONObject.quote(SaveHelper.formatTreeLabel(uri))
     dispatchJs("window.dispatchEvent(new CustomEvent('dropshrink:android-folder-picked', { detail: { uri: \$uriStr, label: \$label } }));")
-  }
-
-  private fun formatTreeLabel(uri: Uri): String {
-    return try {
-      val docId = DocumentsContract.getTreeDocumentId(uri)
-      val decoded = URLDecoder.decode(docId, "UTF-8")
-      val idx = decoded.indexOf(':')
-      if (idx >= 0 && idx + 1 < decoded.length) decoded.substring(idx + 1) else decoded
-    } catch (_: Exception) {
-      uri.toString()
-    }
   }
 
   private fun dispatchJs(script: String) {
@@ -322,24 +1060,20 @@ class MainActivity : TauriActivity() {
           } catch (_: Exception) {
             break
           }
-          Thread { handleMediaClient(client) }.start()
+          try {
+            mediaPool.execute { handleMediaClient(client) }
+          } catch (_: Exception) {
+            try { client.close() } catch (_: Exception) {}
+          }
         }
       }.apply { isDaemon = true }.start()
       return mediaServerPort
     }
   }
 
-  private fun mimeForPath(path: String): String {
-    val ext = path.substringAfterLast('.', "").lowercase()
-    return when (ext) {
-      "mp4", "m4v" -> "video/mp4"
-      "webm" -> "video/webm"
-      "mkv" -> "video/x-matroska"
-      "mov" -> "video/quicktime"
-      "avi" -> "video/x-msvideo"
-      "3gp" -> "video/3gpp"
-      else -> "application/octet-stream"
-    }
+  private fun isAllowedPreviewPath(file: File): Boolean {
+    return SaveHelper.isInsideDir(file, File(cacheDir, "imports")) ||
+      SaveHelper.isInsideDir(file, File(cacheDir, "outputs"))
   }
 
   private fun handleMediaClient(socket: Socket) {
@@ -351,24 +1085,44 @@ class MainActivity : TauriActivity() {
         val parts = requestLine.split(" ")
         if (parts.size < 2) return
         val method = parts[0].uppercase()
+        if (method != "GET" && method != "HEAD") {
+          s.getOutputStream().write("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n".toByteArray())
+          return
+        }
         val rawTarget = parts[1].substringBefore('?')
         var rangeHeader: String? = null
-        while (true) {
+        var hostHeader: String? = null
+        var headerCount = 0
+        while (headerCount < 64) {
           val line = reader.readLine() ?: break
           if (line.isEmpty()) break
+          headerCount++
           if (line.startsWith("Range:", ignoreCase = true)) {
             rangeHeader = line.substringAfter(':').trim()
+          } else if (line.startsWith("Host:", ignoreCase = true)) {
+            hostHeader = line.substringAfter(':').trim().lowercase()
           }
         }
-        val prefix = "/media/\$mediaServerToken/"
-        if (!rawTarget.startsWith(prefix)) return
-        val id = rawTarget.removePrefix(prefix)
-        val filePath = allowedPreviewVideos[id] ?: return
+        val expectedHostA = "127.0.0.1:\$mediaServerPort"
+        val expectedHostB = "localhost:\$mediaServerPort"
+        if (hostHeader != expectedHostA && hostHeader != expectedHostB) return
+
+        val segs = rawTarget.split("/")
+        // Expected: ["", "media", "<token>", "<id>"]
+        if (segs.size != 4 || segs[1] != "media") return
+        val tokenOk = MessageDigest.isEqual(
+          segs[2].toByteArray(Charsets.UTF_8),
+          mediaServerToken.toByteArray(Charsets.UTF_8)
+        )
+        if (!tokenOk) return
+
+        val id = segs[3]
+        val filePath = allowedPreviewMedia[id] ?: return
         val file = File(filePath)
-        if (!file.isFile) return
+        if (!isAllowedPreviewPath(file)) return
         val total = file.length()
         if (total <= 0L) return
-        val mime = mimeForPath(filePath)
+        val mime = SaveHelper.mimeForFileName(file.name)
         var start = 0L
         var end = total - 1L
         var partial = false
@@ -399,6 +1153,7 @@ class MainActivity : TauriActivity() {
           .append("Accept-Ranges: bytes\r\n")
           .append("Content-Length: \$contentLength\r\n")
           .append("Cache-Control: no-store\r\n")
+          .append("X-Content-Type-Options: nosniff\r\n")
           .append("Connection: close\r\n")
         if (partial) {
           headers.append("Content-Range: bytes \$start-\$end/\$total\r\n")
@@ -429,16 +1184,14 @@ class MainActivity : TauriActivity() {
     Os.setenv("DROPSHRINK_NATIVE_LIB_DIR", applicationInfo.nativeLibraryDir, true)
     super.onCreate(savedInstanceState)
 
-    // Match system bars to the actual system theme on launch
     applySystemBars(isSystemDark())
 
-    // Route Android Back gesture/button to close open modals before exiting
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
       override fun handleOnBackPressed() {
         val wv = findWebView(window.decorView)
         if (wv != null) {
           wv.evaluateJavascript(
-            "(function(){var d=document.querySelector('[role=\"dialog\"]');if(d){window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));return 'handled';}return 'exit';})()"
+            "(function(){var d=document.querySelector('[role=\"dialog\"]');if(!d)return 'exit';window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));return 'handled';})()"
           ) { result ->
             if (result != "\"handled\"") {
               isEnabled = false
@@ -467,10 +1220,9 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
-    try {
-      mediaServer?.close()
-    } catch (_: Exception) {
-    }
+    try { mediaServer?.close() } catch (_: Exception) {}
+    try { mediaPool.shutdownNow() } catch (_: Exception) {}
+    allowedPreviewMedia.clear()
     super.onDestroy()
   }
 
@@ -510,52 +1262,14 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  private fun saveFileToTree(src: File, treeUriStr: String, fileName: String, mimeType: String): String {
-    val treeUri = Uri.parse(treeUriStr)
-    val docId = DocumentsContract.getTreeDocumentId(treeUri)
-    val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-    val createdUri = DocumentsContract.createDocument(contentResolver, parentDocUri, mimeType, fileName)
-      ?: return "error:saf_create_failed"
-    contentResolver.openOutputStream(createdUri)?.use { out ->
-      FileInputStream(src).use { input -> input.copyTo(out, 256 * 1024) }
-    } ?: return "error:saf_stream_failed"
-    return "ok"
-  }
-
-  private fun saveFileToDownloads(src: File, fileName: String, mimeType: String): String {
-    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      val values = ContentValues().apply {
-        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-        put(MediaStore.Downloads.MIME_TYPE, mimeType)
-        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/DropShrink")
-        put(MediaStore.Downloads.IS_PENDING, 1)
+  private fun maybeRequestNotificationPermission() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+      if (!granted) {
+        runOnUiThread {
+          try { notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS) } catch (_: Exception) {}
+        }
       }
-      val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-        ?: return "error:mediastore_insert_failed"
-      contentResolver.openOutputStream(uri)?.use { out ->
-        FileInputStream(src).use { input -> input.copyTo(out, 256 * 1024) }
-      } ?: return "error:mediastore_stream_failed"
-      values.clear()
-      values.put(MediaStore.Downloads.IS_PENDING, 0)
-      contentResolver.update(uri, values, null, null)
-      "ok"
-    } else {
-      @Suppress("DEPRECATION")
-      val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DropShrink")
-      if (!dir.exists()) dir.mkdirs()
-      var dest = File(dir, fileName)
-      var counter = 1
-      val dot = fileName.lastIndexOf('.')
-      val base = if (dot > 0) fileName.substring(0, dot) else fileName
-      val ext = if (dot > 0) fileName.substring(dot) else ""
-      while (dest.exists()) {
-        dest = File(dir, "\$base-\$counter\$ext")
-        counter++
-      }
-      FileInputStream(src).use { input ->
-        FileOutputStream(dest).use { out -> input.copyTo(out, 256 * 1024) }
-      }
-      "ok"
     }
   }
 
@@ -566,6 +1280,8 @@ class MainActivity : TauriActivity() {
       displayZoomControls = false
       textZoom = 100
       mediaPlaybackRequiresUserGesture = false
+      allowFileAccess = false
+      allowContentAccess = false
     }
     wv.overScrollMode = View.OVER_SCROLL_NEVER
     wv.isVerticalScrollBarEnabled = false
@@ -584,6 +1300,16 @@ class MainActivity : TauriActivity() {
           }
 
           @JavascriptInterface
+          fun startCompressionService() {
+            maybeRequestNotificationPermission()
+            try {
+              val svc = Intent(this@MainActivity, CompressionService::class.java)
+              ContextCompat.startForegroundService(this@MainActivity, svc)
+            } catch (_: Exception) {
+            }
+          }
+
+          @JavascriptInterface
           fun pickSaveFolder() {
             runOnUiThread {
               try {
@@ -596,24 +1322,13 @@ class MainActivity : TauriActivity() {
           }
 
           @JavascriptInterface
-          fun autoSaveFile(cachePath: String, fileName: String, mimeType: String, treeUri: String): String {
+          fun autoSaveFile(cachePath: String, fileName: String, @Suppress("UNUSED_PARAMETER") mimeType: String, treeUri: String): String {
             Thread {
-              val res = try {
-                val src = File(cachePath)
-                if (!src.exists()) {
-                  "error:file_not_found"
-                } else if (treeUri.startsWith("content://")) {
-                  saveFileToTree(src, treeUri, fileName, mimeType)
-                } else {
-                  saveFileToDownloads(src, fileName, mimeType)
-                }
-              } catch (e: Exception) {
-                "error:\${e.message ?: "save_failed"}"
-              }
+              val res = SaveHelper.saveOutput(this@MainActivity, cachePath, fileName, treeUri)
               val ok = res == "ok"
               val errJson = JSONObject.quote(res)
               val labelJson = JSONObject.quote(
-                if (treeUri.startsWith("content://")) formatTreeLabel(Uri.parse(treeUri)) else "Download/DropShrink"
+                if (treeUri.startsWith("content://")) SaveHelper.formatTreeLabel(Uri.parse(treeUri)) else "Download/DropShrink"
               )
               dispatchJs("window.dispatchEvent(new CustomEvent('dropshrink:android-save-result', { detail: { ok: \$ok, error: \$errJson, folder: \$labelJson } }));")
             }.start()
@@ -621,18 +1336,16 @@ class MainActivity : TauriActivity() {
           }
 
           @JavascriptInterface
-          fun saveToDownloads(cachePath: String, fileName: String, mimeType: String): String {
-            return autoSaveFile(cachePath, fileName, mimeType, "")
-          }
-
-          @JavascriptInterface
           fun registerPreviewVideo(filePath: String): String {
             return try {
               val f = File(filePath)
-              if (!f.isFile) return ""
+              if (!isAllowedPreviewPath(f)) return ""
+              val canonical = f.canonicalPath
               val port = ensureMediaServer()
-              val id = allowedPreviewVideos.entries.firstOrNull { it.value == filePath }?.key
-                ?: UUID.randomUUID().toString().replace("-", "").also { allowedPreviewVideos[it] = filePath }
+              val id = synchronized(allowedPreviewMedia) {
+                allowedPreviewMedia.entries.firstOrNull { it.value == canonical }?.key
+                  ?: UUID.randomUUID().toString().replace("-", "").also { allowedPreviewMedia[it] = canonical }
+              }
               "http://127.0.0.1:\$port/media/\$mediaServerToken/\$id"
             } catch (_: Exception) {
               ""
@@ -640,10 +1353,18 @@ class MainActivity : TauriActivity() {
           }
 
           @JavascriptInterface
+          fun clearPreviewVideos() {
+            allowedPreviewMedia.clear()
+          }
+
+          @JavascriptInterface
           fun installApk(apkPath: String): String {
             return try {
               val apkFile = File(apkPath)
-              if (!apkFile.exists()) return "error:apk_not_found"
+              val updatesRoot = File(cacheDir, "updates")
+              if (!SaveHelper.isInsideDir(apkFile, updatesRoot) || !apkFile.name.lowercase().endsWith(".apk")) {
+                return "error:unauthorized_apk"
+              }
               if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
                 val permIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
                   data = Uri.parse("package:\$packageName")
@@ -678,6 +1399,22 @@ class MainActivity : TauriActivity() {
       dispatchJs("window.dispatchEvent(new CustomEvent('dropshrink:android-theme'));")
       dispatchJs("window.dispatchEvent(new CustomEvent('dropshrink:android-intent'));")
     }
+  }
+
+  private fun isSafeIncomingUri(uri: Uri): Boolean {
+    val scheme = uri.scheme?.lowercase() ?: return false
+    if (scheme == "content") return true
+    if (scheme == "file") {
+      val path = uri.path ?: return false
+      return try {
+        val canonical = File(path).canonicalPath
+        val dataRoot = File(applicationInfo.dataDir).canonicalPath
+        !canonical.startsWith(dataRoot)
+      } catch (_: Exception) {
+        false
+      }
+    }
+    return false
   }
 
   private fun handleIncomingIntent(intent: Intent?) {
@@ -725,10 +1462,11 @@ class MainActivity : TauriActivity() {
       }
     }
 
-    if (uris.isEmpty()) return
+    val safeUris = uris.filter { isSafeIncomingUri(it) }.take(200)
+    if (safeUris.isEmpty()) return
 
     val entries = JSONArray()
-    for (uri in uris) {
+    for (uri in safeUris) {
       val obj = JSONObject()
       obj.put("uri", uri.toString())
       try {
@@ -736,7 +1474,7 @@ class MainActivity : TauriActivity() {
           if (cursor.moveToFirst()) {
             val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
-              obj.put("displayName", cursor.getString(nameIdx))
+              obj.put("displayName", SaveHelper.sanitizeFileName(cursor.getString(nameIdx), "media"))
             }
             val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
             if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
@@ -749,22 +1487,28 @@ class MainActivity : TauriActivity() {
       entries.put(obj)
     }
 
-    try {
-      val pendingFile = File(cacheDir, "pending_intents.json")
-      val existing = if (pendingFile.exists()) {
-        try {
-          JSONArray(pendingFile.readText())
-        } catch (_: Exception) {
+    synchronized(pendingIntentLock) {
+      try {
+        val pendingFile = File(cacheDir, "pending_intents.json")
+        val tmpFile = File(cacheDir, "pending_intents.json.tmp")
+        val existing = if (pendingFile.exists()) {
+          try {
+            JSONArray(pendingFile.readText())
+          } catch (_: Exception) {
+            JSONArray()
+          }
+        } else {
           JSONArray()
         }
-      } else {
-        JSONArray()
+        for (i in 0 until entries.length()) {
+          if (existing.length() < 200) {
+            existing.put(entries.getJSONObject(i))
+          }
+        }
+        tmpFile.writeText(existing.toString())
+        tmpFile.renameTo(pendingFile)
+      } catch (_: Exception) {
       }
-      for (i in 0 until entries.length()) {
-        existing.put(entries.getJSONObject(i))
-      }
-      pendingFile.writeText(existing.toString())
-    } catch (_: Exception) {
     }
 
     window.decorView.post {
@@ -777,4 +1521,4 @@ class MainActivity : TauriActivity() {
 }
 EOF
 
-echo "✓ Patched $MAIN_KT (native WebView lock, Back handler, and VIEW/SEND intent forwarding)"
+echo "✓ Generated SaveHelper.kt, NotificationActionReceiver.kt, CompressionService.kt, and hardened MainActivity.kt"

@@ -1,7 +1,7 @@
 [package]
 name = "dropshrink"
-version = "0.7.0"
-description = "Fast, offline drag-and-drop video & image compressor"
+version = "0.8.0"
+description = "Fast, offline drag-and-drop video, image & audio compressor and converter"
 authors = ["DropShrink Contributors"]
 license = "MIT"
 edition = "2021"
@@ -24,6 +24,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["process", "io-util", "sync", "macros", "rt", "time"] }
 uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 
 [dev-dependencies]

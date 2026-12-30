@@ -1,16 +1,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use tokio::sync::Notify;
 
 use crate::detect::FfmpegStatus;
-use crate::jobs::JobKind;
-use crate::jobs::JobStatus;
-use crate::jobs::JobUpdate;
-use crate::jobs::Preset;
+use crate::jobs::{Job, JobKind, JobMode, JobStatus, JobUpdate, Preset};
 use crate::settings::Settings;
+use crate::updater::VerifiedUpdate;
 
 /// Upper bound for parallel encodes, shared by the UI (1..=8 slider) and the
 /// backend clamp so both sides always agree.
@@ -23,7 +21,9 @@ pub struct JobSpec {
     pub input_path: String,
     pub file_name: String,
     pub kind: JobKind,
+    pub mode: JobMode,
     pub preset: Preset,
+    pub target_format: Option<String>,
     pub input_size: u64,
 }
 
@@ -66,6 +66,14 @@ pub struct JobControl {
     /// `true` if the user clicked Start while an Android `content://` import
     /// was still streaming; the import task will auto-start the worker once done.
     pub auto_start_after_import: bool,
+    pub output_path: Option<String>,
+    pub last_progress: Option<f32>,
+    pub last_eta_secs: Option<u64>,
+    pub last_fps: Option<f32>,
+    pub last_kbps: Option<u64>,
+    pub last_output_size: Option<u64>,
+    pub last_error: Option<String>,
+    pub last_warning: Option<String>,
 }
 
 impl JobControl {
@@ -80,6 +88,14 @@ impl JobControl {
             worker_done: false,
             started: false,
             auto_start_after_import: false,
+            output_path: None,
+            last_progress: None,
+            last_eta_secs: None,
+            last_fps: None,
+            last_kbps: None,
+            last_output_size: None,
+            last_error: None,
+            last_warning: None,
         }
     }
 
@@ -162,6 +178,18 @@ pub struct AppState {
     pub settings_path: Option<PathBuf>,
     /// Files received from the OS before the frontend drained them.
     pub pending_open: Mutex<Vec<String>>,
+    /// Latest verified GitHub Release metadata returned by `check_for_update`.
+    /// `download_and_install_update` refuses any asset not matching this entry.
+    pub verified_update: Mutex<Option<VerifiedUpdate>>,
+    /// Active preview extraction cancellation token (sequence id + notify).
+    pub preview_seq: AtomicU64,
+    pub preview_cancel: Mutex<Option<(u64, Arc<Notify>)>>,
+    /// Current UI language (`"fa"` or `"en"`), used for Android notifications.
+    pub ui_lang: Mutex<String>,
+    /// App cache directory (used on Android to persist ForegroundService state).
+    pub app_cache_dir: Mutex<Option<PathBuf>>,
+    /// Last throttled timestamp written to Android `service_state.json`.
+    pub last_service_write_ms: AtomicU64,
     /// Optional `(displayName, size)` metadata from Android `Intent`s keyed by URI.
     #[cfg(target_os = "android")]
     pub pending_intent_meta: Mutex<HashMap<String, IntentMeta>>,
@@ -181,6 +209,12 @@ impl AppState {
             jobs: Mutex::new(HashMap::new()),
             settings_path: None,
             pending_open: Mutex::new(Vec::new()),
+            verified_update: Mutex::new(None),
+            preview_seq: AtomicU64::new(0),
+            preview_cancel: Mutex::new(None),
+            ui_lang: Mutex::new("fa".to_string()),
+            app_cache_dir: Mutex::new(None),
+            last_service_write_ms: AtomicU64::new(0),
             #[cfg(target_os = "android")]
             pending_intent_meta: Mutex::new(HashMap::new()),
             #[cfg(target_os = "android")]
@@ -304,11 +338,66 @@ impl AppState {
         if let Some(status) = incoming {
             control.status = status;
         }
+        if let Some(p) = &update.output_path {
+            control.output_path = Some(p.clone());
+        }
+        if let Some(sz) = update.input_size {
+            control.spec.input_size = sz;
+        }
+        if let Some(p) = update.progress {
+            control.last_progress = p;
+        }
+        if let Some(e) = update.eta_secs {
+            control.last_eta_secs = e;
+        }
+        if let Some(f) = update.fps {
+            control.last_fps = f;
+        }
+        if let Some(k) = update.kbps {
+            control.last_kbps = k;
+        }
+        if let Some(sz) = update.output_size {
+            control.last_output_size = sz;
+        }
+        if let Some(err) = &update.error {
+            control.last_error = err.clone();
+        }
+        if let Some(w) = &update.warning {
+            control.last_warning = w.clone();
+        }
         update.generation = Some(generation);
         Some(update)
     }
 
-    /// Remove a fully finished job (terminal status **and** exited worker),
+    /// Snapshot every job currently in the registry (used when the frontend
+    /// reconnects after Android destroyed/recreated the WebView).
+    pub fn snapshot_jobs(&self) -> Vec<Job> {
+        let jobs = self.jobs.lock().unwrap();
+        jobs.values()
+            .map(|c| Job {
+                id: c.spec.id.clone(),
+                input_path: c.spec.input_path.clone(),
+                output_path: c.output_path.clone(),
+                file_name: c.spec.file_name.clone(),
+                kind: c.spec.kind,
+                mode: c.spec.mode,
+                preset: c.spec.preset,
+                target_format: c.spec.target_format.clone(),
+                input_size: c.spec.input_size,
+                status: c.status,
+                progress: c.last_progress,
+                eta_secs: c.last_eta_secs,
+                fps: c.last_fps,
+                kbps: c.last_kbps,
+                output_size: c.last_output_size,
+                error: c.last_error.clone(),
+                warning: c.last_warning.clone(),
+                generation: c.generation,
+            })
+            .collect()
+    }
+
+    pub fn remove_finished_job(&self, id: &str) -> Result<Option<JobSpec>, ()> {
     /// returning its spec. Refuses anything else so no worker task or child
     /// process is ever left unmanaged — a canceled job whose worker is still
     /// killing ffmpeg / cleaning up stays in the registry until it settles.
@@ -367,7 +456,9 @@ mod tests {
             input_path: format!("/tmp/{id}.mp4"),
             file_name: format!("{id}.mp4"),
             kind: JobKind::Video,
+            mode: JobMode::Compress,
             preset: Preset::Telegram,
+            target_format: None,
             input_size: 100,
         }
     }

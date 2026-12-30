@@ -6,6 +6,7 @@ import type {
   FfmpegStatus,
   InstallResult,
   Job,
+  JobMode,
   JobUpdate,
   Preset,
   UpdateInfo,
@@ -20,44 +21,44 @@ import type {
 export const api = {
   detectFfmpeg: () => invoke<FfmpegStatus>('detect_ffmpeg'),
 
-  /** Force a fresh FFmpeg/FFprobe + hardware-encoder detection pass. */
   redetectFfmpeg: () => invoke<FfmpegStatus>('redetect_ffmpeg'),
 
-  enqueueFiles: (paths: string[], preset: Preset) =>
-    invoke<Job[]>('enqueue_files', { paths, preset }),
+  enqueueFiles: (
+    paths: string[],
+    preset: Preset,
+    mode: JobMode = 'compress',
+    targetFormat: string | null = null,
+  ) =>
+    invoke<Job[]>('enqueue_files', {
+      paths,
+      preset,
+      mode,
+      targetFormat,
+    }),
 
-  /**
-   * Start the workers of freshly enqueued jobs. Must be called after the
-   * returned jobs of `enqueueFiles` were added to the store, so no job event
-   * can ever outrun the UI (the backend only starts what is registered).
-   */
   startJobs: (ids: string[]) => invoke<void>('start_jobs', { ids }),
 
-  /** Starts the byte copy of Android `content://` imports (no-op on desktop)
-   *  — call it only after the returned cards were added to the store. */
   beginImports: (ids: string[]) => invoke<void>('begin_imports', { ids }),
 
-  /** Update preset on all unstarted (ready/importing) jobs. */
+  getJobs: () => invoke<Job[]>('get_jobs'),
+
   setReadyPreset: (preset: Preset) => invoke<void>('set_ready_preset', { preset }),
 
-  /** True only in headless packaged smoke tests (`DROPSHRINK_SMOKE_AUTOSTART=1`). */
+  setReadyConfig: (preset: Preset, mode: JobMode, targetFormat: string | null) =>
+    invoke<void>('set_ready_config', { preset, mode, targetFormat }),
+
+  setUiLang: (lang: 'fa' | 'en') => invoke<void>('set_ui_lang', { lang }),
+
   shouldAutostart: () => invoke<boolean>('should_autostart'),
 
-  /** Files the OS handed to the app ("Open with") that are not queued yet. */
   takePendingOpen: () => invoke<string[]>('take_pending_open'),
 
   cancelJob: (id: string) => invoke<void>('cancel_job', { id }),
 
   retryJob: (id: string) => invoke<Job | null>('retry_job', { id }),
 
-  /**
-   * Remove a finished (done/error/canceled) job from the backend registry so
-   * its memory is freed as well — the frontend list and the Rust-side map
-   * stay in sync. Refused for jobs that are still queued/probing/processing.
-   */
   removeJob: (id: string) => invoke<void>('remove_job', { id }),
 
-  /** Remove every finished job from the backend registry. Returns the count. */
   clearFinishedJobs: () => invoke<number>('clear_finished_jobs'),
 
   getSettings: () => invoke<AppSettings>('get_settings'),
@@ -76,36 +77,31 @@ export const api = {
 
   revealPath: (path: string) => invoke<void>('reveal_path', { path }),
 
-  /** Save a compressed output file to a user-chosen content:// URI on Android. */
   saveOutputToUri: (sourcePath: string, destUri: string) =>
     invoke<void>('save_output_to_uri', { sourcePath, destUri }),
 
-  /** Copy a compressed output file to a user-chosen filesystem path on desktop. */
   saveOutputToPath: (sourcePath: string, destPath: string) =>
     invoke<void>('save_output_to_path', { sourcePath, destPath }),
 
-  /** Verify preview files exist/are readable and grant asset-protocol access. */
   preparePreview: (input: string, output: string | null) =>
     invoke<void>('prepare_preview', { input, output: output ?? null }),
 
-  /** Extract first/middle frames of a video (and its output) for diffing. */
   videoPreview: (input: string, output: string | null) =>
     invoke<VideoPreview>('video_preview', { input, output: output ?? null }),
+
+  cancelPreview: () => invoke<void>('cancel_preview'),
 }
 
-/** Subscribe to live job progress updates emitted by the Rust backend. */
 export function listenJobUpdate(
   handler: (update: JobUpdate) => void,
 ): Promise<() => void> {
   return listen<JobUpdate>('job-update', (event) => handler(event.payload))
 }
 
-/** Fires when the OS hands new files to the running app. */
 export function listenOpenFilesPending(handler: () => void): Promise<() => void> {
   return listen('open-files-pending', () => handler())
 }
 
-/** Subscribe to live download progress events from the in-app updater. */
 export function listenUpdateProgress(
   handler: (progress: UpdateProgress) => void,
 ): Promise<() => void> {
@@ -115,6 +111,7 @@ export function listenUpdateProgress(
 export interface AndroidBridge {
   getSystemTheme?: () => string
   setResolvedTheme?: (theme: string) => void
+  startCompressionService?: () => void
   pickSaveFolder?: () => void
   autoSaveFile?: (
     cachePath: string,
@@ -124,7 +121,16 @@ export interface AndroidBridge {
   ) => string
   saveToDownloads?: (cachePath: string, fileName: string, mimeType: string) => string
   registerPreviewVideo?: (filePath: string) => string
+  clearPreviewVideos?: () => void
   installApk?: (apkPath: string) => string
+}
+
+export function startAndroidServiceIfAvailable(): void {
+  try {
+    getAndroidBridge()?.startCompressionService?.()
+  } catch {
+    /* ignore outside Android */
+  }
 }
 
 export function formatOutputDirLabel(dir: string): string {
@@ -149,6 +155,10 @@ export function getAndroidBridge(): AndroidBridge | null {
   return b ?? null
 }
 
+export function isOfficialReleaseUrl(url: string): boolean {
+  return url.startsWith('https://github.com/SamRonin/dropshrink/releases/')
+}
+
 export function mimeTypeForFile(fileName: string): string {
   switch (fileExtension(fileName)) {
     case 'mp4':
@@ -162,6 +172,19 @@ export function mimeTypeForFile(fileName: string): string {
       return 'video/quicktime'
     case 'avi':
       return 'video/x-msvideo'
+    case 'wmv':
+      return 'video/x-ms-wmv'
+    case 'flv':
+      return 'video/x-flv'
+    case 'ts':
+      return 'video/mp2t'
+    case 'mpg':
+    case 'mpeg':
+      return 'video/mpeg'
+    case '3gp':
+      return 'video/3gpp'
+    case 'ogv':
+      return 'video/ogg'
     case 'jpg':
     case 'jpeg':
       return 'image/jpeg'
@@ -171,8 +194,40 @@ export function mimeTypeForFile(fileName: string): string {
       return 'image/webp'
     case 'gif':
       return 'image/gif'
+    case 'bmp':
+      return 'image/bmp'
+    case 'tif':
+    case 'tiff':
+      return 'image/tiff'
     case 'avif':
       return 'image/avif'
+    case 'heic':
+    case 'heif':
+      return 'image/heic'
+    case 'ico':
+      return 'image/x-icon'
+    case 'tga':
+      return 'image/x-tga'
+    case 'mp3':
+      return 'audio/mpeg'
+    case 'm4a':
+      return 'audio/mp4'
+    case 'aac':
+      return 'audio/aac'
+    case 'ogg':
+      return 'audio/ogg'
+    case 'opus':
+      return 'audio/opus'
+    case 'flac':
+      return 'audio/flac'
+    case 'wav':
+      return 'audio/wav'
+    case 'wma':
+      return 'audio/x-ms-wma'
+    case 'ac3':
+      return 'audio/ac3'
+    case 'aiff':
+      return 'audio/aiff'
     default:
       return 'application/octet-stream'
   }
@@ -191,6 +246,7 @@ export const VIDEO_EXTENSIONS = [
   'mpg',
   'mpeg',
   '3gp',
+  'ogv',
 ]
 
 export const IMAGE_EXTENSIONS = [
@@ -203,11 +259,43 @@ export const IMAGE_EXTENSIONS = [
   'tiff',
   'gif',
   'avif',
+  'heic',
+  'heif',
+  'ico',
+  'tga',
+  'ppm',
+]
+
+export const AUDIO_EXTENSIONS = [
+  'mp3',
+  'm4a',
+  'aac',
+  'ogg',
+  'opus',
+  'flac',
+  'wav',
+  'wma',
+  'ac3',
+  'aiff',
+]
+
+export const CONVERT_IMAGE_TARGETS = [
+  'jpg',
+  'png',
+  'webp',
+  'gif',
+  'bmp',
+  'tiff',
+  'avif',
+  'ico',
+  'tga',
+  'ppm',
 ]
 
 export const ALL_SUPPORTED_EXTENSIONS = [
   ...VIDEO_EXTENSIONS,
   ...IMAGE_EXTENSIONS,
+  ...AUDIO_EXTENSIONS,
 ]
 
 export function isMobilePlatform(): boolean {

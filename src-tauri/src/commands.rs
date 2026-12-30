@@ -8,28 +8,24 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::detect::{self, FfmpegStatus};
-use crate::jobs::{Job, JobKind, JobStatus, JobUpdate, Preset};
+use crate::jobs::{Job, JobKind, JobMode, JobStatus, JobUpdate, Preset};
+use crate::presets::{AUDIO_FORMATS, IMAGE_FORMATS, VIDEO_FORMATS};
 use crate::probe;
 use crate::runner;
 use crate::settings::{self, Settings};
 use crate::state::{AppState, JobControl, JobSpec, MAX_CONCURRENT_SLOTS};
-
-const VIDEO_EXTS: &[&str] = &[
-    "mp4", "mkv", "mov", "webm", "m4v", "avi", "wmv", "flv", "ts", "mpg", "mpeg", "3gp",
-];
-const IMAGE_EXTS: &[&str] = &[
-    "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "gif", "avif",
-];
 
 pub(crate) fn extension_kind(path: &str) -> Option<JobKind> {
     let ext = Path::new(path)
         .extension()?
         .to_string_lossy()
         .to_lowercase();
-    if VIDEO_EXTS.contains(&ext.as_str()) {
+    if VIDEO_FORMATS.contains(&ext.as_str()) {
         Some(JobKind::Video)
-    } else if IMAGE_EXTS.contains(&ext.as_str()) {
+    } else if IMAGE_FORMATS.contains(&ext.as_str()) || matches!(ext.as_str(), "heic" | "heif") {
         Some(JobKind::Image)
+    } else if AUDIO_FORMATS.contains(&ext.as_str()) {
+        Some(JobKind::Audio)
     } else {
         None
     }
@@ -42,7 +38,9 @@ fn job_from_spec(spec: &JobSpec, generation: u64, status: JobStatus) -> Job {
         output_path: None,
         file_name: spec.file_name.clone(),
         kind: spec.kind,
+        mode: spec.mode,
         preset: spec.preset,
+        target_format: spec.target_format.clone(),
         input_size: spec.input_size,
         status,
         progress: if status == JobStatus::Importing {
@@ -236,7 +234,7 @@ pub(crate) fn sniff_media_extension(header: &[u8]) -> Option<&'static str> {
     if header.len() >= 6 && (header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a")) {
         return Some("gif");
     }
-    // RIFF containers: WEBP or AVI
+    // RIFF containers: WEBP, AVI, or WAV
     if header.len() >= 12 && header.starts_with(b"RIFF") {
         if &header[8..12] == b"WEBP" {
             return Some("webp");
@@ -244,6 +242,43 @@ pub(crate) fn sniff_media_extension(header: &[u8]) -> Option<&'static str> {
         if &header[8..12] == b"AVI " {
             return Some("avi");
         }
+        if &header[8..12] == b"WAVE" {
+            return Some("wav");
+        }
+    }
+    // AIFF: FORM....AIFF
+    if header.len() >= 12 && header.starts_with(b"FORM") && &header[8..12] == b"AIFF" {
+        return Some("aiff");
+    }
+    // FLAC: fLaC
+    if header.len() >= 4 && header.starts_with(b"fLaC") {
+        return Some("flac");
+    }
+    // Ogg container: OggS (Opus / Vorbis / Theora)
+    if header.len() >= 4 && header.starts_with(b"OggS") {
+        let window = &header[..header.len().min(64)];
+        if window.windows(8).any(|w| w == b"OpusHead") {
+            return Some("opus");
+        }
+        if window.windows(6).any(|w| w == b"theora") {
+            return Some("ogv");
+        }
+        return Some("ogg");
+    }
+    // MP3: ID3 tag or MPEG audio frame sync
+    if header.len() >= 3 && header.starts_with(b"ID3") {
+        return Some("mp3");
+    }
+    if header.len() >= 2 && header[0] == 0xFF && (header[1] & 0xE0) == 0xE0 {
+        // Distinguish ADTS AAC (layer bits == 00) from MP3 (layer bits != 00)
+        if (header[1] & 0x06) == 0x00 {
+            return Some("aac");
+        }
+        return Some("mp3");
+    }
+    // AC3 syncword: 0x0B 0x77
+    if header.len() >= 2 && header[0] == 0x0B && header[1] == 0x77 {
+        return Some("ac3");
     }
     // TIFF: II*\0 (little-endian) or MM\0* (big-endian)
     if header.len() >= 4 && (header.starts_with(b"II*\0") || header.starts_with(b"MM\0*")) {
@@ -253,11 +288,17 @@ pub(crate) fn sniff_media_extension(header: &[u8]) -> Option<&'static str> {
     if header.len() >= 14 && header.starts_with(b"BM") && header[6..10] == [0, 0, 0, 0] {
         return Some("bmp");
     }
-    // ISO Base Media File Format (`ftyp` box at offset 4): MP4, MOV, 3GP, AVIF, M4V
+    // ISO Base Media File Format (`ftyp` box at offset 4): MP4, MOV, 3GP, AVIF, HEIC, M4A, M4V
     if header.len() >= 12 && &header[4..8] == b"ftyp" {
         let brand = &header[8..12];
         if brand == b"avif" || brand == b"avis" {
             return Some("avif");
+        }
+        if matches!(brand, b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1") {
+            return Some("heic");
+        }
+        if brand == b"M4A " || brand == b"M4B " {
+            return Some("m4a");
         }
         if brand == b"qt  " {
             return Some("mov");
@@ -312,39 +353,23 @@ pub(crate) fn derive_content_display_name(raw_uri: &str, sniffed_ext: Option<&st
         .rsplit(['/', ':'])
         .find(|seg| !seg.is_empty())
         .unwrap_or("media");
-    let sanitized: String = leaf
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>()
-        .trim_matches(['.', ' ', '_'])
-        .to_string();
-    let base = if sanitized.is_empty() {
-        "media".to_string()
-    } else {
-        sanitized
-    };
+    let base = crate::proc::sanitize_filename(leaf, "media", 120);
     if extension_kind(&base).is_some() {
         return base;
     }
     match sniffed_ext {
         Some(ext) => {
-            // If the leaf is purely numeric (e.g. `content://.../images/media/9876`),
-            // prefix with `image-` or `video-` so the queue card looks natural.
             if base.chars().all(|c| c.is_ascii_digit()) {
-                let prefix = if IMAGE_EXTS.contains(&ext) {
+                let prefix = if IMAGE_FORMATS.contains(&ext) {
                     "image"
+                } else if AUDIO_FORMATS.contains(&ext) {
+                    "audio"
                 } else {
                     "video"
                 };
-                format!("{prefix}-{base}.{ext}")
+                crate::proc::sanitize_filename(&format!("{prefix}-{base}.{ext}"), "media", 120)
             } else {
-                format!("{base}.{ext}")
+                crate::proc::sanitize_filename(&format!("{base}.{ext}"), "media", 120)
             }
         }
         None => base,
@@ -371,23 +396,43 @@ pub(crate) fn enqueue_named_core(
     state: &AppState,
     entries: &[(String, Option<String>)],
     preset: Preset,
+    mode: JobMode,
+    target_format: Option<&str>,
 ) -> Result<Vec<Job>, String> {
+    let normalized_target = target_format
+        .map(crate::presets::normalize_format)
+        .filter(|s| !s.is_empty());
+
     // Phase 1: validate everything up front (all-or-nothing).
     let mut specs: Vec<JobSpec> = Vec::with_capacity(entries.len());
     for (path, custom_name) in entries {
         let kind = validate_input(path)?;
-        let file_name = custom_name.clone().unwrap_or_else(|| {
+        if mode == JobMode::Convert {
+            if let Some(fmt) = normalized_target.as_deref() {
+                if !crate::presets::is_valid_conversion(kind, fmt) {
+                    return Err(format!("unsupported_conversion: {fmt}"));
+                }
+            }
+        }
+        let raw_name = custom_name.clone().unwrap_or_else(|| {
             Path::new(path)
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| path.clone())
         });
+        let file_name = crate::proc::sanitize_filename(&raw_name, "media", 160);
         specs.push(JobSpec {
             id: Uuid::new_v4().to_string(),
             input_path: path.clone(),
             file_name,
             kind,
+            mode,
             preset,
+            target_format: if mode == JobMode::Convert {
+                normalized_target.clone()
+            } else {
+                None
+            },
             input_size: std::fs::metadata(Path::new(path))
                 .map(|m| m.len())
                 .unwrap_or(0),
@@ -415,7 +460,7 @@ pub(crate) fn enqueue_core(
     preset: Preset,
 ) -> Result<Vec<Job>, String> {
     let entries: Vec<(String, Option<String>)> = paths.iter().map(|p| (p.clone(), None)).collect();
-    enqueue_named_core(state, &entries, preset)
+    enqueue_named_core(state, &entries, preset, JobMode::Compress, None)
 }
 
 #[cfg(target_os = "android")]
@@ -466,11 +511,19 @@ fn prepare_android_import(
         .unwrap_or(0);
 
     let display_name = match meta_name {
-        Some(name) if extension_kind(&name).is_some() => name,
-        Some(name) => match sniffed_ext {
-            Some(ext) => format!("{name}.{ext}"),
-            None => name,
-        },
+        Some(name) => {
+            let safe = crate::proc::sanitize_filename(&name, "media", 120);
+            if extension_kind(&safe).is_some() {
+                safe
+            } else {
+                match sniffed_ext {
+                    Some(ext) => {
+                        crate::proc::sanitize_filename(&format!("{safe}.{ext}"), "media", 120)
+                    }
+                    None => safe,
+                }
+            }
+        }
         None => derive_content_display_name(raw, sniffed_ext),
     };
 
@@ -487,7 +540,12 @@ fn prepare_android_import(
             }
         })
         .collect();
-    let dest_path = cache_dir.join(format!("{}-{ascii_safe}", Uuid::new_v4().simple()));
+    let dest_name = crate::proc::sanitize_filename(
+        &format!("{}-{ascii_safe}", Uuid::new_v4().simple()),
+        "import",
+        160,
+    );
+    let dest_path = cache_dir.join(dest_name);
 
     Ok(AndroidImportSpec {
         raw_uri: raw.to_string(),
@@ -531,49 +589,65 @@ fn spawn_android_import(app: AppHandle, spec: AndroidImportSpec, job_id: String,
                 .open(fp, read_opts)
                 .map_err(|e| format!("file_not_readable: {raw_uri} ({e})"))?;
 
-            let mut writer = std::io::BufWriter::with_capacity(
-                2 * 1024 * 1024,
-                std::fs::File::create(&dest_path)
-                    .map_err(|e| format!("file_not_readable: {raw_uri} ({e})"))?,
-            );
+            let part_path = dest_path.with_extension(format!("part-{}", Uuid::new_v4().simple()));
+            let out_file = std::fs::File::create(&part_path)
+                .map_err(|e| format!("file_not_readable: {raw_uri} ({e})"))?;
+            let mut writer = std::io::BufWriter::with_capacity(2 * 1024 * 1024, out_file);
 
-            // 2 MiB buffer dramatically cuts ContentResolver IPC round-trips
-            // for large videos/photos on Android.
             let mut buf = vec![0u8; 2 * 1024 * 1024];
             let mut copied: u64 = 0;
             let mut last_emit = Instant::now();
 
-            loop {
-                if cancel.load(Ordering::SeqCst) {
-                    let _ = std::fs::remove_file(&dest_path);
-                    return Err("error.canceled".to_string());
-                }
-                let n = reader
-                    .read(&mut buf)
-                    .map_err(|e| format!("file_not_readable: {raw_uri} ({e})"))?;
-                if n == 0 {
-                    break;
-                }
-                writer
-                    .write_all(&buf[..n])
-                    .map_err(|e| format!("file_not_readable: {raw_uri} ({e})"))?;
-                copied += n as u64;
+            let write_res: Result<u64, String> = (|| {
+                loop {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err("error.canceled".to_string());
+                    }
+                    let n = reader
+                        .read(&mut buf)
+                        .map_err(|e| format!("file_not_readable: {raw_uri} ({e})"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    writer
+                        .write_all(&buf[..n])
+                        .map_err(|e| format!("file_not_readable: {raw_uri} ({e})"))?;
+                    copied += n as u64;
 
-                if total_size > 0 && last_emit.elapsed() >= Duration::from_millis(150) {
-                    last_emit = Instant::now();
-                    let pct = ((copied as f64 / total_size as f64) * 99.0).clamp(0.0, 99.0) as f32;
-                    runner::apply_emit(
-                        &app_clone,
-                        &job_id_clone,
-                        generation,
-                        JobUpdate {
-                            progress: Some(Some(pct)),
-                            ..JobUpdate::new(&job_id_clone)
-                        },
-                    );
+                    if total_size > 0 && last_emit.elapsed() >= Duration::from_millis(150) {
+                        last_emit = Instant::now();
+                        let pct =
+                            ((copied as f64 / total_size as f64) * 99.0).clamp(0.0, 99.0) as f32;
+                        runner::apply_emit(
+                            &app_clone,
+                            &job_id_clone,
+                            generation,
+                            JobUpdate {
+                                progress: Some(Some(pct)),
+                                ..JobUpdate::new(&job_id_clone)
+                            },
+                        );
+                    }
                 }
+                // Always flush the buffered writer explicitly so disk-full / IO
+                // errors are never silently dropped on drop().
+                writer
+                    .flush()
+                    .map_err(|e| format!("file_not_readable: {raw_uri} ({e})"))?;
+                drop(writer);
+                if copied == 0 {
+                    return Err(format!("file_not_readable: {raw_uri} (empty file)"));
+                }
+                std::fs::rename(&part_path, &dest_path)
+                    .map_err(|e| format!("file_not_readable: {raw_uri} ({e})"))?;
+                Ok(copied)
+            })();
+
+            if write_res.is_err() {
+                let _ = std::fs::remove_file(&part_path);
+                let _ = std::fs::remove_file(&dest_path);
             }
-            Ok(copied)
+            write_res
         })
         .await
         .map_err(|e| format!("import_join_failed: {e}"))
@@ -658,7 +732,15 @@ pub async fn enqueue_files(
     state: State<'_, AppState>,
     paths: Vec<String>,
     preset: Preset,
+    mode: Option<JobMode>,
+    target_format: Option<String>,
 ) -> Result<Vec<Job>, String> {
+    let eff_mode = mode.unwrap_or(JobMode::Compress);
+    let norm_target = target_format
+        .as_deref()
+        .map(crate::presets::normalize_format)
+        .filter(|s| !s.is_empty());
+
     #[cfg(target_os = "android")]
     {
         let mut normal_entries: Vec<(String, Option<String>)> = Vec::new();
@@ -673,6 +755,13 @@ pub async fn enqueue_files(
                 })
                 .await
                 .map_err(|e| format!("import_join_failed: {e}"))??;
+                if eff_mode == JobMode::Convert {
+                    if let Some(fmt) = norm_target.as_deref() {
+                        if !crate::presets::is_valid_conversion(spec.kind, fmt) {
+                            return Err(format!("unsupported_conversion: {fmt}"));
+                        }
+                    }
+                }
                 android_imports.push(spec);
             } else {
                 normal_entries.push((p.clone(), None));
@@ -682,7 +771,13 @@ pub async fn enqueue_files(
         let mut created = if normal_entries.is_empty() {
             Vec::new()
         } else {
-            let jobs = enqueue_named_core(state.inner(), &normal_entries, preset)?;
+            let jobs = enqueue_named_core(
+                state.inner(),
+                &normal_entries,
+                preset,
+                eff_mode,
+                norm_target.as_deref(),
+            )?;
             let normal_paths: Vec<String> = normal_entries.iter().map(|(p, _)| p.clone()).collect();
             if let Err(err) = allow_asset_batch(&app, &normal_paths) {
                 let mut reg = state.jobs.lock().unwrap();
@@ -701,7 +796,13 @@ pub async fn enqueue_files(
                 input_path: spec.dest_path.to_string_lossy().to_string(),
                 file_name: spec.display_name.clone(),
                 kind: spec.kind,
+                mode: eff_mode,
                 preset,
+                target_format: if eff_mode == JobMode::Convert {
+                    norm_target.clone()
+                } else {
+                    None
+                },
                 input_size: spec.total_size,
             };
             let mut control = JobControl::new(job_spec.clone());
@@ -711,9 +812,6 @@ pub async fn enqueue_files(
                 reg.insert(id.clone(), control);
             }
             created.push(job_from_spec(&job_spec, 0, JobStatus::Importing));
-            // The copy only starts once the frontend registered the card and
-            // called `begin_imports` (same two-phase contract as `start_jobs`),
-            // so no progress/final event can outrun the UI.
             state.pending_imports.lock().unwrap().insert(id, spec);
         }
         return Ok(created);
@@ -727,7 +825,13 @@ pub async fn enqueue_files(
             let entries: Vec<(String, Option<String>)> =
                 paths.into_iter().map(|p| (p, None)).collect();
             let resolved_paths: Vec<String> = entries.iter().map(|(p, _)| p.clone()).collect();
-            let created = enqueue_named_core(st.inner(), &entries, preset)?;
+            let created = enqueue_named_core(
+                st.inner(),
+                &entries,
+                preset,
+                eff_mode,
+                norm_target.as_deref(),
+            )?;
 
             if let Err(err) = allow_asset_batch(&app_clone, &resolved_paths) {
                 let mut jobs = st.jobs.lock().unwrap();
@@ -743,6 +847,87 @@ pub async fn enqueue_files(
         let _ = state;
         Ok(created)
     }
+}
+
+/// Snapshot all registered jobs so a recreated Android WebView reconnects to
+/// the running/completed foreground queue immediately on launch.
+#[tauri::command]
+pub fn get_jobs(state: State<'_, AppState>) -> Vec<Job> {
+    state.snapshot_jobs()
+}
+
+/// Sync the active UI language (`"fa"` or `"en"`) to Rust + Android
+/// `CompressionService` so foreground notifications match the in-app language.
+#[tauri::command]
+pub fn set_ui_lang(app: AppHandle, state: State<'_, AppState>, lang: String) {
+    let normalized = if lang == "en" { "en" } else { "fa" };
+    *state.ui_lang.lock().unwrap() = normalized.to_string();
+    let settings = state.settings.lock().unwrap().clone();
+    if let Some(cache_dir) = state.app_cache_dir.lock().unwrap().clone() {
+        crate::android_sync::write_android_prefs(
+            &cache_dir,
+            normalized,
+            settings.auto_save,
+            settings.output_dir.as_deref(),
+        );
+    }
+    runner::sync_android_service(&app, true);
+}
+
+/// Lightweight Android watcher that polls `cancel_all.flag` written when the
+/// user taps "Cancel" on the foreground notification action button.
+#[cfg(target_os = "android")]
+pub fn start_android_cancel_watcher(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            let state = app.state::<AppState>();
+            let Some(cache_dir) = state.app_cache_dir.lock().unwrap().clone() else {
+                continue;
+            };
+            let flag = cache_dir.join(crate::android_sync::CANCEL_ALL_FLAG);
+            if !flag.exists() {
+                continue;
+            }
+            let _ = std::fs::remove_file(&flag);
+            let active_ids: Vec<String> = {
+                let jobs = state.jobs.lock().unwrap();
+                jobs.iter()
+                    .filter(|(_, c)| {
+                        matches!(
+                            c.status,
+                            JobStatus::Importing
+                                | JobStatus::Queued
+                                | JobStatus::Probing
+                                | JobStatus::Processing
+                        )
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            };
+            for id in active_ids {
+                state.pending_imports.lock().unwrap().remove(&id);
+                if let Some((kill, generation, next_status)) = cancel_core(state.inner(), &id) {
+                    let update = if next_status == JobStatus::Canceled {
+                        let mut u = runner::canceled_update(&id);
+                        u.generation = Some(generation);
+                        u
+                    } else {
+                        JobUpdate {
+                            status: Some(JobStatus::Canceling),
+                            generation: Some(generation),
+                            ..JobUpdate::new(&id)
+                        }
+                    };
+                    runner::emit(&app, update);
+                    if let Some(kill) = kill {
+                        kill.notify_one();
+                    }
+                }
+            }
+            runner::sync_android_service(&app, true);
+        }
+    });
 }
 
 /// Second phase of an Android `content://` import: the frontend calls this
@@ -830,10 +1015,9 @@ pub(crate) fn start_jobs_with_app<R: Runtime>(
                 ..JobUpdate::new(id)
             },
         );
-        // `spawn_job` claims `started` under the lock, so this stays
-        // idempotent even if a duplicate request or retry raced in between.
         runner::spawn_job(app.clone(), state, id);
     }
+    runner::sync_android_service(app, true);
     Ok(())
 }
 
@@ -854,14 +1038,42 @@ pub async fn start_jobs(
     start_jobs_with_app(&app, state.inner(), &ids)
 }
 
-/// Update the preset on all unstarted (`Ready` or `Importing`) jobs so
-/// picking a preset after adding files applies before clicking Start.
+/// Update the preset on all unstarted (`Ready` or `Importing`) jobs.
 #[tauri::command]
 pub fn set_ready_preset(state: State<'_, AppState>, preset: Preset) {
     let mut jobs = state.jobs.lock().unwrap();
     for control in jobs.values_mut() {
         if !control.started && matches!(control.status, JobStatus::Ready | JobStatus::Importing) {
             control.spec.preset = preset;
+        }
+    }
+}
+
+/// Update mode / target format on unstarted (`Ready` or `Importing`) jobs.
+#[tauri::command]
+pub fn set_ready_config(
+    state: State<'_, AppState>,
+    preset: Preset,
+    mode: JobMode,
+    target_format: Option<String>,
+) {
+    let norm = target_format
+        .as_deref()
+        .map(crate::presets::normalize_format)
+        .filter(|s| !s.is_empty());
+    let mut jobs = state.jobs.lock().unwrap();
+    for control in jobs.values_mut() {
+        if !control.started && matches!(control.status, JobStatus::Ready | JobStatus::Importing) {
+            control.spec.preset = preset;
+            control.spec.mode = mode;
+            control.spec.target_format = match (&mode, &norm) {
+                (JobMode::Convert, Some(fmt))
+                    if crate::presets::is_valid_conversion(control.spec.kind, fmt) =>
+                {
+                    Some(fmt.clone())
+                }
+                _ => None,
+            };
         }
     }
 }
@@ -939,6 +1151,7 @@ pub async fn cancel_job(
         }
     };
     runner::emit(&app, update);
+    runner::sync_android_service(&app, true);
     if let Some(kill) = kill {
         // Running: signal the probe/encode kill switch — the waiter owns the
         // child process, stops it immediately, waits for its exit, cleans up
@@ -1013,6 +1226,7 @@ pub async fn retry_job(
         },
     );
     runner::spawn_job(app.clone(), state.inner(), &id);
+    runner::sync_android_service(&app, true);
     Ok(Some(job))
 }
 
@@ -1062,6 +1276,15 @@ pub(crate) fn update_settings_core(state: &AppState, settings: Settings) -> Resu
     // Wake as many waiters as there is free capacity — notify_one() would only
     // wake a single waiter, leaving a raised limit unused.
     state.slots_capacity_changed();
+    if let Some(cache_dir) = state.app_cache_dir.lock().unwrap().clone() {
+        let lang = state.ui_lang.lock().unwrap().clone();
+        crate::android_sync::write_android_prefs(
+            &cache_dir,
+            &lang,
+            settings.auto_save,
+            settings.output_dir.as_deref(),
+        );
+    }
     Ok(())
 }
 
@@ -1083,30 +1306,79 @@ pub fn get_app_version() -> String {
 }
 
 #[tauri::command]
-pub async fn check_for_update() -> Result<Option<crate::updater::UpdateInfo>, String> {
-    crate::updater::check_for_update().await
+pub async fn check_for_update(
+    state: State<'_, AppState>,
+) -> Result<Option<crate::updater::UpdateInfo>, String> {
+    crate::updater::check_for_update(state.inner()).await
 }
 
 #[tauri::command]
 pub async fn download_and_install_update(
     app: AppHandle,
+    state: State<'_, AppState>,
     asset_url: String,
     asset_name: String,
 ) -> Result<crate::updater::InstallResult, String> {
-    crate::updater::download_and_install(&app, asset_url, asset_name).await
+    crate::updater::download_and_install(&app, state.inner(), asset_url, asset_name).await
+}
+
+/// Ensure `source_path` belongs to a known registered job output (or lives
+/// inside app cache outputs) before copying it out to a user-selected path.
+fn verify_save_source(state: &AppState, source_path: &str) -> Result<PathBuf, String> {
+    let canonical =
+        std::fs::canonicalize(Path::new(source_path)).map_err(|e| format!("file_not_readable: {e}"))?;
+    if !canonical.is_file() {
+        return Err("file_not_found: source is not a regular file".into());
+    }
+    let known = {
+        let jobs = state.jobs.lock().unwrap();
+        jobs.values().any(|c| {
+            c.output_path
+                .as_deref()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+                .is_some_and(|p| p == canonical)
+        })
+    };
+    if known {
+        return Ok(canonical);
+    }
+    if let Some(cache_dir) = state.app_cache_dir.lock().unwrap().clone() {
+        if let Ok(outputs_dir) = std::fs::canonicalize(cache_dir.join("outputs")) {
+            if canonical.starts_with(&outputs_dir) {
+                return Ok(canonical);
+            }
+        }
+    }
+    Err("file_permission_denied: source path is not a managed output".into())
 }
 
 #[tauri::command]
-pub async fn save_output_to_path(source_path: String, dest_path: String) -> Result<(), String> {
+pub async fn save_output_to_path(
+    state: State<'_, AppState>,
+    source_path: String,
+    dest_path: String,
+) -> Result<(), String> {
+    let src = verify_save_source(state.inner(), &source_path)?;
     tauri::async_runtime::spawn_blocking(move || {
         let dest = Path::new(&dest_path);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("save_failed: {dest_path} ({e})"))?;
+        let parent = dest
+            .parent()
+            .ok_or_else(|| format!("save_failed: invalid destination {dest_path}"))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("save_failed: {dest_path} ({e})"))?;
+        let tmp = parent.join(format!(
+            ".dropshrink-save-{}.part",
+            Uuid::new_v4().simple()
+        ));
+        if let Err(err) = std::fs::copy(&src, &tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("save_failed: {dest_path} ({err})"));
         }
-        std::fs::copy(&source_path, dest)
-            .map(|_| ())
-            .map_err(|e| format!("save_failed: {dest_path} ({e})"))
+        if let Err(err) = std::fs::rename(&tmp, dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("save_failed: {dest_path} ({err})"));
+        }
+        Ok(())
     })
     .await
     .map_err(|e| format!("save_failed: {e}"))?
@@ -1134,23 +1406,34 @@ pub async fn reveal_path(app: AppHandle, path: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn save_output_to_uri(
     app: AppHandle,
+    state: State<'_, AppState>,
     source_path: String,
     dest_uri: String,
 ) -> Result<(), String> {
+    use std::io::Write;
     use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
 
-    let mut src = std::fs::File::open(&source_path)
+    let src_path = verify_save_source(state.inner(), &source_path)?;
+    let mut src = std::fs::File::open(&src_path)
         .map_err(|e| format!("file_not_readable: {source_path} ({e})"))?;
     let mut opts = OpenOptions::new();
     opts.write(true).truncate(true);
     let fp: FilePath = dest_uri
         .parse()
         .map_err(|e| format!("save_failed: {dest_uri} ({e})"))?;
-    let mut dst = app
+    let dst = app
         .fs()
         .open(fp, opts)
         .map_err(|e| format!("save_failed: {dest_uri} ({e})"))?;
-    std::io::copy(&mut src, &mut dst).map_err(|e| format!("save_failed: {dest_uri} ({e})"))?;
+    let mut writer = std::io::BufWriter::with_capacity(256 * 1024, dst);
+    let copied = std::io::copy(&mut src, &mut writer)
+        .map_err(|e| format!("save_failed: {dest_uri} ({e})"))?;
+    writer
+        .flush()
+        .map_err(|e| format!("save_failed: {dest_uri} ({e})"))?;
+    if copied == 0 {
+        return Err(format!("save_failed: empty output written to {dest_uri}"));
+    }
     Ok(())
 }
 
@@ -1169,12 +1452,15 @@ pub fn take_pending_open(app: AppHandle, state: State<'_, AppState>) -> Vec<Stri
                 let _ = std::fs::remove_file(&pending_file);
                 if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
                     let mut meta_map = state.pending_intent_meta.lock().unwrap();
-                    for item in items {
+                    for item in items.into_iter().take(200) {
                         if let Some(uri) = item.get("uri").and_then(|v| v.as_str()) {
+                            if !uri.starts_with("content://") && !uri.starts_with("file://") {
+                                continue;
+                            }
                             let name = item
                                 .get("displayName")
                                 .and_then(|v| v.as_str())
-                                .map(String::from);
+                                .map(|n| crate::proc::sanitize_filename(n, "media", 120));
                             let size = item.get("size").and_then(|v| v.as_u64());
                             meta_map.insert(
                                 uri.to_string(),
@@ -1217,28 +1503,85 @@ fn fnv1a_hash(text: &str) -> u64 {
     hash
 }
 
-async fn extract_frame(ffmpeg: &str, input: &str, at_secs: f64, out: &Path) -> Result<(), String> {
-    let output = crate::proc::tokio_command(ffmpeg)
+async fn extract_frame(
+    ffmpeg: &str,
+    input: &str,
+    at_secs: f64,
+    out: &Path,
+    cancel: &Arc<Notify>,
+) -> Result<(), String> {
+    let tmp = out.with_extension(format!("part-{}.jpg", Uuid::new_v4().simple()));
+    let mut child = crate::proc::tokio_command(ffmpeg)
         .args(["-hide_banner", "-v", "error", "-nostdin", "-y"])
         .arg("-ss")
         .arg(format!("{at_secs:.3}"))
         .args(["-i", input, "-frames:v", "1", "-q:v", "3"])
-        .arg(out)
-        .output()
-        .await
+        .arg(&tmp)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .map_err(|e| format!("frame_spawn_failed: {e}"))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let last = stderr.lines().last().unwrap_or("unknown error").trim();
-        return Err(format!("frame_failed: {last}"));
+    let stderr = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        match stderr {
+            Some(r) => crate::proc::read_bounded(r, 64 * 1024).await,
+            None => Vec::new(),
+        }
+    });
+
+    let outcome = tokio::select! {
+        status = child.wait() => match status {
+            Ok(s) if s.success() => {
+                stderr_task.abort();
+                std::fs::rename(&tmp, out).map_err(|e| format!("frame_failed: {e}"))
+            }
+            Ok(_) => {
+                let err_bytes = tokio::time::timeout(std::time::Duration::from_secs(2), stderr_task)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                let text = String::from_utf8_lossy(&err_bytes);
+                let last = text.lines().last().unwrap_or("unknown error").trim();
+                Err(format!("frame_failed: {last}"))
+            }
+            Err(e) => {
+                stderr_task.abort();
+                Err(format!("frame_failed: {e}"))
+            }
+        },
+        _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(crate::proc::KILL_WAIT_TIMEOUT, child.wait()).await;
+            stderr_task.abort();
+            Err("frame_timeout".to_string())
+        }
+        _ = cancel.notified() => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(crate::proc::KILL_WAIT_TIMEOUT, child.wait()).await;
+            stderr_task.abort();
+            Err("preview_canceled".to_string())
+        }
+    };
+
+    if outcome.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    Ok(())
+    outcome
 }
 
-/// Pre-flight check for image (and general) Preview & Compare so missing or
-/// unreadable files are reported accurately instead of being misclassified as
-/// asset-protocol errors in the WebView.
+/// Cancel any currently running `video_preview` extraction promptly.
+#[tauri::command]
+pub fn cancel_preview(state: State<'_, AppState>) {
+    if let Some((_, notify)) = state.preview_cancel.lock().unwrap().take() {
+        notify.notify_waiters();
+    }
+}
+
+/// Pre-flight check for image/audio Preview & Compare.
 #[tauri::command]
 pub async fn prepare_preview(
     app: AppHandle,
@@ -1253,7 +1596,8 @@ pub async fn prepare_preview(
 }
 
 /// Extract the first and middle frames of a video (and of its compressed
-/// output when available) so the UI can diff them side by side.
+/// output when available) so the UI can diff them side by side. Protected with
+/// hard timeouts and prompt cancellation when the dialog closes.
 #[tauri::command]
 pub async fn video_preview(
     app: AppHandle,
@@ -1270,66 +1614,89 @@ pub async fn video_preview(
     let ffmpeg = status.ffmpeg_path.clone().unwrap_or_default();
     let ffprobe = status.ffprobe_path.clone().unwrap_or_default();
 
-    let media = probe::probe(&ffprobe, Path::new(&input))
+    // Cancel any previous preview extraction so rapid switching never piles up FFmpeg runs.
+    let seq = state.preview_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let cancel = Arc::new(Notify::new());
+    {
+        let mut slot = state.preview_cancel.lock().unwrap();
+        if let Some((_, prev)) = slot.replace((seq, Arc::clone(&cancel))) {
+            prev.notify_waiters();
+        }
+    }
+
+    let result: Result<VideoPreview, String> = async {
+        let media = probe::probe_with_timeout(
+            &ffprobe,
+            Path::new(&input),
+            std::time::Duration::from_secs(20),
+        )
         .await
         .map_err(|e| format!("probe_failed: {e}"))?;
-    let duration = media.duration_secs.unwrap_or(0.0).max(0.0);
+        let duration = media.duration_secs.unwrap_or(0.0).max(0.0);
 
-    let cache_dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| format!("cache_dir_failed: {e}"))?
-        .join("previews");
-    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("cache_dir_failed: {e}"))?;
+        let cache_dir = app
+            .path()
+            .app_cache_dir()
+            .map_err(|e| format!("cache_dir_failed: {e}"))?
+            .join("previews");
+        std::fs::create_dir_all(&cache_dir).map_err(|e| format!("cache_dir_failed: {e}"))?;
 
-    // Deterministic names: re-opening the same file overwrites its previews.
-    let key = fnv1a_hash(&input).to_string();
-    let input_first = cache_dir.join(format!("{key}-in-first.jpg"));
-    let input_middle = cache_dir.join(format!("{key}-in-mid.jpg"));
+        let key = fnv1a_hash(&input).to_string();
+        let input_first = cache_dir.join(format!("{key}-in-first.jpg"));
+        let input_middle = cache_dir.join(format!("{key}-in-mid.jpg"));
 
-    extract_frame(&ffmpeg, &input, 0.0, &input_first).await?;
-    let middle_at = if duration > 0.1 { duration / 2.0 } else { 0.0 };
-    extract_frame(&ffmpeg, &input, middle_at, &input_middle).await?;
-    allow_asset_file(&app, &input_first)?;
-    allow_asset_file(&app, &input_middle)?;
+        extract_frame(&ffmpeg, &input, 0.0, &input_first, &cancel).await?;
+        let middle_at = if duration > 0.1 { duration / 2.0 } else { 0.0 };
+        extract_frame(&ffmpeg, &input, middle_at, &input_middle, &cancel).await?;
+        allow_asset_file(&app, &input_first)?;
+        allow_asset_file(&app, &input_middle)?;
 
-    // Same frames from the compressed output, when it exists on disk.
-    let output_path = output.map(PathBuf::from).filter(|p| p.is_file());
-    let (output_first, output_middle) = match &output_path {
-        Some(out) => {
-            allow_asset_file(&app, out)?;
-            let out_first = cache_dir.join(format!("{key}-out-first.jpg"));
-            let out_middle = cache_dir.join(format!("{key}-out-mid.jpg"));
-            let out_str = out.to_string_lossy().to_string();
-            match extract_frame(&ffmpeg, &out_str, 0.0, &out_first).await {
-                Ok(()) => {
-                    allow_asset_file(&app, &out_first)?;
-                    let mid = extract_frame(&ffmpeg, &out_str, middle_at, &out_middle).await;
-                    let first = Some(out_first.to_string_lossy().to_string());
-                    let middle = match mid {
-                        Ok(()) => {
-                            allow_asset_file(&app, &out_middle)?;
-                            Some(out_middle.to_string_lossy().to_string())
-                        }
-                        Err(_) => None,
-                    };
-                    (first, middle)
+        let output_path = output.map(PathBuf::from).filter(|p| p.is_file());
+        let (output_first, output_middle) = match &output_path {
+            Some(out) => {
+                allow_asset_file(&app, out)?;
+                let out_first = cache_dir.join(format!("{key}-out-first.jpg"));
+                let out_middle = cache_dir.join(format!("{key}-out-mid.jpg"));
+                let out_str = out.to_string_lossy().to_string();
+                match extract_frame(&ffmpeg, &out_str, 0.0, &out_first, &cancel).await {
+                    Ok(()) => {
+                        allow_asset_file(&app, &out_first)?;
+                        let mid =
+                            extract_frame(&ffmpeg, &out_str, middle_at, &out_middle, &cancel).await;
+                        let first = Some(out_first.to_string_lossy().to_string());
+                        let middle = match mid {
+                            Ok(()) => {
+                                allow_asset_file(&app, &out_middle)?;
+                                Some(out_middle.to_string_lossy().to_string())
+                            }
+                            Err(_) => None,
+                        };
+                        (first, middle)
+                    }
+                    Err(_) => (None, None),
                 }
-                Err(_) => (None, None),
             }
-        }
-        None => (None, None),
-    };
+            None => (None, None),
+        };
 
-    Ok(VideoPreview {
-        input_first: input_first.to_string_lossy().to_string(),
-        input_middle: input_middle.to_string_lossy().to_string(),
-        output_first,
-        output_middle,
-        duration_secs: media.duration_secs,
-        width: media.width,
-        height: media.height,
-    })
+        Ok(VideoPreview {
+            input_first: input_first.to_string_lossy().to_string(),
+            input_middle: input_middle.to_string_lossy().to_string(),
+            output_first,
+            output_middle,
+            duration_secs: media.duration_secs,
+            width: media.width,
+            height: media.height,
+        })
+    }
+    .await;
+
+    let mut slot = state.preview_cancel.lock().unwrap();
+    if slot.as_ref().is_some_and(|(id, _)| *id == seq) {
+        *slot = None;
+    }
+
+    result
 }
 
 #[cfg(test)]
@@ -1670,7 +2037,9 @@ mod tests {
                 input_path: format!("/tmp/{id}.mp4"),
                 file_name: format!("{id}.mp4"),
                 kind: JobKind::Video,
+                mode: JobMode::Compress,
                 preset: Preset::Telegram,
+                target_format: None,
                 input_size: 100,
             };
             state
@@ -1895,10 +2264,24 @@ mod tests {
                 Some("VID_20261218.mp4".to_string()),
             )],
             Preset::Telegram,
+            JobMode::Compress,
+            None,
         )
         .expect("named import must enqueue");
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].file_name, "VID_20261218.mp4");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extension_kind_and_sniff_support_audio_formats() {
+        for ext in ["mp3", "m4a", "aac", "ogg", "opus", "flac", "wav", "wma", "ac3", "aiff"] {
+            assert!(matches!(extension_kind(&format!("/a/b.{ext}")), Some(JobKind::Audio)), "ext={ext}");
+        }
+        assert_eq!(sniff_media_extension(b"fLaC\x00\x00\x00\x22"), Some("flac"));
+        assert_eq!(sniff_media_extension(b"ID3\x04\x00\x00"), Some("mp3"));
+        assert_eq!(sniff_media_extension(b"RIFF\x24\x00\x00\x00WAVEfmt "), Some("wav"));
+        assert_eq!(sniff_media_extension(b"OggS\x00\x02\x00\x00\x00\x00OpusHead"), Some("opus"));
+        assert_eq!(sniff_media_extension(b"FORM\x00\x00\x00\x00AIFF"), Some("aiff"));
     }
 }

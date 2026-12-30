@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo-full.svg" alt="DropShrink" width="240" />
+  <img src="assets/logo-readme.png" alt="DropShrink" width="260" />
 </p>
 
 <p align="center">
@@ -71,15 +71,18 @@ Drop a large file into the window, pick a preset (e.g. "Telegram"), and collect 
 ## 🚀 Features
 
 - 🖱️ Batch drag-and-drop + file picker
-- 🎞️ Three video presets and three image presets
+- 🔄 **Compress & convert formats** for video, image, and **audio** (including video → GIF and audio extraction)
+- 🎞️ 6 ready-made presets: Telegram, Web, Balanced, High quality, Extreme shrink, and Lossless
+- 🎚️ Custom quality slider, target size (MB), resize dimensions, plus selectable video (`H.264`/`H.265`/`VP9`/`VP8`/`AV1`/`MPEG-4`) and audio (`AAC`/`MP3`/`Opus`/`Vorbis`/`FLAC`) codecs
 - 📊 Live progress bar parsed from FFmpeg's `-progress` output: percent, ETA, fps and bitrate
-- ⏯️ Per-file cancel, retry and "reveal in folder"
+- 🔔 Live localized Android notifications + uninterrupted background & swiped-away continuity with native auto-save
+- 🔁 Hardened in-app updater with mandatory **SHA-256** verification, version/arch validation, and official release pinning
+- ⏯️ Per-file cancel, retry, and "reveal in folder" / default `DropShrink` auto-save folder
 - ⚙️ Controlled parallelism (1–8 concurrent jobs)
-- 🧾 Output named `ds-<original-file>` next to the source file or in a folder of your choice
 - 🔒 Metadata stripping (EXIF/GPS)
 - ⚡ Hardware acceleration — GPU encoders detected automatically (NVIDIA NVENC, Intel QSV, VAAPI, VideoToolbox) with automatic CPU fallback on failure
-- 🔍 Preview & compare — before/after slider or side-by-side diff for images and videos, including synchronized dual video playback
-- 🛡 Size guard — if the output ends up larger than the input, it is removed and the user is clearly warned
+- 🔍 Preview & compare — before/after slider or side-by-side diff for images and videos, synchronized dual video playback, and A/B audio comparison
+- 🛡 Size guard — in Compress mode (except Lossless & Convert), oversized outputs are removed and the user is warned
 - 🌐 Persian & English with full RTL/LTR support
 - ⌨️ Keyboard shortcuts for common actions
 

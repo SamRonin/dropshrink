@@ -2,11 +2,9 @@ import { useEffect, useRef } from 'react'
 
 import {
   api,
-  getAndroidBridge,
-  isMobilePlatform,
   listenJobUpdate,
   listenOpenFilesPending,
-  mimeTypeForFile,
+  startAndroidServiceIfAvailable,
 } from '../lib/tauri'
 import { translateBackendError } from '../lib/jobActions'
 import { formatNumber } from '../lib/format'
@@ -15,23 +13,23 @@ import { useI18n } from '../i18n'
 
 /**
  * Single bridge between the Tauri backend and the zustand store.
- * On mount: load persisted settings, detect FFmpeg, then keep the queue
- * in sync via `job-update` events. All handlers are stable — listeners
- * are registered exactly once and never resubscribe on re-render.
+ * On mount: reconnect to any live background jobs (`getJobs`), load persisted
+ * settings, detect FFmpeg, sync UI language, and listen for `job-update` events.
+ * Android auto-save runs natively inside Rust + CompressionService so it keeps
+ * working even when the Activity/WebView is destroyed or swiped away.
  */
 export function useTauriEvents(): void {
-  const { t } = useI18n()
-
-  // Keep a stable translator reference so the effect below can stay dep-free.
+  const { t, lang } = useI18n()
   const tRef = useRef(t)
+  const langRef = useRef(lang)
+
   useEffect(() => {
     tRef.current = t
-  }, [t])
+    langRef.current = lang
+  }, [t, lang])
 
   useEffect(() => {
     let active = true
-    // Store actions are created once inside `create()` — grabbing them via
-    // getState() keeps this effect dependency-free and the subscription stable.
     const {
       setSettings,
       setFfmpeg,
@@ -39,9 +37,21 @@ export function useTauriEvents(): void {
       setDefaultOutputDir,
       setUpdateInfo,
       setUpdateModalOpen,
+      replaceJobs,
       applyUpdate,
       toast,
     } = useAppStore.getState()
+
+    // Sync active language to Rust/Android notifications right away.
+    void api.setUiLang(langRef.current).catch(() => undefined)
+
+    // Reconnect to any active/completed jobs surviving in the background service.
+    api
+      .getJobs()
+      .then((existing) => {
+        if (active && existing.length > 0) replaceJobs(existing)
+      })
+      .catch(() => undefined)
 
     api
       .getAppVersion()
@@ -66,8 +76,6 @@ export function useTauriEvents(): void {
         console.error('[dropshrink] get_settings failed:', err)
       })
 
-    // Silently check GitHub Releases for a newer version on startup.
-    // Offline/network failures are ignored because DropShrink is offline-first.
     const updateTimer = window.setTimeout(() => {
       if (!active) return
       api
@@ -91,8 +99,6 @@ export function useTauriEvents(): void {
         if (active) toast('error', tRef.current('ffmpeg.missing.toast'))
       })
 
-    // Files passed by the OS ("Open with") are queued with the current preset,
-    // exactly like files dropped onto the window.
     const drainOpenFiles = () => {
       api
         .takePendingOpen()
@@ -100,23 +106,33 @@ export function useTauriEvents(): void {
           if (!active || paths.length === 0) return
           const store = useAppStore.getState()
           return api
-            .enqueueFiles(paths, store.preset)
+            .enqueueFiles(
+              paths,
+              store.preset,
+              store.mode,
+              store.mode === 'convert' ? store.targetFormat : null,
+            )
             .then((newJobs) => {
-              return api.shouldAutostart().catch(() => false).then((autostart) => {
-                store.addJobs(newJobs)
-                void api.beginImports(
-                  newJobs.filter((job) => job.status === 'importing').map((job) => job.id),
-                )
-                if (autostart) {
-                  return api.startJobs(newJobs.map((job) => job.id))
-                }
-                store.toast(
-                  'success',
-                  tRef.current('toast.enqueued', {
-                    count: formatNumber(newJobs.length, store.lang),
-                  }),
-                )
-              })
+              return api
+                .shouldAutostart()
+                .catch(() => false)
+                .then((autostart) => {
+                  if (!active) return
+                  store.addJobs(newJobs)
+                  void api.beginImports(
+                    newJobs.filter((job) => job.status === 'importing').map((job) => job.id),
+                  )
+                  if (autostart) {
+                    startAndroidServiceIfAvailable()
+                    return api.startJobs(newJobs.map((job) => job.id))
+                  }
+                  store.toast(
+                    'success',
+                    tRef.current('toast.enqueued', {
+                      count: formatNumber(newJobs.length, store.lang),
+                    }),
+                  )
+                })
             })
             .catch((err: unknown) => {
               const message = String(err)
@@ -134,27 +150,6 @@ export function useTauriEvents(): void {
 
     const unlistenPromise = listenJobUpdate((update) => {
       applyUpdate(update)
-      if (
-        isMobilePlatform() &&
-        update.status === 'done' &&
-        update.outputSize != null
-      ) {
-        const store = useAppStore.getState()
-        if (store.settings?.autoSave !== false) {
-          const job = store.jobs.find((j) => j.id === update.id)
-          const outputPath = update.outputPath ?? job?.outputPath
-          if (outputPath) {
-            const fileName = outputPath.split(/[\\/]/).pop() ?? `ds-${job?.fileName ?? 'output'}`
-            const treeUri = store.settings?.outputDir ?? ''
-            const bridge = getAndroidBridge()
-            if (bridge?.autoSaveFile) {
-              bridge.autoSaveFile(outputPath, fileName, mimeTypeForFile(fileName), treeUri)
-            } else if (bridge?.saveToDownloads) {
-              bridge.saveToDownloads(outputPath, fileName, mimeTypeForFile(fileName))
-            }
-          }
-        }
-      }
     })
 
     const onAndroidSaveResult = (event: Event) => {
@@ -171,7 +166,6 @@ export function useTauriEvents(): void {
     const unlistenOpenPromise = listenOpenFilesPending(drainOpenFiles)
     const onAndroidIntent = () => drainOpenFiles()
     window.addEventListener('dropshrink:android-intent', onAndroidIntent)
-    // Pick up files that arrived before this listener was registered.
     drainOpenFiles()
 
     return () => {

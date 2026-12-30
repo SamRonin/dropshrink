@@ -10,7 +10,24 @@ use uuid::Uuid;
 #[serde(rename_all = "lowercase")]
 pub enum WebCodec {
     H264,
+    H265,
     Vp9,
+    Vp8,
+    Av1,
+    Mpeg4,
+}
+
+/// Preferred audio codec for audio compression / extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioCodec {
+    #[default]
+    Auto,
+    Aac,
+    Mp3,
+    Opus,
+    Vorbis,
+    Flac,
 }
 
 /// Colour theme. `System` follows the operating system's light/dark setting.
@@ -43,6 +60,7 @@ pub enum QualityMode {
 pub struct Settings {
     pub max_concurrent: u32,
     pub web_codec: WebCodec,
+    pub audio_codec: AudioCodec,
     /// Automatically save compressed output into the DropShrink folder
     /// (or `output_dir` when set). When `false`, output stays in cache until
     /// the user manually clicks Save.
@@ -84,6 +102,7 @@ impl Default for Settings {
         Self {
             max_concurrent: default_concurrent,
             web_codec: WebCodec::H264,
+            audio_codec: AudioCodec::Auto,
             auto_save: true,
             output_dir: None,
             strip_metadata: true,
@@ -122,6 +141,12 @@ impl Settings {
             let clamped = v.clamp(16, 8192);
             clamped - (clamped % 2)
         });
+        self.output_dir = self
+            .output_dir
+            .filter(|d| !d.contains('\0') && !d.trim().is_empty());
+        self.custom_ffmpeg_dir = self
+            .custom_ffmpeg_dir
+            .filter(|d| !d.contains('\0') && !d.trim().is_empty());
         self
     }
 }
@@ -364,6 +389,7 @@ mod tests {
         for key in [
             "maxConcurrent",
             "webCodec",
+            "audioCodec",
             "autoSave",
             "outputDir",
             "stripMetadata",
@@ -416,9 +442,13 @@ mod tests {
 
     #[test]
     fn serde_rejects_unknown_enum_values() {
-        assert!(serde_json::from_str::<Settings>(r#"{"webCodec": "av1"}"#).is_err());
+        assert!(serde_json::from_str::<Settings>(r#"{"webCodec": "unknown_codec"}"#).is_err());
+        assert!(serde_json::from_str::<Settings>(r#"{"audioCodec": "unknown_audio"}"#).is_err());
         assert!(serde_json::from_str::<Settings>(r#"{"theme": "blue"}"#).is_err());
         assert!(serde_json::from_str::<WebCodec>(r#""vp9""#).is_ok());
+        assert!(serde_json::from_str::<WebCodec>(r#""av1""#).is_ok());
+        assert!(serde_json::from_str::<WebCodec>(r#""h265""#).is_ok());
+        assert!(serde_json::from_str::<AudioCodec>(r#""opus""#).is_ok());
         assert!(serde_json::from_str::<ThemeMode>(r#""system""#).is_ok());
     }
 

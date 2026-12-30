@@ -32,9 +32,11 @@ vi.mock('../lib/tauri', () => ({
     retryJob: vi.fn().mockResolvedValue(null),
     removeJob: vi.fn().mockResolvedValue(undefined),
     revealPath: vi.fn().mockResolvedValue(undefined),
+    setUiLang: vi.fn().mockResolvedValue(undefined),
   },
   fileExtension: (path: string) => path.split('.').pop() ?? '',
   isMobilePlatform: () => false,
+  startAndroidServiceIfAvailable: vi.fn(),
 }))
 
 import { api } from '../lib/tauri'
@@ -46,7 +48,9 @@ function job(overrides: Partial<Job> = {}): Job {
     outputPath: null,
     fileName: 'clip.mp4',
     kind: 'video',
+    mode: 'compress',
     preset: 'telegram',
+    targetFormat: null,
     inputSize: 1000,
     status: 'queued',
     progress: null,
