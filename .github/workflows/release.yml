@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       only_target:
-        description: 'Build only a single target triple (leave empty for all)'
+        description: 'Build only a single target triple, or "macos" for both macOS targets (leave empty for all)'
         required: false
         type: string
         default: ''
@@ -73,16 +73,35 @@ jobs:
     outputs:
       matrix: ${{ steps.set.outputs.matrix }}
       has_desktop: ${{ steps.set.outputs.has_desktop }}
+      has_macos: ${{ steps.set.outputs.has_macos }}
+      build_macos_arm64: ${{ steps.set.outputs.build_macos_arm64 }}
+      build_macos_x64: ${{ steps.set.outputs.build_macos_x64 }}
     steps:
       - id: set
         env:
           ONLY_TARGET: ${{ inputs.only_target || '' }}
         run: |
-          FULL='[{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","bundles":"appimage deb"},{"os":"windows-latest","target":"x86_64-pc-windows-msvc"},{"os":"windows-11-arm","target":"aarch64-pc-windows-msvc"},{"os":"macos-26","target":"aarch64-apple-darwin"},{"os":"macos-26","target":"x86_64-apple-darwin"}]'
+          FULL='[{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","bundles":"appimage deb"},{"os":"windows-latest","target":"x86_64-pc-windows-msvc"},{"os":"windows-11-arm","target":"aarch64-pc-windows-msvc"}]'
           if [ -z "$ONLY_TARGET" ]; then
             FILTERED="$FULL"
+            MAC_ARM=true
+            MAC_X64=true
+          elif [ "$ONLY_TARGET" = "macos" ]; then
+            FILTERED='[]'
+            MAC_ARM=true
+            MAC_X64=true
+          elif [ "$ONLY_TARGET" = "aarch64-apple-darwin" ]; then
+            FILTERED='[]'
+            MAC_ARM=true
+            MAC_X64=false
+          elif [ "$ONLY_TARGET" = "x86_64-apple-darwin" ]; then
+            FILTERED='[]'
+            MAC_ARM=false
+            MAC_X64=true
           else
             FILTERED="$(echo "$FULL" | jq -c --arg t "$ONLY_TARGET" '[.[] | select(.target == $t)]')"
+            MAC_ARM=false
+            MAC_X64=false
           fi
           COUNT="$(echo "$FILTERED" | jq 'length')"
           echo "matrix={\"include\":$FILTERED}" >> "$GITHUB_OUTPUT"
@@ -91,6 +110,13 @@ jobs:
           else
             echo "has_desktop=false" >> "$GITHUB_OUTPUT"
           fi
+          if [ "$MAC_ARM" = "true" ] || [ "$MAC_X64" = "true" ]; then
+            echo "has_macos=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_macos=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "build_macos_arm64=$MAC_ARM" >> "$GITHUB_OUTPUT"
+          echo "build_macos_x64=$MAC_X64" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build (${{ matrix.os }} / ${{ matrix.target }})
@@ -193,31 +219,6 @@ jobs:
             -FfmpegBin "src-tauri\binaries\ffmpeg-${{ matrix.target }}.exe" `
             -FfprobeBin "src-tauri\binaries\ffprobe-${{ matrix.target }}.exe"
 
-      - name: Smoke-test packaged .app bundle (macOS)
-        if: startsWith(matrix.os, 'macos')
-        run: |
-          set -euo pipefail
-          APP_DIR="src-tauri/target/${{ matrix.target }}/release/bundle/macos/DropShrink.app"
-          APP_BIN="$APP_DIR/Contents/MacOS/dropshrink"
-          if [ ! -x "$APP_BIN" ]; then
-            APP_BIN="$APP_DIR/Contents/MacOS/DropShrink"
-          fi
-          test -x "$APP_BIN"
-          test -x "$APP_DIR/Contents/MacOS/ffmpeg"
-          test -x "$APP_DIR/Contents/MacOS/ffprobe"
-          test -f "$APP_DIR/Contents/Info.plist"
-          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
-            bash scripts/smoke-test-app.sh \
-              "$APP_BIN" \
-              "$APP_DIR/Contents/MacOS/ffmpeg" \
-              "$APP_DIR/Contents/MacOS/ffprobe"
-          else
-            lipo -archs "$APP_BIN" | grep -qw x86_64
-            lipo -archs "$APP_DIR/Contents/MacOS/ffmpeg" | grep -qw x86_64
-            lipo -archs "$APP_DIR/Contents/MacOS/ffprobe" | grep -qw x86_64
-            echo "✓ Verified x86_64 Mach-O bundle and sidecars: $APP_DIR"
-          fi
-
       # The .zsync file is written next to the working directory, not into the bundle folder,
       # so find it, move it beside the AppImage and attach it to the release.
       - name: Upload AppImage update info (.zsync)
@@ -237,6 +238,113 @@ jobs:
           fi
           cp "${FOUND[0]}" "$APPIMAGE.zsync"
           gh release upload "v$VERSION" "$APPIMAGE.zsync" --clobber --repo "$GITHUB_REPOSITORY"
+
+  # Build both macOS architectures (Apple Silicon + Intel cross-compile) on ONE
+  # macos-15 runner instead of fighting for two parallel macos-26 runners.
+  # macos-15 avoids the congested macos-latest (macos-26) pool, halves runner
+  # demand, eliminates split-brain partial macOS releases, and keeps macOS 15+
+  # backwards compatibility.
+  macos:
+    name: Build (macos-15 / Apple Silicon + Intel)
+    needs: [verify, plan]
+    if: always() && (needs.verify.result == 'success' || needs.verify.result == 'skipped') && needs.plan.result == 'success' && needs.plan.outputs.has_macos == 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: macos-15-dual
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Fetch FFmpeg sidecar binaries (arm64)
+        if: needs.plan.outputs.build_macos_arm64 == 'true'
+        run: bash scripts/fetch-binaries.sh aarch64-apple-darwin
+
+      - name: Build Apple Silicon app & upload to draft release
+        if: needs.plan.outputs.build_macos_arm64 == 'true'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: 'DropShrink v__VERSION__'
+          releaseBody: 'Fast, offline video & image compressor — فشرده‌ساز سریع و آفلاین ویدیو و تصویر'
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: false
+          args: --target aarch64-apple-darwin
+
+      - name: Smoke-test packaged .app bundle (arm64)
+        if: needs.plan.outputs.build_macos_arm64 == 'true'
+        run: |
+          set -euo pipefail
+          APP_DIR="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/DropShrink.app"
+          APP_BIN="$APP_DIR/Contents/MacOS/dropshrink"
+          if [ ! -x "$APP_BIN" ]; then
+            APP_BIN="$APP_DIR/Contents/MacOS/DropShrink"
+          fi
+          test -x "$APP_BIN"
+          test -x "$APP_DIR/Contents/MacOS/ffmpeg"
+          test -x "$APP_DIR/Contents/MacOS/ffprobe"
+          test -f "$APP_DIR/Contents/Info.plist"
+          bash scripts/smoke-test-app.sh \
+            "$APP_BIN" \
+            "$APP_DIR/Contents/MacOS/ffmpeg" \
+            "$APP_DIR/Contents/MacOS/ffprobe"
+
+      - name: Fetch FFmpeg sidecar binaries (x86_64)
+        if: needs.plan.outputs.build_macos_x64 == 'true'
+        run: bash scripts/fetch-binaries.sh x86_64-apple-darwin
+
+      - name: Build Intel app (cross-compile) & upload to draft release
+        if: needs.plan.outputs.build_macos_x64 == 'true'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: 'DropShrink v__VERSION__'
+          releaseBody: 'Fast, offline video & image compressor — فشرده‌ساز سریع و آفلاین ویدیو و تصویر'
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: false
+          args: --target x86_64-apple-darwin
+
+      - name: Verify packaged .app bundle (x86_64)
+        if: needs.plan.outputs.build_macos_x64 == 'true'
+        run: |
+          set -euo pipefail
+          APP_DIR="src-tauri/target/x86_64-apple-darwin/release/bundle/macos/DropShrink.app"
+          APP_BIN="$APP_DIR/Contents/MacOS/dropshrink"
+          if [ ! -x "$APP_BIN" ]; then
+            APP_BIN="$APP_DIR/Contents/MacOS/DropShrink"
+          fi
+          test -x "$APP_BIN"
+          test -x "$APP_DIR/Contents/MacOS/ffmpeg"
+          test -x "$APP_DIR/Contents/MacOS/ffprobe"
+          test -f "$APP_DIR/Contents/Info.plist"
+          lipo -archs "$APP_BIN" | grep -qw x86_64
+          lipo -archs "$APP_DIR/Contents/MacOS/ffmpeg" | grep -qw x86_64
+          lipo -archs "$APP_DIR/Contents/MacOS/ffprobe" | grep -qw x86_64
+          echo "✓ Verified x86_64 Mach-O bundle and sidecars: $APP_DIR"
 
   android:
     name: Build (Android / arm64-v8a APK)
@@ -320,13 +428,14 @@ jobs:
 
   checksums:
     name: Generate & upload SHA256SUMS.txt
-    needs: [verify, build, android]
+    needs: [verify, build, macos, android]
     if: >-
       always() &&
       (needs.verify.result == 'success' || needs.verify.result == 'skipped') &&
       (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      (needs.macos.result == 'success' || needs.macos.result == 'skipped') &&
       (needs.android.result == 'success' || needs.android.result == 'skipped') &&
-      (needs.build.result == 'success' || needs.android.result == 'success')
+      (needs.build.result == 'success' || needs.macos.result == 'success' || needs.android.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: write

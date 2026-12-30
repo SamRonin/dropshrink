@@ -80,7 +80,7 @@ jobs:
           fi
 
           echo "Re-running only the starved macOS jobs (by job id):" | tee -a "$GITHUB_STEP_SUMMARY"
-          sleep 120
+          sleep 45
           RERUNNED=0
           for JOB_ID in $STARVED_IDS; do
             JOB_NAME="$(echo "$JOBS" | jq -r "select(.id == $JOB_ID) | .name")"
