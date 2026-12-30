@@ -21,7 +21,7 @@
 # download fails, the build aborts instead of packaging unverified files.
 #
 # Pinned sources (see docs/ffmpeg-binaries.md for the full table & bump guide):
-#   Linux  x86_64       → BtbN GPL build, release tag autobuild-2026-12-15-12-47
+#   Linux  x86_64       → BtbN GPL build, release tag autobuild-2026-12-30-12-43
 #   Windows x64 / arm64 → same BtbN tag (arm64 runs under Windows x64 emulation)
 #   macOS  arm64        → ffmpeg.martin-riedl.de FFmpeg 9.1 (native Apple Silicon)
 #   macOS  x64          → evermeet.cx FFmpeg 9.1 (x86_64 Intel)
@@ -35,11 +35,11 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 BIN_DIR="${DROPSHRINK_BIN_DIR:-$REPO_ROOT/src-tauri/binaries}"
 
-BTBN_TAG="autobuild-2026-12-15-12-47"
-BTBN_LINUX_FILE="ffmpeg-N-129999-g28c10b376f-linux64-gpl.tar.xz"
-BTBN_LINUX_SHA256="89000e43508399194da3fd15f9923a15b874ab9a52893138f6ef2d641a8473fa"
-BTBN_WIN_FILE="ffmpeg-N-129999-g28c10b376f-win64-gpl.zip"
-BTBN_WIN_SHA256="42a2eb5b633e469b5db993d4c75ab1d5434bf9d6f0dfbe8079d0f396208940af"
+BTBN_TAG="autobuild-2026-12-30-12-43"
+BTBN_LINUX_FILE="ffmpeg-N-131207-gda8c815cd5-linux64-gpl.tar.xz"
+BTBN_LINUX_SHA256="61cc3cfb7637dd62a5245e765fd52927039bb7bf11252e0e75618bad9f8910f0"
+BTBN_WIN_FILE="ffmpeg-N-131207-gda8c815cd5-win64-gpl.zip"
+BTBN_WIN_SHA256="b0bd51ade9259b7fe041feb61fce513eeba9d73d1808d68ae9b14698980e2b4f"
 
 EVERMEET_VERSION="9.1"
 EVERMEET_FFMPEG_SHA256="9962f7b3c01af9ac89673c91df9ef998343a280ac0857c295e2d2a301820598a"
