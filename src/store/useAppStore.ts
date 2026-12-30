@@ -4,6 +4,7 @@ import type {
   AppSettings,
   FfmpegStatus,
   Job,
+  JobMode,
   JobUpdate,
   Preset,
   ThemeMode,
@@ -26,8 +27,14 @@ interface AppState {
   lang: Lang
   setLang: (lang: Lang) => void
 
+  mode: JobMode
+  setMode: (mode: JobMode) => void
+
   preset: Preset
   setPreset: (preset: Preset) => void
+
+  targetFormat: string
+  setTargetFormat: (format: string) => void
 
   // Backend state
   ffmpeg: FfmpegStatus | null
@@ -61,13 +68,12 @@ interface AppState {
   // Queue
   jobs: Job[]
   addJobs: (jobs: Job[]) => void
+  replaceJobs: (jobs: Job[]) => void
   applyUpdate: (update: JobUpdate) => void
-  /** Update preset on all unstarted (ready/importing) jobs. */
   setReadyPreset: (preset: Preset) => void
-  /** Reset a finished job to the queued state (retry initiated by the user). */
+  setReadyConfig: (preset: Preset, mode: JobMode, targetFormat: string | null) => void
   resetJob: (id: string) => void
   removeJob: (id: string) => void
-  /** Remove several jobs at once (failed enqueue-start cleanup). */
   removeJobs: (ids: string[]) => void
   clearFinished: () => void
 
@@ -88,8 +94,14 @@ export const useAppStore = create<AppState>((set) => ({
   lang: 'fa',
   setLang: (lang) => set({ lang }),
 
+  mode: 'compress',
+  setMode: (mode) => set({ mode }),
+
   preset: 'telegram',
   setPreset: (preset) => set({ preset }),
+
+  targetFormat: 'mp4',
+  setTargetFormat: (targetFormat) => set({ targetFormat }),
 
   ffmpeg: null,
   setFfmpeg: (ffmpeg) => set({ ffmpeg }),
@@ -128,23 +140,16 @@ export const useAppStore = create<AppState>((set) => ({
       const fresh = incoming.filter((j) => !known.has(j.id))
       return { jobs: [...state.jobs, ...fresh] }
     }),
+  replaceJobs: (jobs) => set({ jobs }),
   applyUpdate: (update) =>
     set((state) => {
       const target = state.jobs.find((job) => job.id === update.id)
-      // Events for jobs the UI no longer knows about (removed or cleared on
-      // either side) must never re-create or mutate phantom state.
       if (!target) return {}
-      // Events from a superseded attempt (older generation than the one the
-      // job is on) must be ignored entirely — a stale worker may still emit
-      // progress or a terminal event after a retry started.
       if (update.generation !== undefined && update.generation < target.generation) {
         return {}
       }
       const isNewGeneration =
         update.generation !== undefined && update.generation > target.generation
-      // A late non-terminal event (e.g. a progress tick racing with the kill
-      // of the ffmpeg process) must not un-finish a finished job. Events that
-      // open a new generation (retry) are exempt — they legitimately reset it.
       if (
         !isNewGeneration &&
         isFinished(target.status) &&
@@ -195,6 +200,14 @@ export const useAppStore = create<AppState>((set) => ({
           : job,
       ),
     })),
+  setReadyConfig: (preset, mode, targetFormat) =>
+    set((state) => ({
+      jobs: state.jobs.map((job) =>
+        job.status === 'ready' || job.status === 'importing'
+          ? { ...job, preset, mode, targetFormat: mode === 'convert' ? targetFormat : null }
+          : job,
+      ),
+    })),
   resetJob: (id) =>
     set((state) => ({
       jobs: state.jobs.map((job) =>
@@ -214,12 +227,28 @@ export const useAppStore = create<AppState>((set) => ({
           : job,
       ),
     })),
-  removeJob: (id) => set((state) => ({ jobs: state.jobs.filter((j) => j.id !== id) })),
+  removeJob: (id) =>
+    set((state) => ({
+      jobs: state.jobs.filter((j) => j.id !== id),
+      previewJobId: state.previewJobId === id ? null : state.previewJobId,
+    })),
   removeJobs: (ids) => {
     const gone = new Set(ids)
-    set((state) => ({ jobs: state.jobs.filter((j) => !gone.has(j.id)) }))
+    set((state) => ({
+      jobs: state.jobs.filter((j) => !gone.has(j.id)),
+      previewJobId:
+        state.previewJobId && gone.has(state.previewJobId) ? null : state.previewJobId,
+    }))
   },
-  clearFinished: () => set((state) => ({ jobs: state.jobs.filter((j) => !isFinished(j.status)) })),
+  clearFinished: () =>
+    set((state) => {
+      const remaining = state.jobs.filter((j) => !isFinished(j.status))
+      const stillOpen = remaining.some((j) => j.id === state.previewJobId)
+      return {
+        jobs: remaining,
+        previewJobId: stillOpen ? state.previewJobId : null,
+      }
+    }),
 
   isDragging: false,
   setDragging: (isDragging) => set({ isDragging }),
@@ -233,7 +262,6 @@ export const useAppStore = create<AppState>((set) => ({
     set((state) => ({ toasts: state.toasts.filter((t) => t.id !== id) })),
 }))
 
-/** Selector helper: number of jobs currently queued/processing. */
 export function activeJobCount(jobs: Job[]): number {
   return jobs.filter(
     (j) =>
@@ -244,18 +272,14 @@ export function activeJobCount(jobs: Job[]): number {
   ).length
 }
 
-/** Selector helper: number of jobs ready for the user to start. */
 export function readyJobCount(jobs: Job[]): number {
   return jobs.filter((j) => j.status === 'ready').length
 }
 
-/** Selector helper: jobs the user can start (ready, or still importing and
- *  auto-starting once the import finishes). */
 export function startableJobCount(jobs: Job[]): number {
   return jobs.filter((j) => j.status === 'ready' || j.status === 'importing').length
 }
 
-/** Selector helper: number of finished jobs (done/error/canceled). */
 export function finishedJobCount(jobs: Job[]): number {
   return jobs.filter((j) => isFinished(j.status)).length
 }

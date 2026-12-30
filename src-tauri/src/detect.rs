@@ -1,7 +1,17 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use tauri::Manager;
+use tokio::sync::Semaphore;
+
+use crate::proc::{run_with_timeout, tokio_command, DEFAULT_MAX_OUTPUT_BYTES};
+
+const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+const LIST_TIMEOUT: Duration = Duration::from_secs(8);
+const HW_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const MAX_PARALLEL_HW_PROBES: usize = 4;
 
 /// Hardware encoders that were detected **and** verified to actually work
 /// (a driver can expose the encoder while the GPU is absent or blocked).
@@ -25,6 +35,17 @@ pub struct FfmpegStatus {
     pub source: String,
     pub has_x265: bool,
     pub has_vp9: bool,
+    pub has_vp8: bool,
+    pub has_av1: bool,
+    pub has_mpeg4: bool,
+    pub has_mp3: bool,
+    pub has_opus: bool,
+    pub has_vorbis: bool,
+    pub has_flac: bool,
+    pub has_wmav2: bool,
+    pub has_ac3: bool,
+    pub has_avif: bool,
+    pub av1_encoder: Option<String>,
     pub hw_accel: HwAccelStatus,
 }
 
@@ -38,9 +59,11 @@ const HW_CANDIDATES: &[&str] = &[
     // Intel QuickSync
     "h264_qsv",
     "hevc_qsv",
+    "av1_qsv",
     // Linux VAAPI
     "h264_vaapi",
     "hevc_vaapi",
+    "av1_vaapi",
     // macOS VideoToolbox
     "h264_videotoolbox",
     "hevc_videotoolbox",
@@ -139,13 +162,11 @@ fn common_locations(name: &str) -> Vec<PathBuf> {
 fn bundled_candidates<R: tauri::Runtime>(app: &tauri::AppHandle<R>, name: &str) -> Vec<PathBuf> {
     let target = exe_name(name);
     let mut out = Vec::new();
-    // Portable mode: `binaries/` folder next to the installed executable.
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             out.push(dir.join("binaries").join(&target));
         }
     }
-    // Bundled resource directory.
     if let Ok(res) = app.path().resource_dir() {
         out.push(res.join("binaries").join(&target));
         out.push(res.join(&target));
@@ -161,11 +182,14 @@ fn custom_candidates(custom_dir: &str, name: &str) -> Vec<PathBuf> {
 }
 
 async fn binary_version(ffprobe_path: &Path) -> Option<String> {
-    let output = crate::proc::tokio_command(ffprobe_path)
-        .arg("-version")
-        .output()
+    let mut cmd = tokio_command(ffprobe_path);
+    cmd.arg("-version");
+    let output = run_with_timeout(&mut cmd, VERSION_TIMEOUT, 256 * 1024)
         .await
         .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     let first = text.lines().next()?;
     let idx = first.find("version")?;
@@ -179,14 +203,17 @@ async fn binary_version(ffprobe_path: &Path) -> Option<String> {
 }
 
 /// Parse the encoder names out of `ffmpeg -hide_banner -encoders` output.
+/// Guarded with a hard timeout and kills the child on hang.
 async fn list_encoders(ffmpeg_path: &Path) -> Vec<String> {
-    let output = crate::proc::tokio_command(ffmpeg_path)
-        .args(["-hide_banner", "-encoders"])
-        .output()
-        .await;
-    let Ok(output) = output else {
+    let mut cmd = tokio_command(ffmpeg_path);
+    cmd.args(["-hide_banner", "-encoders"]);
+    let Ok(output) = run_with_timeout(&mut cmd, LIST_TIMEOUT, DEFAULT_MAX_OUTPUT_BYTES).await
+    else {
         return Vec::new();
     };
+    if !output.status.success() {
+        return Vec::new();
+    }
     let mut names = Vec::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         // Format: " V..... h264_nvenc    NVIDIA NVENC H.264 encoder ..."
@@ -199,11 +226,10 @@ async fn list_encoders(ffmpeg_path: &Path) -> Vec<String> {
     names
 }
 
-/// Verify an encoder with a one-frame test encode — the encoder can appear in
-/// `-encoders` yet fail at runtime (missing GPU, disabled driver, no DRI
-/// device, ...). Guarded with a timeout so a wedged driver can't block startup.
+/// Verify an encoder with a one-frame test encode — guarded with a hard timeout
+/// and explicit child termination (`kill_on_drop` + `start_kill` + bounded reap).
 async fn encoder_works(ffmpeg_path: &Path, encoder: &str) -> bool {
-    let mut cmd = crate::proc::tokio_command(ffmpeg_path);
+    let mut cmd = tokio_command(ffmpeg_path);
     cmd.args(["-hide_banner", "-v", "error", "-nostdin"]);
     if encoder.ends_with("vaapi") {
         cmd.args([
@@ -223,10 +249,9 @@ async fn encoder_works(ffmpeg_path: &Path, encoder: &str) -> bool {
     }
     cmd.args(["-c:v", encoder, "-frames:v", "1", "-f", "null", "-"]);
 
-    let attempt = tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output()).await;
-    match attempt {
-        Ok(Ok(output)) => output.status.success(),
-        _ => false,
+    match run_with_timeout(&mut cmd, HW_PROBE_TIMEOUT, 64 * 1024).await {
+        Ok(output) => output.status.success(),
+        Err(_) => false,
     }
 }
 
@@ -241,12 +266,15 @@ async fn detect_hw_accel(ffmpeg_path: &Path, listed: &[String]) -> HwAccelStatus
         return HwAccelStatus::default();
     }
 
-    // Verify all candidate hardware encoders concurrently so startup takes
-    // the latency of one quick probe instead of the sum of all candidates.
+    // Verify candidates concurrently with a bounded semaphore so weak systems
+    // aren't overwhelmed while startup still finishes in ~1 probe window.
+    let sem = Arc::new(Semaphore::new(MAX_PARALLEL_HW_PROBES));
     let mut handles = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let ff = ffmpeg_path.to_path_buf();
+        let permit_sem = Arc::clone(&sem);
         handles.push(tokio::spawn(async move {
+            let _permit = permit_sem.acquire_owned().await;
             (candidate, encoder_works(&ff, candidate).await)
         }));
     }
@@ -299,9 +327,6 @@ pub async fn detect<R: tauri::Runtime>(
                 if let Some(triple_bin) = sidecar_name("ffmpeg") {
                     list.push(dir.join(triple_bin));
                 }
-                // Tauri strips the target-triple suffix in installed bundles
-                // (`Contents/MacOS/ffmpeg` on macOS, `/usr/bin/ffmpeg` in `.deb`,
-                // `ffmpeg.exe` beside the installed Windows binary).
                 list.push(dir.join(exe_name("ffmpeg")));
                 Some(list)
             })
@@ -340,8 +365,6 @@ pub async fn detect<R: tauri::Runtime>(
 
     let mut ffprobe: Option<PathBuf> = None;
     if let Some(ff) = &ffmpeg {
-        // Prefer an ffprobe sitting next to the resolved ffmpeg (covers both
-        // the sidecar triple naming and plain folder layouts).
         let mut same_dir: Vec<PathBuf> = Vec::new();
         if let Some(parent) = ff.parent() {
             if cfg!(target_os = "android") {
@@ -373,22 +396,47 @@ pub async fn detect<R: tauri::Runtime>(
 
     let (listed, hw_accel) = if let Some(ff) = &ffmpeg {
         let listed = list_encoders(ff).await;
-        let has_x265 = listed.iter().any(|e| e == "libx265");
-        let has_vp9 = listed.iter().any(|e| e == "libvpx-vp9");
         let hw = detect_hw_accel(ff, &listed).await;
-        (Some((has_x265, has_vp9)), hw)
+        (listed, hw)
     } else {
-        (None, HwAccelStatus::default())
+        (Vec::new(), HwAccelStatus::default())
     };
-    let (has_x265, has_vp9) = listed.unwrap_or((false, false));
+
+    let has = |name: &str| listed.iter().any(|e| e == name);
+    let av1_sw = if has("libsvtav1") {
+        Some("libsvtav1".to_string())
+    } else if has("libaom-av1") {
+        Some("libaom-av1".to_string())
+    } else if has("librav1e") {
+        Some("librav1e".to_string())
+    } else {
+        None
+    };
+    let av1_hw = hw_accel
+        .encoders
+        .iter()
+        .find(|e| e.starts_with("av1_"))
+        .cloned();
+    let av1_encoder = av1_hw.or(av1_sw);
 
     FfmpegStatus {
         ffmpeg_path: ffmpeg.map(|p| p.to_string_lossy().to_string()),
         ffprobe_path: ffprobe.map(|p| p.to_string_lossy().to_string()),
         version,
         source: source.to_string(),
-        has_x265,
-        has_vp9,
+        has_x265: has("libx265"),
+        has_vp9: has("libvpx-vp9"),
+        has_vp8: has("libvpx"),
+        has_av1: av1_encoder.is_some(),
+        has_mpeg4: has("mpeg4"),
+        has_mp3: has("libmp3lame"),
+        has_opus: has("libopus"),
+        has_vorbis: has("libvorbis"),
+        has_flac: has("flac"),
+        has_wmav2: has("wmav2"),
+        has_ac3: has("ac3"),
+        has_avif: has("libaom-av1") || has("libsvtav1") || has("librav1e"),
+        av1_encoder,
         hw_accel,
     }
 }

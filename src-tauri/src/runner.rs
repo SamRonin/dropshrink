@@ -8,7 +8,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::jobs::{JobKind, JobStatus, JobUpdate};
+use crate::jobs::{JobKind, JobMode, JobStatus, JobUpdate, Preset};
 use crate::presets;
 use crate::probe;
 use crate::progress::ProgressParser;
@@ -35,16 +35,43 @@ pub fn emit<R: Runtime>(app: &AppHandle<R>, update: JobUpdate) {
 /// was accepted. Every status/progress change and every event a worker
 /// produces goes through here, so a superseded worker can never touch — or
 /// even observe — the attempt that replaced it.
+/// Sync Android's `CompressionService` foreground notification snapshot.
+/// Throttles pure progress ticks (~350ms) while always flushing status changes
+/// immediately so the notification stays responsive without wasting CPU/IO.
+pub fn sync_android_service<R: Runtime>(app: &AppHandle<R>, force: bool) {
+    #[cfg(target_os = "android")]
+    {
+        let state = app.state::<AppState>();
+        let cache_dir = state.app_cache_dir.lock().unwrap().clone();
+        let Some(cache_dir) = cache_dir else {
+            return;
+        };
+        let now = crate::android_sync::now_ms();
+        let last = state.last_service_write_ms.load(Ordering::Relaxed);
+        if !force && now.saturating_sub(last) < 350 {
+            return;
+        }
+        state.last_service_write_ms.store(now, Ordering::Relaxed);
+        let lang = state.ui_lang.lock().unwrap().clone();
+        let jobs = state.snapshot_jobs();
+        crate::android_sync::write_service_state(&cache_dir, &lang, &jobs);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (app, force);
+}
+
 pub fn apply_emit<R: Runtime>(
     app: &AppHandle<R>,
     id: &str,
     generation: u64,
     update: JobUpdate,
 ) -> bool {
+    let status_changed = update.status.is_some();
     let state = app.state::<AppState>();
     match state.apply_update(id, generation, update) {
         Some(stamped) => {
             emit(app, stamped);
+            sync_android_service(app, status_changed);
             true
         }
         None => false,
@@ -142,6 +169,7 @@ fn settle_worker<R: Runtime>(app: &AppHandle<R>, id: &str, generation: u64) {
         update.generation = Some(generation);
         emit(app, update);
     }
+    sync_android_service(app, true);
 }
 
 async fn run_job<R: Runtime>(app: AppHandle<R>, id: String, generation: u64) {
@@ -169,7 +197,8 @@ async fn run_job<R: Runtime>(app: AppHandle<R>, id: String, generation: u64) {
 ///   replace a pre-existing user file.
 /// - On failure or cancel the temp file and the reservation are removed, so
 ///   no half-written output or stale placeholder survives.
-fn reserve_output_path(dir: &Path, stem: &str, ext: &str) -> io::Result<(PathBuf, PathBuf)> {
+fn reserve_output_path(dir: &Path, raw_stem: &str, ext: &str) -> io::Result<(PathBuf, PathBuf)> {
+    let stem = crate::proc::sanitize_stem(raw_stem);
     std::fs::create_dir_all(dir)?;
 
     let mut final_path = dir.join(format!("ds-{stem}.{ext}"));
@@ -309,7 +338,7 @@ async fn run_encode(
         }
     });
 
-    // --- stderr collector (last lines become the error message) --------------
+    // --- stderr collector (last lines become the error message, line-capped) -
     let stderr_handle = tokio::spawn(async move {
         let mut tail: Vec<String> = Vec::new();
         if let Some(stderr) = stderr {
@@ -318,23 +347,27 @@ async fn run_encode(
                 if tail.len() >= 12 {
                     tail.remove(0);
                 }
-                tail.push(line);
+                let capped: String = line.chars().take(512).collect();
+                tail.push(capped);
             }
         }
         tail
     });
 
     // Wait for a natural exit, or stop the process as soon as cancel_job
-    // signals the kill switch. select! drops the losing future before running
-    // the handler, so the child is safely reborrowed in the kill branch.
+    // signals the kill switch. Reaping after kill is bounded so a stuck child
+    // or pipe can never deadlock `settle_worker`.
     let status = tokio::select! {
-        status = child.wait() => status,
+        status = child.wait() => status.ok(),
         _ = kill_switch.notified() => {
             let _ = child.start_kill();
-            child.wait().await
+            tokio::time::timeout(crate::proc::KILL_WAIT_TIMEOUT, child.wait())
+                .await
+                .ok()
+                .and_then(Result::ok)
         }
     };
-    let exit_code = status.ok().and_then(|s| s.code());
+    let exit_code = status.and_then(|s| s.code());
 
     // Release the kill switch in the registry.
     {
@@ -344,8 +377,12 @@ async fn run_encode(
         }
     }
 
-    let _ = progress_handle.await;
-    let stderr_tail = stderr_handle.await.unwrap_or_default();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), progress_handle).await;
+    let stderr_tail = tokio::time::timeout(std::time::Duration::from_secs(2), stderr_handle)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
 
     EncodeOutcome {
         exit_code,
@@ -432,15 +469,12 @@ async fn run_attempt<R: Runtime>(
         },
     );
 
-    // GIF output is decided before probing: GIFs keep their format.
-    let is_gif = presets::is_gif(&spec.input_path);
+    // GIF output is decided before probing: GIFs keep their format in Compress mode.
+    let is_gif_input = spec.kind == JobKind::Image && presets::is_gif(&spec.input_path);
 
-    // --- Probe (videos, and GIFs for their frame rate) -----------------------
-    // The probe registers the job's kill switch, so a cancel during probing
-    // stops ffprobe exactly like a running encode — cancellation behaves the
-    // same in queued, probing and processing.
+    // --- Probe (videos, audio, and GIFs for frame rate / duration) -----------
     let mut media = None;
-    if spec.kind == JobKind::Video {
+    if matches!(spec.kind, JobKind::Video | JobKind::Audio) {
         let Some(ffprobe) = ffmpeg_status.ffprobe_path.clone() else {
             return Some(error_update(id, ERROR_FFMPEG_MISSING));
         };
@@ -460,9 +494,7 @@ async fn run_attempt<R: Runtime>(
         }
     }
 
-    // A GIF probe is best effort: without it the frame-rate cap is skipped,
-    // and the encode itself still reports any real problem.
-    if is_gif {
+    if is_gif_input && spec.mode == JobMode::Compress {
         if let Some(ffprobe) = ffmpeg_status.ffprobe_path.clone() {
             if let Ok(info) =
                 probe::probe_cancellable(&state, id, &ffprobe, Path::new(&spec.input_path)).await
@@ -472,8 +504,6 @@ async fn run_attempt<R: Runtime>(
         }
     }
 
-    // A cancel recorded while probing stops the job here — before any encoder
-    // process is spawned.
     if !state.is_current_generation(id, generation) {
         return None;
     }
@@ -482,17 +512,16 @@ async fn run_attempt<R: Runtime>(
     }
 
     // --- Compute the output path --------------------------------------------
-    // GIFs stay GIFs (animation kept); everything else follows the preset.
-    let ext = if is_gif {
-        "gif"
-    } else {
-        presets::output_ext(
-            spec.preset,
-            spec.kind,
-            settings.web_codec,
-            ffmpeg_status.has_vp9,
-        )
-    };
+    let raw_ext = presets::resolve_output_ext(
+        spec.mode,
+        spec.preset,
+        spec.kind,
+        &spec.input_path,
+        spec.target_format.as_deref(),
+        &settings,
+        &ffmpeg_status,
+    );
+    let ext = presets::refine_output_ext(raw_ext, spec.kind, spec.mode, &ffmpeg_status);
     let stem = spec
         .file_name
         .rsplit_once('.')
@@ -514,7 +543,7 @@ async fn run_attempt<R: Runtime>(
             None => crate::settings::resolve_default_output_dir(app),
         }
     };
-    let (output, temp_output) = match reserve_output_path(&dir, &stem, ext) {
+    let (output, temp_output) = match reserve_output_path(&dir, &stem, &ext) {
         Ok(paths) => paths,
         Err(err) => {
             return Some(error_update(id, &format!("output_reserve_failed: {err}")));
@@ -559,35 +588,60 @@ async fn run_attempt<R: Runtime>(
                 stderr_tail: Vec::new(),
             };
         }
-        let plan = if spec.kind == JobKind::Video {
-            presets::plan_video(
+        let plan = match spec.kind {
+            JobKind::Video => presets::plan_video_for_ext(
+                spec.mode,
                 spec.preset,
+                &ext,
                 &settings_eff,
                 &ffmpeg_status,
                 &spec.input_path,
                 &temp_output.to_string_lossy(),
                 media.as_ref().expect("video jobs are always probed"),
-            )
-        } else {
-            let args = if is_gif {
-                presets::build_gif_args(
+            ),
+            JobKind::Audio => {
+                let mut args = presets::build_audio_args(
+                    spec.mode,
                     spec.preset,
+                    &ext,
                     &spec.input_path,
                     &temp_output.to_string_lossy(),
                     &settings_eff,
-                    media.as_ref().and_then(|m| m.fps),
-                )
-            } else {
-                presets::build_image_args(
-                    spec.preset,
-                    &spec.input_path,
-                    &temp_output.to_string_lossy(),
-                    &settings_eff,
-                )
-            };
-            presets::EncodePlan {
-                args,
-                hw_encoder: None,
+                    &ffmpeg_status,
+                    media.as_ref().expect("audio jobs are always probed"),
+                    true,
+                );
+                if let Some(out) = args.pop() {
+                    args.extend(["-progress".into(), "pipe:1".into(), "-nostats".into(), out]);
+                }
+                presets::EncodePlan {
+                    args,
+                    hw_encoder: None,
+                }
+            }
+            JobKind::Image => {
+                let args = if ext == "gif" {
+                    presets::build_gif_args(
+                        spec.preset,
+                        &spec.input_path,
+                        &temp_output.to_string_lossy(),
+                        &settings_eff,
+                        media.as_ref().and_then(|m| m.fps),
+                    )
+                } else {
+                    presets::build_image_args_for_ext(
+                        spec.mode,
+                        spec.preset,
+                        &ext,
+                        &spec.input_path,
+                        &temp_output.to_string_lossy(),
+                        &settings_eff,
+                    )
+                };
+                presets::EncodePlan {
+                    args,
+                    hw_encoder: None,
+                }
             }
         };
 
@@ -679,7 +733,8 @@ async fn run_attempt<R: Runtime>(
         ));
     };
 
-    if spec.input_size > 0 && output_size >= spec.input_size {
+    let enforce_size_guard = spec.mode == JobMode::Compress && spec.preset != Preset::Lossless;
+    if enforce_size_guard && spec.input_size > 0 && output_size >= spec.input_size {
         // Compression gained nothing → remove the file and tell the user.
         cleanup_output_files(&output, &temp_output);
         return Some(JobUpdate {
@@ -696,11 +751,29 @@ async fn run_attempt<R: Runtime>(
     }
 
     // --- Publish atomically ---------------------------------------------------
-    // The rename only ever replaces the empty reservation this job owns, so
-    // no pre-existing user file can be overwritten.
     if let Err(err) = std::fs::rename(&temp_output, &output) {
         cleanup_output_files(&output, &temp_output);
         return Some(error_update(id, &format!("output_rename_failed: {err}")));
+    }
+
+    // On Android, enqueue native auto-save directly from Rust so completed
+    // files are saved to MediaStore/SAF even when MainActivity/WebView is dead.
+    #[cfg(target_os = "android")]
+    if settings.auto_save {
+        if let Some(cache_dir) = state.app_cache_dir.lock().unwrap().clone() {
+            let final_name = output
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| format!("ds-{}.{}", crate::proc::sanitize_stem(&stem), ext));
+            crate::android_sync::enqueue_auto_save(
+                &cache_dir,
+                id,
+                generation,
+                &output,
+                &final_name,
+                settings.output_dir.as_deref(),
+            );
+        }
     }
     if let Err(err) = crate::commands::allow_asset_file(app, &output) {
         scope_warning = Some(err);
@@ -751,7 +824,9 @@ mod tests {
             input_path: "/tmp/input.mp4".into(),
             file_name: "input.mp4".into(),
             kind: JobKind::Video,
+            mode: JobMode::Compress,
             preset: Preset::Telegram,
+            target_format: None,
             input_size: 100,
         }
     }
@@ -1047,6 +1122,17 @@ mod tests {
             source: "sidecar".into(),
             has_x265: true,
             has_vp9: false,
+            has_vp8: false,
+            has_av1: false,
+            has_mpeg4: true,
+            has_mp3: true,
+            has_opus: true,
+            has_vorbis: false,
+            has_flac: true,
+            has_wmav2: true,
+            has_ac3: true,
+            has_avif: false,
+            av1_encoder: None,
             hw_accel: Default::default(),
         }
     }

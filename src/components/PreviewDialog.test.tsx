@@ -33,7 +33,10 @@ vi.mock('../lib/tauri', () => ({
   api: {
     preparePreview: vi.fn().mockResolvedValue(undefined),
     videoPreview: vi.fn(),
+    cancelPreview: vi.fn().mockResolvedValue(undefined),
+    setUiLang: vi.fn().mockResolvedValue(undefined),
   },
+  getAndroidBridge: () => null,
 }))
 
 import { api } from '../lib/tauri'
@@ -45,7 +48,9 @@ function imageJob(overrides: Partial<Job> = {}): Job {
     outputPath: '/tmp/ds-photo.jpg',
     fileName: 'photo.png',
     kind: 'image',
+    mode: 'compress',
     preset: 'telegram',
+    targetFormat: null,
     inputSize: 2000,
     status: 'done',
     progress: 100,

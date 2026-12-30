@@ -1,89 +1,117 @@
 # Security notes
 
-How DropShrink's attack surface is kept small. This file explains the
-technical reasoning behind the choices in `src-tauri/tauri.conf.json`,
-`src-tauri/capabilities/default.json` and the fetch scripts.
+How DropShrink's attack surface is kept small. This file documents the exact
+security posture of `src-tauri/tauri.conf.json`,
+`src-tauri/capabilities/default.json`, `src-tauri/src/updater.rs`, the Android
+bridge/service, and the FFmpeg fetch/build scripts.
 
 ## CSP (`app.security.csp`)
 
-`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
-font-src 'self'; img-src 'self' asset: http://asset.localhost; media-src
-'self' asset: http://asset.localhost; connect-src 'self' ipc:
-http://ipc.localhost; object-src 'none'; base-uri 'self'; form-action 'self'`
+```
+default-src 'self';
+script-src 'self';
+style-src 'self' 'unsafe-inline';
+font-src 'self';
+img-src 'self' asset: http://asset.localhost https://asset.localhost;
+media-src 'self' asset: http://asset.localhost https://asset.localhost http://127.0.0.1:*;
+connect-src 'self' ipc: http://ipc.localhost;
+object-src 'none';
+base-uri 'self';
+form-action 'self'
+```
 
-- `script-src 'self'` — no inline or eval-able scripts; all app code ships
-  as hashed build output.
-- `style-src 'unsafe-inline'` is **required, not convenience**: framer-motion
-  animates by writing element-level `style` attributes every frame
-  (dialogs, toasts, the compare wipe). Removing `'unsafe-inline'` breaks
-  every animation in the UI. All stylesheets themselves ship as `self`
-  files; the directive does not loosen `script-src`.
-- `img-src`/`media-src` allow only `asset:` / `http://asset.localhost` — the
-  Tauri asset-protocol origins used for previews — plus `self`.
-- `connect-src` is limited to `self`, the IPC bridge (`ipc:`,
-  `http://ipc.localhost`) and, in dev only, the Vite dev server
-  (`ws://localhost:1420` in `devCsp`).
-- `object-src 'none'`, `base-uri 'self'`, `form-action 'self'` close the
-  usual plugin/redirect injection vectors. There are no forms and no remote
-  origins anywhere in the app.
-
-## Asset-protocol scope
-
-The static scope is deliberately narrow:
-
-- `$APPCACHE/**` — the app's own cache directory; this is where the
-  `video_preview` command writes extracted diff frames
-  (`<app-cache>/previews/*.jpg`).
-- **Everything else is granted per file at runtime**: every enqueued input
-  (`enqueue_files`) and every reserved output (`run_attempt`) is allowed via
-  `AppHandle::asset_protocol_scope().allow_file(...)`. The preview/diff UI
-  reads exactly those files and nothing else.
-
-The previous `$HOME/**` scope exposed every file in the user's home
-directory to the WebView — far beyond what the preview features need.
-
-Note on dotfiles: Tauri's Unix scope matcher sets
-`require_literal_leading_dot = true`, so `**` will not match *hidden*
-directories. That is safe here because the app-cache prefix in
-`$APPCACHE/**` is expanded to the literal (absolute) path before matching —
-hidden components like `~/.cache/...` are literal pattern text, and per-file
-`allow_file` grants are exact, escaped paths. Files outside these grants
-remain inaccessible to the WebView even if a renderer bug tried to read
-them.
+- `script-src 'self'` — no inline or eval-able scripts; all app code ships as
+  hashed build output.
+- `style-src 'unsafe-inline'` is required because Framer Motion writes inline
+  `style` attributes during animations.
+- `img-src` allows only `self` and Tauri's asset-protocol origins.
+- `media-src` additionally permits `http://127.0.0.1:*` solely so Android
+  WebView can stream seekable byte-range (`206 Partial Content`) previews from
+  the app's local loopback server. That server:
+  - binds exclusively to `127.0.0.1` (`InetAddress.getLoopbackAddress()`),
+  - validates the `Host` header against `127.0.0.1:<port>` / `localhost:<port>`,
+  - verifies a per-session random token using constant-time comparison,
+  - serves only `GET`/`HEAD` requests from an LRU-capped allowlist of canonical
+    files inside `cacheDir/imports` or `cacheDir/outputs`, and
+  - uses a bounded 4-thread executor pool.
+- Android `network_security_config.xml` enables cleartext traffic **only** for
+  `127.0.0.1` and `localhost`; all external traffic must use HTTPS.
 
 ## Capabilities (`src-tauri/capabilities/default.json`)
 
-The `main` window gets exactly: `core:default` (events, window basics),
-`dialog:default` (the file pickers) and `core:window:allow-set-theme`
-(light/dark/system switch). The `opener` plugin is only used from Rust
-(`reveal_path`) — the WebView holds no opener permissions, so it cannot open
-arbitrary paths on its own.
+The `main` window is granted:
+- `core:default` (window/event basics),
+- `dialog:default` (native file/folder pickers),
+- `core:window:allow-set-theme` (light/dark/system theme switch), and
+- `opener:allow-open-url` (used only by `UpdateDialog` to open verified
+  `https://github.com/SamRonin/dropshrink/releases/...` URLs).
 
-## Input validation & filesystem writes
+`tauri-plugin-fs` is **not** granted to the WebView (`fs:default` was removed);
+it is invoked strictly from Rust commands for Android `content://` URI streams.
 
-- Enqueued files must have a supported extension, be real files, and —
-  additionally — **open successfully for reading** before anything is
-  registered (permission errors surface as dedicated messages).
-- Outputs are claimed atomically (`create_new`) and ffmpeg always writes to
-  a temp file that is renamed over the job's own empty reservation — a
-  rename can never replace a pre-existing user file.
-- Every job update (status/progress/event) passes one central, atomic
-  generation gate; superseded workers cannot touch state or emit events for
-  a newer attempt.
+## Asset-protocol scope
 
-## FFmpeg sidecar supply chain
+- Static scope: `$APPCACHE/**` (extracted diff frames under
+  `<app-cache>/previews/` and staged outputs/imports).
+- Dynamic per-file scope: enqueued inputs and reserved outputs are granted
+  individually via `allow_file(...)` with atomic rollback on batch failure.
 
-FFmpeg/FFprobe binaries are **version-pinned** and verified against
-**SHA256 checksums** before entering a build; leftovers from previous runs
-are re-validated against a per-target manifest and replaced (never reused)
-on any mismatch. Details and the pin table: `docs/ffmpeg-binaries.md`.
+## In-app updater security (`src-tauri/src/updater.rs`)
 
-## Known limitations
+- Metadata is fetched exclusively from
+  `https://api.github.com/repos/SamRonin/dropshrink/releases/latest`.
+- Initial asset URLs must match the exact prefix
+  `https://github.com/SamRonin/dropshrink/releases/download/v<ver>/<asset>`.
+- Redirects are followed manually (`redirects(0)`, max 5 hops); every hop must
+  use HTTPS on default port 443 without userinfo (`@`) and match GitHub's
+  official asset CDN hosts (`objects.githubusercontent.com` /
+  `release-assets.githubusercontent.com`) or the exact repository download
+  path.
+- `download_and_install_update` accepts only the exact asset verified and
+  cached server-side by `check_for_update` (rejecting downgrades, wrong OS/arch,
+  arbitrary URLs, and missing checksums).
+- Every download enforces a 512 MiB ceiling, exact size verification (when
+  advertised), **mandatory SHA-256 verification** (against GitHub asset
+  `digest` and/or `SHA256SUMS.txt`; fails closed if absent or conflicting), and
+  file-header magic byte checks (`.apk`, `.exe`, `.msi`, `.AppImage`, `.deb`).
+- Partial `.part-*` files are cleaned up on every failure path.
 
-- On Linux the compare preview plays videos through WebKitGTK's media
-  stack, which relies on the installed GStreamer plugin set (at minimum
-  `gst-plugins-good`/`-bad` for common MP4/WebM demuxers and decoders).
-  Frame extraction itself always works (it goes through the bundled FFmpeg);
-  without GStreamer plugins the inline `<video>` playback of very large
-  files may fall back to downloading the whole file via the asset protocol.
-  Frame-based diffing is unaffected.
+## Android permissions & JavaScript bridge
+
+Declared Android permissions:
+- `INTERNET` — HTTPS update checks/downloads from GitHub Releases and local
+  loopback preview streaming (`127.0.0.1` only).
+- `REQUEST_INSTALL_PACKAGES` — user-confirmed in-app APK updates via
+  `FileProvider` (restricted to `cacheDir/updates/*.apk`).
+- `POST_NOTIFICATIONS` — optional Android 13+ notification progress bar for
+  compression/conversion jobs.
+- `FOREGROUND_SERVICE` & `FOREGROUND_SERVICE_DATA_SYNC` — keeps compression
+  alive when the app moves to Recents or is swiped away.
+- `WAKE_LOCK` — partial wake lock held only while active jobs are processing
+  and released immediately when the queue completes.
+
+The `__DROPSHRINK_ANDROID__` JS bridge enforces strict canonical path
+allowlists:
+- `autoSaveFile`: source must be a regular file inside `cacheDir/outputs`;
+  destination `treeUri` must be empty (MediaStore `Downloads/DropShrink`) or a
+  persisted SAF tree URI with write permission. Partial MediaStore `IS_PENDING`
+  rows and failed SAF documents are deleted automatically on any error.
+- `registerPreviewVideo`: source must be a regular file inside
+  `cacheDir/imports` or `cacheDir/outputs`.
+- `installApk`: source must be a regular `.apk` file strictly inside
+  `cacheDir/updates`.
+
+All incoming Android filenames (`OpenableColumns.DISPLAY_NAME` and URI leaves)
+and output stems pass `sanitize_filename` (strips traversal segments, control
+and Unicode BiDi characters, reserved Windows names, and caps UTF-8 byte length).
+
+## Process spawning, timeouts & supply chain
+
+- All FFmpeg/FFprobe subprocesses spawn through `src-tauri/src/proc.rs`
+  (`CREATE_NO_WINDOW` on Windows, `kill_on_drop(true)` on async helpers).
+- Detection, probing, and preview frame extraction enforce hard timeouts with
+  explicit child termination (`start_kill` + bounded wait) and bounded output
+  buffers. Preview extraction supports immediate cancellation on dialog close.
+- Desktop FFmpeg sidecars and Android source archives (`ffmpeg`, `x264`,
+  `libwebp`, `libmp3lame`, `libopus`) are version-pinned and SHA-256 verified.
+  See `docs/ffmpeg-binaries.md` and `THIRD_PARTY_NOTICES.md`.

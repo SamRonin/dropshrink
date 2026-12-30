@@ -151,6 +151,81 @@
         "description": "Image file",
         "role": "Editor",
         "mimeType": "image/avif"
+      },
+      {
+        "ext": [
+          "heic",
+          "heif"
+        ],
+        "name": "Image",
+        "description": "Image file",
+        "role": "Editor",
+        "mimeType": "image/heic"
+      },
+      {
+        "ext": [
+          "ogv"
+        ],
+        "name": "Video",
+        "description": "Video file",
+        "role": "Editor",
+        "mimeType": "video/ogg"
+      },
+      {
+        "ext": [
+          "mp3"
+        ],
+        "name": "Audio",
+        "description": "Audio file",
+        "role": "Editor",
+        "mimeType": "audio/mpeg"
+      },
+      {
+        "ext": [
+          "m4a",
+          "aac"
+        ],
+        "name": "Audio",
+        "description": "Audio file",
+        "role": "Editor",
+        "mimeType": "audio/mp4"
+      },
+      {
+        "ext": [
+          "ogg",
+          "opus"
+        ],
+        "name": "Audio",
+        "description": "Audio file",
+        "role": "Editor",
+        "mimeType": "audio/ogg"
+      },
+      {
+        "ext": [
+          "flac"
+        ],
+        "name": "Audio",
+        "description": "Audio file",
+        "role": "Editor",
+        "mimeType": "audio/flac"
+      },
+      {
+        "ext": [
+          "wav"
+        ],
+        "name": "Audio",
+        "description": "Audio file",
+        "role": "Editor",
+        "mimeType": "audio/wav"
+      },
+      {
+        "ext": [
+          "aiff"
+        ],
+        "name": "Audio",
+        "description": "Audio file",
+        "role": "Editor",
+        "mimeType": "audio/aiff"
       }
     ],
     "linux": {

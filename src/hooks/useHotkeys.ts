@@ -1,5 +1,6 @@
 import { useEffect } from 'react'
 
+import { hasOpenDialog } from './useDialog'
 import { useAppStore } from '../store/useAppStore'
 import { useI18n } from '../i18n'
 
@@ -7,8 +8,8 @@ import { useI18n } from '../i18n'
 export const PICK_FILES_EVENT = 'dropshrink:pick-files'
 
 /**
- * Global keyboard shortcuts (all combos preventDefault):
- * - Ctrl/Cmd + O → open the native file picker (via `PICK_FILES_EVENT`)
+ * Global keyboard shortcuts (ignored when a modal dialog is open):
+ * - Ctrl/Cmd + O → open the native file picker
  * - Ctrl/Cmd + , → open the settings dialog
  * - Ctrl/Cmd + L → toggle UI language (fa <-> en)
  */
@@ -17,7 +18,7 @@ export function useHotkeys(): void {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey)) return
+      if (!(event.ctrlKey || event.metaKey) || hasOpenDialog()) return
 
       const key = event.key.toLowerCase()
       if (key === 'o') {

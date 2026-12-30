@@ -1,9 +1,15 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { AnimatePresence, motion } from 'framer-motion'
-import { Download, ExternalLink, Sparkles } from 'lucide-react'
+import { Download, ExternalLink, Sparkles, X } from 'lucide-react'
 
-import { api, getAndroidBridge, listenUpdateProgress } from '../lib/tauri'
+import { useDialog } from '../hooks/useDialog'
+import {
+  api,
+  getAndroidBridge,
+  isOfficialReleaseUrl,
+  listenUpdateProgress,
+} from '../lib/tauri'
 import { formatNumber } from '../lib/format'
 import { useI18n } from '../i18n'
 import { useAppStore } from '../store/useAppStore'
@@ -17,22 +23,50 @@ export function UpdateDialog() {
 
   const [downloading, setDownloading] = useState(false)
   const [percent, setPercent] = useState(0)
+  const panelRef = useRef<HTMLDivElement>(null)
+
+  const visible = Boolean(open && updateInfo)
+
+  // Proper Escape & Android Back button handling + focus trap + focus restore.
+  // While actively downloading, intercept Back/Escape without dismissing the app.
+  useDialog({
+    id: 'update-dialog',
+    open: visible,
+    onClose: () => setOpen(false),
+    panelRef,
+    blockEscape: downloading,
+  })
 
   useEffect(() => {
     if (!open) return
+    let disposed = false
     let unlisten: (() => void) | undefined
     void listenUpdateProgress((p) => {
-      if (p.percent != null) setPercent(Math.round(p.percent))
-    }).then((fn) => {
-      unlisten = fn
+      if (!disposed && p.percent != null) setPercent(Math.round(p.percent))
     })
-    return () => unlisten?.()
+      .then((fn) => {
+        if (disposed) fn()
+        else unlisten = fn
+      })
+      .catch(() => undefined)
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
   }, [open])
+
+  const openOfficialRelease = async () => {
+    if (!updateInfo || !isOfficialReleaseUrl(updateInfo.releaseUrl)) {
+      toast('error', t('error.update_unverified'))
+      return
+    }
+    await openUrl(updateInfo.releaseUrl).catch(() => undefined)
+  }
 
   const onInstall = async () => {
     if (!updateInfo) return
-    if (!updateInfo.assetUrl || !updateInfo.assetName) {
-      await openUrl(updateInfo.releaseUrl).catch(() => undefined)
+    if (!updateInfo.assetUrl || !updateInfo.assetName || !updateInfo.assetSha256) {
+      await openOfficialRelease()
       return
     }
     setDownloading(true)
@@ -64,7 +98,7 @@ export function UpdateDialog() {
 
   return (
     <AnimatePresence>
-      {open && updateInfo && (
+      {visible && updateInfo && (
         <motion.div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
           initial={{ opacity: 0 }}
@@ -74,9 +108,11 @@ export function UpdateDialog() {
           onClick={() => !downloading && setOpen(false)}
         >
           <motion.div
+            ref={panelRef}
             role="dialog"
             aria-modal="true"
-            aria-label={t('update.title')}
+            aria-labelledby="update-dialog-title"
+            tabIndex={-1}
             className="panel flex max-h-[calc(100dvh-2rem)] w-full max-w-md flex-col p-5 sm:p-6 outline-none"
             initial={{ opacity: 0, scale: 0.96, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
@@ -84,25 +120,41 @@ export function UpdateDialog() {
             transition={{ duration: 0.18 }}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center gap-2.5">
-              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent-400/15 text-accent-300">
-                <Sparkles className="h-4 w-4" aria-hidden="true" />
-              </span>
-              <div className="min-w-0">
-                <h2 className="text-base font-semibold text-zinc-100">{t('update.title')}</h2>
-                <p className="text-xs text-zinc-400">
-                  {t('update.subtitle', {
-                    version: updateInfo.version,
-                    current: updateInfo.currentVersion,
-                  })}
-                </p>
+            <div className="flex items-start justify-between gap-2.5">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent-400/15 text-accent-300">
+                  <Sparkles className="h-4 w-4" aria-hidden="true" />
+                </span>
+                <div className="min-w-0">
+                  <h2 id="update-dialog-title" className="text-base font-semibold text-zinc-100">
+                    {t('update.title')}
+                  </h2>
+                  <p className="text-xs text-zinc-400">
+                    {t('update.subtitle', {
+                      version: updateInfo.version,
+                      current: updateInfo.currentVersion,
+                    })}
+                  </p>
+                </div>
               </div>
+              <button
+                type="button"
+                disabled={downloading}
+                onClick={() => setOpen(false)}
+                aria-label={t('common.close')}
+                className="icon-btn shrink-0 disabled:opacity-40"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
             </div>
 
             {updateInfo.releaseNotes && (
               <div className="mt-4 min-h-0 flex-1 overflow-y-auto rounded-xl border border-overlay/[0.06] bg-ink-900 p-3.5">
                 <p className="mb-1.5 text-[11px] font-medium text-zinc-400">{t('update.notes')}</p>
-                <div className="whitespace-pre-wrap break-words text-xs leading-relaxed text-zinc-300" dir="auto">
+                <div
+                  className="whitespace-pre-wrap break-words text-xs leading-relaxed text-zinc-300"
+                  dir="auto"
+                >
                   {updateInfo.releaseNotes}
                 </div>
               </div>
@@ -110,7 +162,14 @@ export function UpdateDialog() {
 
             {downloading && (
               <div className="mt-4">
-                <div dir="ltr" className="h-1.5 overflow-hidden rounded-full bg-overlay/[0.08]">
+                <div
+                  dir="ltr"
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(Math.max(0, Math.min(100, percent)))}
+                  className="h-1.5 overflow-hidden rounded-full bg-overlay/[0.08]"
+                >
                   <div
                     className="h-full rounded-full bg-gradient-to-r from-accent-400 to-emerald-400 transition-all duration-150"
                     style={{ width: `${Math.max(2, Math.min(100, percent))}%` }}
@@ -125,7 +184,7 @@ export function UpdateDialog() {
             <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
-                onClick={() => void openUrl(updateInfo.releaseUrl).catch(() => undefined)}
+                onClick={() => void openOfficialRelease()}
                 className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs text-zinc-400 transition-colors hover:text-zinc-200"
               >
                 <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />

@@ -1,3 +1,4 @@
+mod android_sync;
 mod commands;
 mod detect;
 mod jobs;
@@ -19,8 +20,6 @@ pub fn run() {
     let mut builder = tauri::Builder::default();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        // Must be registered first: a second launch (e.g. "Open with" while
-        // the app is already running) hands its files to this instance.
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             open_files::queue(app, open_files::from_args(args));
             open_files::focus_main_window(app);
@@ -35,7 +34,18 @@ pub fn run() {
             let initial_theme = stored.theme;
             let mut state = state::AppState::new(stored);
             state.settings_path = settings::settings_path(app.handle());
+
+            if let Ok(cache_dir) = app.handle().path().app_cache_dir() {
+                android_sync::cleanup_stale_cache(&cache_dir);
+                if let Some(lang) = android_sync::load_saved_lang(&cache_dir) {
+                    *state.ui_lang.lock().unwrap() = lang;
+                }
+                *state.app_cache_dir.lock().unwrap() = Some(cache_dir);
+            }
             app.manage(state);
+
+            #[cfg(target_os = "android")]
+            commands::start_android_cancel_watcher(app.handle().clone());
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Some(win) = app.get_webview_window("main") {
@@ -46,13 +56,13 @@ pub fn run() {
                     settings::ThemeMode::Light => {
                         let _ = win.set_theme(Some(tauri::Theme::Light));
                     }
-                    settings::ThemeMode::System => {
-                        // Leave preferred_theme unset (None) so the window follows the OS.
-                    }
+                    settings::ThemeMode::System => {}
                 }
             }
 
-            // Windows and Linux pass the files as command-line arguments.
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let _ = initial_theme;
+
             open_files::queue(app.handle(), open_files::from_args(std::env::args()));
             Ok(())
         })
@@ -62,7 +72,10 @@ pub fn run() {
             commands::enqueue_files,
             commands::start_jobs,
             commands::begin_imports,
+            commands::get_jobs,
             commands::set_ready_preset,
+            commands::set_ready_config,
+            commands::set_ui_lang,
             commands::should_autostart,
             commands::take_pending_open,
             commands::cancel_job,
@@ -80,12 +93,12 @@ pub fn run() {
             commands::save_output_to_path,
             commands::prepare_preview,
             commands::video_preview,
+            commands::cancel_preview,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {
-        // macOS delivers "Open with" / double-click files as Opened events.
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let tauri::RunEvent::Opened { urls } = &event {
             let paths = urls

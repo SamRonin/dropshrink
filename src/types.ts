@@ -3,9 +3,17 @@
  * The Rust side mirrors these shapes with `#[serde(rename_all = "camelCase")]`.
  */
 
-export type Preset = 'telegram' | 'web' | 'extreme'
+export type JobMode = 'compress' | 'convert'
 
-export type JobKind = 'video' | 'image'
+export type Preset =
+  | 'telegram'
+  | 'web'
+  | 'balanced'
+  | 'high'
+  | 'extreme'
+  | 'lossless'
+
+export type JobKind = 'video' | 'image' | 'audio'
 
 export type JobStatus =
   | 'importing'
@@ -24,7 +32,9 @@ export interface Job {
   outputPath: string | null
   fileName: string
   kind: JobKind
+  mode: JobMode
   preset: Preset
+  targetFormat: string | null
   inputSize: number
   status: JobStatus
   /** 0..100; `null` means indeterminate (e.g. images). */
@@ -75,10 +85,23 @@ export interface FfmpegStatus {
   source: FfmpegSource
   hasX265: boolean
   hasVp9: boolean
+  hasVp8: boolean
+  hasAv1: boolean
+  hasMpeg4: boolean
+  hasMp3: boolean
+  hasOpus: boolean
+  hasVorbis: boolean
+  hasFlac: boolean
+  hasWmav2: boolean
+  hasAc3: boolean
+  hasAvif: boolean
+  av1Encoder: string | null
   hwAccel: HwAccelStatus
 }
 
-export type WebCodec = 'h264' | 'vp9'
+export type WebCodec = 'h264' | 'h265' | 'vp9' | 'vp8' | 'av1' | 'mpeg4'
+
+export type AudioCodec = 'auto' | 'aac' | 'mp3' | 'opus' | 'vorbis' | 'flac'
 
 export type QualityMode = 'preset' | 'quality' | 'targetsize'
 
@@ -88,6 +111,7 @@ export type ThemeMode = 'dark' | 'light' | 'system'
 export interface AppSettings {
   maxConcurrent: number
   webCodec: WebCodec
+  audioCodec: AudioCodec
   autoSave: boolean
   outputDir: string | null
   stripMetadata: boolean
@@ -110,6 +134,7 @@ export interface UpdateInfo {
   assetName: string | null
   assetUrl: string | null
   assetSize: number | null
+  assetSha256: string | null
 }
 
 export interface UpdateProgress {

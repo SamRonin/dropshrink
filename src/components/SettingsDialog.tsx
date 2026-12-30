@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { AnimatePresence, motion } from 'framer-motion'
-import { FolderOpen, RefreshCw, RotateCcw, Zap } from 'lucide-react'
+import { FolderOpen, RefreshCw, RotateCcw, X, Zap } from 'lucide-react'
 
-import type { AppSettings, ThemeMode, WebCodec } from '../types'
+import type { AppSettings, AudioCodec, ThemeMode, WebCodec } from '../types'
+import { useDialog } from '../hooks/useDialog'
 import {
   api,
   formatOutputDirLabel,
@@ -17,10 +18,23 @@ import { useAppStore } from '../store/useAppStore'
 
 const MAX_CONCURRENT_RANGE = 8
 
-const CODEC_LABEL_KEYS: Record<WebCodec, string> = {
-  h264: 'settings.webCodec.h264',
-  vp9: 'settings.webCodec.vp9',
-}
+const CODEC_OPTIONS: Array<{ id: WebCodec; labelKey: string }> = [
+  { id: 'h264', labelKey: 'settings.webCodec.h264' },
+  { id: 'h265', labelKey: 'settings.webCodec.h265' },
+  { id: 'vp9', labelKey: 'settings.webCodec.vp9' },
+  { id: 'vp8', labelKey: 'settings.webCodec.vp8' },
+  { id: 'av1', labelKey: 'settings.webCodec.av1' },
+  { id: 'mpeg4', labelKey: 'settings.webCodec.mpeg4' },
+]
+
+const AUDIO_CODEC_OPTIONS: Array<{ id: AudioCodec; labelKey: string }> = [
+  { id: 'auto', labelKey: 'settings.audioCodec.auto' },
+  { id: 'aac', labelKey: 'settings.audioCodec.aac' },
+  { id: 'mp3', labelKey: 'settings.audioCodec.mp3' },
+  { id: 'opus', labelKey: 'settings.audioCodec.opus' },
+  { id: 'vorbis', labelKey: 'settings.audioCodec.vorbis' },
+  { id: 'flac', labelKey: 'settings.audioCodec.flac' },
+]
 
 const THEME_LABEL_KEYS: Record<ThemeMode, string> = {
   dark: 'settings.theme.dark',
@@ -31,6 +45,7 @@ const THEME_LABEL_KEYS: Record<ThemeMode, string> = {
 const DEFAULT_SETTINGS: AppSettings = {
   maxConcurrent: 2,
   webCodec: 'h264',
+  audioCodec: 'auto',
   autoSave: true,
   outputDir: null,
   stripMetadata: true,
@@ -62,8 +77,16 @@ export function SettingsDialog() {
 
   const [draft, setDraft] = useState<AppSettings | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [saving, setSaving] = useState(false)
   const panelRef = useRef<HTMLDivElement>(null)
   const isMobile = isMobilePlatform()
+
+  useDialog({
+    id: 'settings-dialog',
+    open: Boolean(settingsOpen && draft),
+    onClose: () => setSettingsOpen(false),
+    panelRef,
+  })
 
   const checkUpdates = async () => {
     setCheckingUpdate(true)
@@ -89,23 +112,6 @@ export function SettingsDialog() {
       setDraft(settings ?? DEFAULT_SETTINGS)
     }
   }, [settingsOpen, settings])
-
-  // Move keyboard focus into the dialog when it opens.
-  useEffect(() => {
-    if (!settingsOpen) return
-    const raf = requestAnimationFrame(() => panelRef.current?.focus())
-    return () => cancelAnimationFrame(raf)
-  }, [settingsOpen])
-
-  // Esc closes the dialog.
-  useEffect(() => {
-    if (!settingsOpen) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setSettingsOpen(false)
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [settingsOpen, setSettingsOpen])
 
   // Receive SAF folder selections returned from Android's native OpenDocumentTree picker.
   useEffect(() => {
@@ -155,12 +161,12 @@ export function SettingsDialog() {
   }
 
   const save = async () => {
-    if (!draft) return
+    if (!draft || saving) return
+    setSaving(true)
     try {
       const previousDir = settings?.ffmpegDir ?? null
       await api.updateSettings(draft)
       setSettings(draft)
-      // The custom FFmpeg folder affects binary detection → re-run it.
       if ((draft.ffmpegDir ?? null) !== previousDir) {
         try {
           const status = await api.redetectFfmpeg()
@@ -172,9 +178,9 @@ export function SettingsDialog() {
       toast('success', t('toast.settingsSaved'))
       setSettingsOpen(false)
     } catch (err) {
-      // A failed persistence is a real error (the backend surfaces filesystem
-      // failures) — show it translated instead of a raw string.
       toast('error', translateBackendError(String(err), t))
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -193,7 +199,7 @@ export function SettingsDialog() {
             ref={panelRef}
             role="dialog"
             aria-modal="true"
-            aria-label={t('settings.title')}
+            aria-labelledby="settings-dialog-title"
             tabIndex={-1}
             className="panel flex max-h-[calc(100dvh-2rem)] w-full max-w-md flex-col p-5 sm:p-6 outline-none"
             initial={{ opacity: 0, scale: 0.96, y: 8 }}
@@ -202,9 +208,19 @@ export function SettingsDialog() {
             transition={{ duration: 0.18, ease: 'easeOut' }}
             onClick={(event) => event.stopPropagation()}
           >
-            <h2 className="shrink-0 text-base font-semibold text-zinc-100">
-              {t('settings.title')}
-            </h2>
+            <div className="flex shrink-0 items-center justify-between gap-2">
+              <h2 id="settings-dialog-title" className="text-base font-semibold text-zinc-100">
+                {t('settings.title')}
+              </h2>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label={t('common.close')}
+                onClick={() => setSettingsOpen(false)}
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
 
             {/* Scrolls when the window is too short; the title and buttons stay visible. */}
             <div className="-mx-1 mt-5 flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-1">
@@ -277,13 +293,13 @@ export function SettingsDialog() {
                 </p>
               </div>
 
-              {/* Web preset codec */}
+              {/* Video codec */}
               <div>
                 <p className="text-sm font-medium text-zinc-200">
                   {t('settings.webCodec')}
                 </p>
-                <div className="mt-2 grid grid-cols-2 gap-2">
-                  {(Object.keys(CODEC_LABEL_KEYS) as WebCodec[]).map((codec) => {
+                <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  {CODEC_OPTIONS.map(({ id: codec, labelKey }) => {
                     const selected = draft.webCodec === codec
                     return (
                       <button
@@ -295,19 +311,53 @@ export function SettingsDialog() {
                             current ? { ...current, webCodec: codec } : current,
                           )
                         }
-                        className={`inline-flex h-9 items-center justify-center rounded-xl border px-3 text-xs font-medium transition-colors ${
+                        className={`inline-flex h-9 items-center justify-center rounded-xl border px-2 text-xs font-medium transition-colors ${
                           selected
                             ? 'border-accent-400/60 bg-accent-400/10 text-accent-200'
                             : 'border-overlay/[0.06] bg-ink-900 text-zinc-400 hover:border-overlay/15 hover:text-zinc-200'
                         }`}
                       >
-                        {t(CODEC_LABEL_KEYS[codec])}
+                        {t(labelKey)}
                       </button>
                     )
                   })}
                 </div>
                 <p className="mt-1.5 text-xs text-zinc-500">
                   {t('settings.webCodecHint')}
+                </p>
+              </div>
+
+              {/* Audio codec */}
+              <div>
+                <p className="text-sm font-medium text-zinc-200">
+                  {t('settings.audioCodec')}
+                </p>
+                <div className="mt-2 grid grid-cols-3 gap-2">
+                  {AUDIO_CODEC_OPTIONS.map(({ id: codec, labelKey }) => {
+                    const selected = draft.audioCodec === codec
+                    return (
+                      <button
+                        key={codec}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() =>
+                          setDraft((current) =>
+                            current ? { ...current, audioCodec: codec } : current,
+                          )
+                        }
+                        className={`inline-flex h-9 items-center justify-center rounded-xl border px-2 text-xs font-medium transition-colors ${
+                          selected
+                            ? 'border-accent-400/60 bg-accent-400/10 text-accent-200'
+                            : 'border-overlay/[0.06] bg-ink-900 text-zinc-400 hover:border-overlay/15 hover:text-zinc-200'
+                        }`}
+                      >
+                        {t(labelKey)}
+                      </button>
+                    )
+                  })}
+                </div>
+                <p className="mt-1.5 text-xs text-zinc-500">
+                  {t('settings.audioCodecHint')}
                 </p>
               </div>
 
@@ -505,7 +555,7 @@ export function SettingsDialog() {
                     {t('settings.version')}
                   </p>
                   <p dir="ltr" className="mt-0.5 font-mono text-xs text-zinc-400">
-                    v{appVersion ?? '0.7.0'}
+                    v{appVersion ?? '0.8.0'}
                   </p>
                 </div>
                 <button
@@ -534,8 +584,9 @@ export function SettingsDialog() {
               </button>
               <button
                 type="button"
+                disabled={saving}
                 onClick={() => void save()}
-                className="rounded-xl bg-accent-500 px-4 py-2 text-sm font-semibold text-zinc-950 transition-all hover:bg-accent-400 active:scale-95"
+                className="rounded-xl bg-accent-500 px-4 py-2 text-sm font-semibold text-zinc-950 transition-all hover:bg-accent-400 active:scale-95 disabled:opacity-60"
               >
                 {t('settings.save')}
               </button>

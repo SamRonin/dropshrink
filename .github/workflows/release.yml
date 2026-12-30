@@ -317,3 +317,42 @@ jobs:
           OUT="DropShrink_${VERSION}_arm64.apk"
           bash scripts/sign-and-verify-apk.sh "$APK" "$OUT"
           gh release upload "v$VERSION" "$OUT" --clobber --repo "$GITHUB_REPOSITORY"
+
+  checksums:
+    name: Generate & upload SHA256SUMS.txt
+    needs: [verify, build, android]
+    if: >-
+      always() &&
+      (needs.verify.result == 'success' || needs.verify.result == 'skipped') &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      (needs.android.result == 'success' || needs.android.result == 'skipped') &&
+      (needs.build.result == 'success' || needs.android.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Compute SHA256SUMS.txt from all attached draft release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          TAG="v$VERSION"
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$WORK" --pattern "*" --skip-existing
+          rm -f "$WORK/SHA256SUMS.txt"
+          (
+            cd "$WORK"
+            LC_ALL=C ls -1 | LC_ALL=C sort | while IFS= read -r file; do
+              test -f "$file" || continue
+              sha256sum "$file"
+            done
+          ) > "$WORK/SHA256SUMS.txt"
+          test -s "$WORK/SHA256SUMS.txt"
+          echo "Generated SHA256SUMS.txt for $TAG:"
+          cat "$WORK/SHA256SUMS.txt"
+          gh release upload "$TAG" "$WORK/SHA256SUMS.txt" --clobber --repo "$GITHUB_REPOSITORY"

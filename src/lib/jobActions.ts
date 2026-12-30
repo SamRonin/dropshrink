@@ -92,5 +92,15 @@ export function translateBackendError(
   if (assetScopeFailed) {
     return `${t('error.asset_scope')} — ${assetScopeFailed[1]}`
   }
+  const unsupportedConv = message.match(/^unsupported_conversion: (.+)$/)
+  if (unsupportedConv) {
+    return `${t('error.unsupported_conversion')} — ${unsupportedConv[1]}`
+  }
+  if (message.includes('update_integrity_') || message.includes('update_invalid_url') || message.includes('update_arch_mismatch') || message.includes('update_version_mismatch')) {
+    return t('error.update_unverified')
+  }
+  if (message.includes('probe_timeout') || message.includes('frame_timeout')) {
+    return t('error.timeout')
+  }
   return message
 }

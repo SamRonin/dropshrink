@@ -2,13 +2,20 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::Notify;
 
+use crate::proc::{read_bounded, run_with_timeout, tokio_command, KILL_WAIT_TIMEOUT};
 use crate::runner::PROBE_CANCELED;
 use crate::state::AppState;
 
-/// Metadata extracted with ffprobe; drives scaling caps and progress math.
+/// Hard upper bound for a single `ffprobe` call so corrupt or stalled files
+/// can never hang job preparation or Preview & Compare.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_PROBE_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Metadata extracted with ffprobe; drives scaling caps, audio settings, and progress math.
 #[derive(Debug, Clone)]
 pub struct MediaInfo {
     pub duration_secs: Option<f64>,
@@ -17,6 +24,9 @@ pub struct MediaInfo {
     pub fps: Option<f32>,
     pub has_audio: bool,
     pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u32>,
 }
 
 fn parse_rational(raw: &str) -> Option<f32> {
@@ -32,20 +42,28 @@ fn parse_rational(raw: &str) -> Option<f32> {
     Some(num / den)
 }
 
-pub async fn probe(ffprobe_path: &str, input: &Path) -> Result<MediaInfo, String> {
-    let output = crate::proc::tokio_command(ffprobe_path)
-        .args([
-            "-v",
-            "error",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-        ])
-        .arg(input)
-        .output()
+pub async fn probe_with_timeout(
+    ffprobe_path: &str,
+    input: &Path,
+    timeout: Duration,
+) -> Result<MediaInfo, String> {
+    let mut cmd = tokio_command(ffprobe_path);
+    cmd.args([
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+    ])
+    .arg(input);
+
+    let output = run_with_timeout(&mut cmd, timeout, MAX_PROBE_OUTPUT_BYTES)
         .await
-        .map_err(|e| format!("probe_spawn_failed: {e}"))?;
+        .map_err(|e| match e {
+            crate::proc::RunError::Timeout => "probe_timeout".to_string(),
+            other => format!("probe_spawn_failed: {other}"),
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -59,17 +77,26 @@ pub async fn probe(ffprobe_path: &str, input: &Path) -> Result<MediaInfo, String
     parse_media_info(json)
 }
 
-/// Cancellable probe: registers the job's kill switch while ffprobe runs, so
-/// `cancel_job` stops the process promptly — probing cancellation behaves
-/// exactly like cancelling a running encode. On cancellation the child is
-/// killed, waited for, and `Err(PROBE_CANCELED)` is returned.
+/// Cancellable, timeout-bounded probe: registers the job's kill switch while
+/// ffprobe runs, so `cancel_job` stops the process promptly and a wedged file
+/// cannot hang probing indefinitely.
 pub async fn probe_cancellable(
     state: &AppState,
     id: &str,
     ffprobe_path: &str,
     input: &Path,
 ) -> Result<MediaInfo, String> {
-    let mut child = match crate::proc::tokio_command(ffprobe_path)
+    probe_cancellable_with_timeout(state, id, ffprobe_path, input, PROBE_TIMEOUT).await
+}
+
+pub async fn probe_cancellable_with_timeout(
+    state: &AppState,
+    id: &str,
+    ffprobe_path: &str,
+    input: &Path,
+    timeout: Duration,
+) -> Result<MediaInfo, String> {
+    let mut child = match tokio_command(ffprobe_path)
         .args([
             "-v",
             "error",
@@ -92,7 +119,6 @@ pub async fn probe_cancellable(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    // Register the kill switch so cancel_job can stop this probe promptly.
     let kill_switch = Arc::new(Notify::new());
     {
         let mut jobs = state.jobs.lock().unwrap();
@@ -100,47 +126,45 @@ pub async fn probe_cancellable(
             let canceled = control.cancel.load(Ordering::SeqCst);
             control.kill = Some(Arc::clone(&kill_switch));
             if canceled {
-                // cancel_job ran before the switch existed — kill right away.
                 kill_switch.notify_one();
             }
         }
     }
 
-    // Collect stdout (the JSON report) and stderr while the probe runs so a
-    // chatty child can never deadlock on a full pipe and error diagnostics are
-    // preserved when ffprobe exits with a non-zero code.
     let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(stdout) = stdout {
-            use tokio::io::AsyncReadExt;
-            let mut reader = stdout;
-            let _ = reader.read_to_end(&mut buf).await;
+        match stdout {
+            Some(r) => read_bounded(r, MAX_PROBE_OUTPUT_BYTES).await,
+            None => Vec::new(),
         }
-        buf
     });
     let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut stderr) = stderr {
-            use tokio::io::AsyncReadExt;
-            let _ = stderr.read_to_end(&mut buf).await;
+        match stderr {
+            Some(r) => read_bounded(r, 256 * 1024).await,
+            None => Vec::new(),
         }
-        buf
     });
 
     let result = tokio::select! {
         status = child.wait() => {
             match status {
                 Ok(s) if s.success() => {
-                    // Process exited cleanly → finish reading the pipes.
-                    let out = stdout_task.await.unwrap_or_default();
-                    let _ = stderr_task.await;
+                    let out = tokio::time::timeout(Duration::from_secs(2), stdout_task)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default();
+                    stderr_task.abort();
                     let json: Value = serde_json::from_slice(&out)
                         .map_err(|e| format!("probe_parse_failed: {e}"))?;
                     parse_media_info(json)
                 }
                 Ok(s) => {
-                    let _ = stdout_task.await;
-                    let err_bytes = stderr_task.await.unwrap_or_default();
+                    stdout_task.abort();
+                    let err_bytes = tokio::time::timeout(Duration::from_secs(2), stderr_task)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default();
                     let stderr_text = String::from_utf8_lossy(&err_bytes);
                     let detail = stderr_text.lines().last().unwrap_or("").trim();
                     let code = s
@@ -153,22 +177,28 @@ pub async fn probe_cancellable(
                     }
                 }
                 Err(e) => {
-                    let _ = stdout_task.await;
-                    let _ = stderr_task.await;
+                    stdout_task.abort();
+                    stderr_task.abort();
                     Err(format!("probe_wait_failed: {e}"))
                 }
             }
         }
+        _ = tokio::time::sleep(timeout) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(KILL_WAIT_TIMEOUT, child.wait()).await;
+            stdout_task.abort();
+            stderr_task.abort();
+            Err("probe_timeout".to_string())
+        }
         _ = kill_switch.notified() => {
             let _ = child.start_kill();
-            let _ = child.wait().await;
-            let _ = stdout_task.await;
-            let _ = stderr_task.await;
+            let _ = tokio::time::timeout(KILL_WAIT_TIMEOUT, child.wait()).await;
+            stdout_task.abort();
+            stderr_task.abort();
             Err(PROBE_CANCELED.to_string())
         }
     };
 
-    // Release the kill switch in the registry.
     {
         let mut jobs = state.jobs.lock().unwrap();
         if let Some(control) = jobs.get_mut(id) {
@@ -187,12 +217,16 @@ fn parse_media_info(json: Value) -> Result<MediaInfo, String> {
         fps: None,
         has_audio: false,
         video_codec: None,
+        audio_codec: None,
+        sample_rate: None,
+        channels: None,
     };
 
     if let Some(duration) = json
         .pointer("/format/duration")
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d >= 0.0)
     {
         info.duration_secs = Some(duration);
     }
@@ -226,7 +260,23 @@ fn parse_media_info(json: Value) -> Result<MediaInfo, String> {
                             });
                     }
                 }
-                Some("audio") => info.has_audio = true,
+                Some("audio") => {
+                    info.has_audio = true;
+                    if info.audio_codec.is_none() {
+                        info.audio_codec = stream
+                            .get("codec_name")
+                            .and_then(|v| v.as_str())
+                            .map(String::from);
+                        info.sample_rate = stream
+                            .get("sample_rate")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<u32>().ok());
+                        info.channels = stream
+                            .get("channels")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as u32);
+                    }
+                }
                 _ => {}
             }
         }
@@ -253,7 +303,7 @@ mod tests {
     async fn probe_cancellable_rejects_nonzero_exit_even_with_valid_json() {
         use std::os::unix::fs::PermissionsExt;
 
-        use crate::jobs::{JobKind, Preset};
+        use crate::jobs::{JobKind, JobMode, Preset};
         use crate::settings::Settings;
         use crate::state::{JobControl, JobSpec};
 
@@ -283,7 +333,9 @@ mod tests {
                 input_path: input.to_string_lossy().to_string(),
                 file_name: "bad.mp4".to_string(),
                 kind: JobKind::Video,
+                mode: JobMode::Compress,
                 preset: Preset::Telegram,
+                target_format: None,
                 input_size: 3,
             }),
         );
@@ -296,6 +348,60 @@ mod tests {
             "got: {err}"
         );
         assert!(state.jobs.lock().unwrap()["job-probe-fail"].kill.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_cancellable_times_out_and_releases_kill_switch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::jobs::{JobKind, JobMode, Preset};
+        use crate::settings::Settings;
+        use crate::state::{JobControl, JobSpec};
+
+        let dir =
+            std::env::temp_dir().join(format!("dropshrink-probe-{}-timeout", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fake = dir.join("fake-ffprobe-hang.sh");
+        std::fs::write(&fake, "#!/bin/bash\nsleep 30\n").unwrap();
+        let mut perms = std::fs::metadata(&fake).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake, perms).unwrap();
+
+        let input = dir.join("hang.mp4");
+        std::fs::write(&input, b"hang").unwrap();
+
+        let state = AppState::new(Settings::default());
+        state.jobs.lock().unwrap().insert(
+            "job-probe-timeout".to_string(),
+            JobControl::new(JobSpec {
+                id: "job-probe-timeout".to_string(),
+                input_path: input.to_string_lossy().to_string(),
+                file_name: "hang.mp4".to_string(),
+                kind: JobKind::Video,
+                mode: JobMode::Compress,
+                preset: Preset::Telegram,
+                target_format: None,
+                input_size: 4,
+            }),
+        );
+
+        let err = probe_cancellable_with_timeout(
+            &state,
+            "job-probe-timeout",
+            fake.to_str().unwrap(),
+            &input,
+            Duration::from_millis(120),
+        )
+        .await
+        .expect_err("wedged ffprobe must time out");
+        assert_eq!(err, "probe_timeout");
+        assert!(state.jobs.lock().unwrap()["job-probe-timeout"]
+            .kill
+            .is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

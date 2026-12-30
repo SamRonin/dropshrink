@@ -2,7 +2,7 @@ import { AnimatePresence } from 'framer-motion'
 import { Play, Trash2 } from 'lucide-react'
 
 import { FileCard } from './FileCard'
-import { api } from '../lib/tauri'
+import { api, startAndroidServiceIfAvailable } from '../lib/tauri'
 import { hapticTap } from '../lib/haptics'
 import { translateBackendError } from '../lib/jobActions'
 import { formatNumber } from '../lib/format'
@@ -23,6 +23,7 @@ export function QueueList() {
       .map((j) => j.id)
     if (readyIds.length === 0) return
     hapticTap()
+    startAndroidServiceIfAvailable()
     api
       .startJobs(readyIds)
       .then(() => toast('success', t('toast.started')))

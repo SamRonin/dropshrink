@@ -1,19 +1,17 @@
 name: Release retry
 
-# GitHub's macOS arm64 hosted runner pool is periodically saturated
-# (actions/runner-images #11881, #15291): queued jobs get cancelled after
-# ~15 minutes without a runner being assigned. This companion workflow keeps
-# the Release pipeline alive:
+# GitHub's macOS hosted runner pool is periodically saturated
+# (actions/runner-images #11881, #15291): queued jobs can be cancelled while
+# waiting for a runner to be assigned. This companion workflow:
 #
-#   * When a Release run failed **only** because macOS build jobs were
-#     cancelled in the runner queue (no step executed), re-run exactly those
-#     jobs — one API call per job id, up to MAX_ATTEMPTS per tag — so a
-#     temporary capacity shortage never breaks a release permanently.
-#     Genuine failures (Linux, Windows, a macOS build error, a failing verify
-#     job) are never re-run and never masked by an auto-retry.
-#   * When a Release run fully succeeded, publish the draft release — but only
-#     after verifying that every expected platform artifact is actually
-#     attached, so an incomplete build can never be published.
+#   * Re-runs **only** starved macOS build jobs (conclusion == cancelled and
+#     0 executed steps), bounded by MAX_ATTEMPTS. Genuine failures are never
+#     retried or masked.
+#   * On a completed **real tag push** (never on manual workflow_dispatch runs
+#     against a branch), verifies that every expected platform artifact AND
+#     SHA256SUMS.txt are attached to the release. It only flips --draft=false
+#     when the repository variable AUTO_PUBLISH_RELEASES is explicitly set to
+#     'true'; otherwise the verified release stays as a draft for review.
 #
 on:
   workflow_run:
@@ -37,7 +35,6 @@ jobs:
       github.event.workflow_run.conclusion == 'startup_failure'
     runs-on: ubuntu-latest
     permissions:
-      # Least privilege: re-running individual jobs is all this job needs.
       actions: write
     steps:
       - name: Re-run only the starved macOS build jobs (bounded by attempt count)
@@ -54,20 +51,9 @@ jobs:
             exit 1
           fi
 
-          # Inspect every job of the failed run (paginate for large matrices).
-          # A job counts as "starved" only when ALL of the following hold:
-          #   * it is a macOS build job (the saturated arm64/x64 pool),
-          #   * its conclusion is "cancelled",
-          #   * it never ran a single step (cancelled while waiting for a
-          #     hosted runner to be assigned).
-          # Everything else — a real Linux/Windows failure, a macOS job that
-          # failed during its build, a failing verify job, a cancelled
-          # non-macOS job — is a genuine failure: rerunning anything would
-          # either hide it or burn runners pointlessly, so the workflow
-          # refuses to retry and leaves the failure visible.
           JOBS="$(gh api --paginate \
             "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" \
-            --jq '.jobs[] | {"id": .id, "name": .name, "conclusion": .conclusion, "steps": (.steps | length)}')"
+            --jq '.jobs[] | {"id": .id, "name": .name, "conclusion": .conclusion, "steps": ((.steps // []) | length)}')"
           STARVED_IDS="$(echo "$JOBS" | jq -r '
             select(.conclusion == "cancelled" and .steps == 0 and (.name | test("macos"))) | .id' | sort -u)"
           GENUINE="$(echo "$JOBS" | jq -r '
@@ -94,7 +80,7 @@ jobs:
           fi
 
           echo "Re-running only the starved macOS jobs (by job id):" | tee -a "$GITHUB_STEP_SUMMARY"
-          sleep 120   # small backoff before re-entering the provisioning queue
+          sleep 120
           RERUNNED=0
           for JOB_ID in $STARVED_IDS; do
             JOB_NAME="$(echo "$JOBS" | jq -r "select(.id == $JOB_ID) | .name")"
@@ -111,27 +97,60 @@ jobs:
           fi
           echo "Re-run requested for $RERUNNED job(s); next attempt: $((ATTEMPT + 1)) of $MAX_ATTEMPTS." | tee -a "$GITHUB_STEP_SUMMARY"
 
-  publish-release:
-    name: Publish draft release when complete
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch != 'v0.6.1' && github.event.workflow_run.head_branch != 'v0.7.0'
+  verify-and-publish-release:
+    name: Verify tag release (publish only if opted in)
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
     permissions:
-      # Least privilege: publishing the draft release is all this job needs.
       contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Verify the build artifacts are complete before publishing
+      - name: Verify run originates from a real semver git tag (not a branch)
+        id: tagcheck
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event.workflow_run.head_branch }}
+          CANDIDATE_TAG: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CANDIDATE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Skipping: ref '$CANDIDATE_TAG' is not a semver release tag (vX.Y.Z)." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          TAG_OBJ="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$CANDIDATE_TAG" 2>/dev/null || true)"
+          if [ -z "$TAG_OBJ" ]; then
+            echo "Skipping: refs/tags/$CANDIDATE_TAG does not exist." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          OBJ_TYPE="$(echo "$TAG_OBJ" | jq -r '.object.type')"
+          OBJ_SHA="$(echo "$TAG_OBJ" | jq -r '.object.sha')"
+          if [ "$OBJ_TYPE" = "tag" ]; then
+            TAG_SHA="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$OBJ_SHA" --jq '.object.sha')"
+          else
+            TAG_SHA="$OBJ_SHA"
+          fi
+          if [ "$TAG_SHA" != "$HEAD_SHA" ]; then
+            echo "Skipping: tag $CANDIDATE_TAG ($TAG_SHA) does not match run commit ($HEAD_SHA)." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "is_tag=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$CANDIDATE_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Verify all required release artifacts and SHA256SUMS.txt are attached
+        if: steps.tagcheck.outputs.is_tag == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tagcheck.outputs.tag }}
         run: |
           set -euo pipefail
           VERSION="${TAG#v}"
-          # Every artifact the release matrix is expected to attach: Linux
-          # (AppImage + zsync + deb), Windows x64/arm64 (MSI + NSIS setup),
-          # macOS x64/arm64 (DMG + updater app.tar.gz), and Android arm64 APK.
           REQUIRED=(
             "DropShrink_${VERSION}_aarch64.dmg"
             "DropShrink_${VERSION}_x64.dmg"
@@ -145,6 +164,7 @@ jobs:
             "DropShrink_aarch64.app.tar.gz"
             "DropShrink_x64.app.tar.gz"
             "DropShrink_${VERSION}_arm64.apk"
+            "SHA256SUMS.txt"
           )
           ASSETS="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
           MISSING=0
@@ -155,19 +175,23 @@ jobs:
             fi
           done
           if [ "$MISSING" -ne 0 ]; then
-            echo "Refusing to publish an incomplete release — the draft stays unpublished for manual inspection."
+            echo "Refusing to publish an incomplete release — the draft stays unpublished for inspection."
             exit 1
           fi
-          EXPECTED_COUNT=${#REQUIRED[@]}
-          echo "All $EXPECTED_COUNT expected artifacts are attached to $TAG."
+          echo "All ${#REQUIRED[@]} expected artifacts (including SHA256SUMS.txt) are attached to $TAG." | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Publish the draft release with bilingual notes
+      - name: Publish draft release only when AUTO_PUBLISH_RELEASES is enabled
+        if: steps.tagcheck.outputs.is_tag == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event.workflow_run.head_branch }}
+          TAG: ${{ steps.tagcheck.outputs.tag }}
+          AUTO_PUBLISH: ${{ vars.AUTO_PUBLISH_RELEASES || 'false' }}
         run: |
           set -euo pipefail
-          echo "Release run ${{ github.event.workflow_run.id }} succeeded for $TAG — publishing."
+          if [ "$AUTO_PUBLISH" != "true" ]; then
+            echo "AUTO_PUBLISH_RELEASES is '$AUTO_PUBLISH' — keeping $TAG as a verified draft awaiting manual publish." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           NOTES_FILE=".github/release-notes/${TAG}.md"
           if [ ! -f "$NOTES_FILE" ]; then
             echo "::warning::No notes file at $NOTES_FILE — publishing without custom notes."

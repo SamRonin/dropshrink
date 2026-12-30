@@ -13,6 +13,7 @@ import {
   FolderOpen,
   Image as ImageIcon,
   Loader2,
+  Music,
   Play,
   RotateCcw,
   X,
@@ -20,7 +21,12 @@ import {
 import type { LucideIcon } from 'lucide-react'
 
 import type { Job, JobStatus } from '../types'
-import { api, fileExtension, isMobilePlatform } from '../lib/tauri'
+import {
+  api,
+  fileExtension,
+  isMobilePlatform,
+  startAndroidServiceIfAvailable,
+} from '../lib/tauri'
 import { hapticTap } from '../lib/haptics'
 import { STATUS_LABEL_KEYS, jobActions, translateBackendError } from '../lib/jobActions'
 import {
@@ -104,6 +110,7 @@ export const FileCard = memo(
 
   const onStart = () => {
     hapticTap()
+    startAndroidServiceIfAvailable()
     api
       .startJobs([job.id])
       .then(() => toast('success', t('toast.started')))
@@ -147,6 +154,8 @@ export const FileCard = memo(
   }
 
   const onRetry = () => {
+    hapticTap()
+    startAndroidServiceIfAvailable()
     api
       .retryJob(job.id)
       .then(() => {
@@ -183,11 +192,15 @@ export const FileCard = memo(
             className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
               job.kind === 'video'
                 ? 'bg-accent-400/10 text-accent-300'
-                : 'bg-amber-400/10 text-amber-300'
+                : job.kind === 'audio'
+                  ? 'bg-sky-400/10 text-sky-300'
+                  : 'bg-amber-400/10 text-amber-300'
             }`}
           >
             {job.kind === 'video' ? (
               <Film className="h-5 w-5" aria-hidden="true" />
+            ) : job.kind === 'audio' ? (
+              <Music className="h-5 w-5" aria-hidden="true" />
             ) : (
               <ImageIcon className="h-5 w-5" aria-hidden="true" />
             )}
@@ -224,7 +237,7 @@ export const FileCard = memo(
         </div>
 
         {/* Row 2 — progress zone */}
-        <div className="mt-3 flex items-center gap-2">
+        <div className="mt-3 flex flex-wrap items-center gap-2">
           <span
             className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ${PILL_CLASSES[job.status]}`}
           >
@@ -234,12 +247,25 @@ export const FileCard = memo(
             />
             {visual.label}
           </span>
+          {job.mode === 'convert' && job.targetFormat && (
+            <span
+              dir="ltr"
+              className="rounded-full bg-overlay/[0.06] px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-zinc-300"
+            >
+              → {job.targetFormat}
+            </span>
+          )}
         </div>
 
         {(job.status === 'processing' || job.status === 'importing') && (
           <>
             <div
               dir="ltr"
+              role="progressbar"
+              aria-label={job.fileName}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={job.progress != null ? Math.round(clampPercent(job.progress)) : undefined}
               className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-overlay/[0.06]"
             >
               {job.progress != null ? (

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "DropShrink",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "identifier": "app.dropshrink.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -39,8 +39,8 @@
     "active": true,
     "targets": "all",
     "category": "Video",
-    "shortDescription": "Fast, offline video & image compressor",
-    "longDescription": "DropShrink is a fast, fully offline drag-and-drop compressor for videos and images, powered by a local FFmpeg engine. No cloud, no accounts, no telemetry.",
+    "shortDescription": "Fast, offline video, image & audio compressor and converter",
+    "longDescription": "DropShrink is a fast, fully offline drag-and-drop compressor and format converter for videos, images, and audio, powered by a local FFmpeg engine. No cloud, no accounts, no telemetry.",
     "externalBin": [
       "binaries/ffmpeg",
       "binaries/ffprobe"
@@ -54,15 +54,21 @@
     ],
     "fileAssociations": [
       {
-        "ext": ["mp4", "mkv", "mov", "webm", "m4v", "avi", "wmv", "flv", "mpg", "mpeg", "3gp"],
+        "ext": ["mp4", "mkv", "mov", "webm", "m4v", "avi", "wmv", "flv", "ts", "mpg", "mpeg", "3gp", "ogv"],
         "name": "Video",
         "description": "Video file",
         "role": "Editor"
       },
       {
-        "ext": ["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "gif", "avif"],
+        "ext": ["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "gif", "avif", "heic", "heif", "ico", "tga", "ppm"],
         "name": "Image",
         "description": "Image file",
+        "role": "Editor"
+      },
+      {
+        "ext": ["mp3", "m4a", "aac", "ogg", "opus", "flac", "wav", "wma", "ac3", "aiff"],
+        "name": "Audio",
+        "description": "Audio file",
         "role": "Editor"
       }
     ]

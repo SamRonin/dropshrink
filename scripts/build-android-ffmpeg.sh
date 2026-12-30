@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
-# build-android-ffmpeg.sh — cross-compile pinned FFmpeg + FFprobe (with libx264
-# and libwebp) for Android using the Android NDK, and install them as:
+# build-android-ffmpeg.sh — cross-compile pinned FFmpeg + FFprobe (with libx264,
+# libwebp, libmp3lame, and libopus) for Android using the Android NDK, and
+# install them as:
 #   src-tauri/gen/android/app/src/main/jniLibs/<abi>/libffmpeg.so
 #   src-tauri/gen/android/app/src/main/jniLibs/<abi>/libffprobe.so
 #
@@ -32,12 +33,14 @@ API=24
 case "$ABI" in
   arm64-v8a)
     TARGET="aarch64-linux-android"
+    GNU_HOST="aarch64-linux-gnu"
     ARCH="aarch64"
     CPU="armv8-a"
     ELF_MACHINE="AArch64"
     ;;
   x86_64)
     TARGET="x86_64-linux-android"
+    GNU_HOST="x86_64-linux-gnu"
     ARCH="x86_64"
     CPU="x86-64"
     ELF_MACHINE="Advanced Micro Devices X86-64"
@@ -65,6 +68,10 @@ FFMPEG_VER="9.1"
 FFMPEG_SHA256="1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433"
 LIBWEBP_VER="1.6.0"
 LIBWEBP_SHA256="e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564"
+LAME_VER="3.100"
+LAME_SHA256="ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e"
+OPUS_VER="1.5.2"
+OPUS_SHA256="65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1"
 X264_COMMIT="b35605ace3ddf7c1a5d67a2eb553f034aef41d55"
 
 echo "→ Downloading & verifying libwebp $LIBWEBP_VER…"
@@ -84,6 +91,38 @@ CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" CFLAGS="-O3 -fPIC" \
 make -j"$(nproc)"
 make install
 
+echo "→ Downloading & verifying LAME $LAME_VER…"
+curl -fsSL --retry 3 "https://downloads.sourceforge.net/project/lame/lame/${LAME_VER}/lame-${LAME_VER}.tar.gz" -o "$WORK/lame.tar.gz"
+echo "$LAME_SHA256  $WORK/lame.tar.gz" | sha256sum -c -
+tar -xzf "$WORK/lame.tar.gz" -C "$WORK"
+
+echo "→ Building libmp3lame for $ABI…"
+mkdir -p "$WORK/build-lame"
+cd "$WORK/build-lame"
+CC="$CC" AR="$AR" RANLIB="$RANLIB" CFLAGS="-O3 -fPIC" \
+  "$WORK/lame-${LAME_VER}/configure" \
+  --host="$GNU_HOST" --prefix="$PREFIX" \
+  --enable-static --disable-shared \
+  --disable-frontend --disable-decoder --disable-gtktest --with-pic
+make -j"$(nproc)"
+make install
+
+echo "→ Downloading & verifying libopus $OPUS_VER…"
+curl -fsSL --retry 3 "https://downloads.xiph.org/releases/opus/opus-${OPUS_VER}.tar.gz" -o "$WORK/opus.tar.gz"
+echo "$OPUS_SHA256  $WORK/opus.tar.gz" | sha256sum -c -
+tar -xzf "$WORK/opus.tar.gz" -C "$WORK"
+
+echo "→ Building libopus for $ABI…"
+mkdir -p "$WORK/build-opus"
+cd "$WORK/build-opus"
+CC="$CC" AR="$AR" RANLIB="$RANLIB" CFLAGS="-O3 -fPIC" \
+  "$WORK/opus-${OPUS_VER}/configure" \
+  --host="$TARGET" --prefix="$PREFIX" \
+  --enable-static --disable-shared \
+  --disable-doc --disable-extra-programs --with-pic
+make -j"$(nproc)"
+make install
+
 echo "→ Cloning x264 ($X264_COMMIT)…"
 git clone --depth 1 https://code.videolan.org/videolan/x264.git "$WORK/x264"
 cd "$WORK/x264"
@@ -98,13 +137,12 @@ CC="$CC" AS="$CC" AR="$AR" RANLIB="$RANLIB" STRIP="$STRIP" \
 make -j"$(nproc)"
 make install
 
-echo "→ Verifying static pkg-config resolution for libwebp and x264…"
+echo "→ Verifying static pkg-config resolution…"
 export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
 export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
 pkg-config --static --exists --print-errors "libwebp >= 0.2.0"
 pkg-config --static --exists --print-errors "x264"
-echo "  libwebp static libs: $(pkg-config --static --libs libwebp)"
-echo "  x264 static libs:    $(pkg-config --static --libs x264)"
+pkg-config --static --exists --print-errors "opus"
 
 echo "→ Downloading & verifying FFmpeg $FFMPEG_VER…"
 curl -fsSL --retry 3 "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VER}.tar.xz" -o "$WORK/ffmpeg.tar.xz"
@@ -131,6 +169,8 @@ cd "$WORK/ffmpeg-${FFMPEG_VER}"
   --enable-gpl \
   --enable-libx264 \
   --enable-libwebp \
+  --enable-libmp3lame \
+  --enable-libopus \
   --enable-zlib \
   --disable-vulkan \
   --disable-avdevice \
@@ -146,9 +186,9 @@ cd "$WORK/ffmpeg-${FFMPEG_VER}"
   --disable-shared \
   --enable-static \
   --disable-encoders \
-  --enable-encoder=libx264,libwebp,aac,mjpeg,png,gif,bmp,rawvideo,wrapped_avframe \
+  --enable-encoder=libx264,mpeg4,flv,wmv2,mpeg2video,libwebp,mjpeg,png,gif,bmp,tiff,tga,ppm,libmp3lame,libopus,aac,flac,alac,wmav2,ac3,mp2,pcm_s16le,pcm_s16be,rawvideo,wrapped_avframe \
   --disable-muxers \
-  --enable-muxer=mp4,mov,webp,image2,gif,mjpeg,null \
+  --enable-muxer=mp4,mov,ipod,matroska,webm,avi,asf,flv,mpegts,mpeg,ogg,opus,mp3,adts,flac,wav,aiff,ac3,webp,image2,gif,mjpeg,ico,null \
   --disable-protocols \
   --enable-protocol=file,pipe \
   --extra-cflags="-I$PREFIX/include -O3 -fPIE -ffunction-sections -fdata-sections" \

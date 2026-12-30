@@ -119,6 +119,7 @@ export function QualityResizePanel() {
                   max={100}
                   step={5}
                   value={settings.quality}
+                  aria-label={t('advanced.qualityValue', { value: formatNumber(settings.quality, lang) })}
                   onChange={(e) => patchSettings({ quality: Number(e.target.value) })}
                   className="mt-2 w-full cursor-pointer accent-accent-500"
                 />
