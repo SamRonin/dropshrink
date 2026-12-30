@@ -35,6 +35,7 @@ function job(overrides: Partial<Job> = {}): Job {
 function resetStore(jobs: Job[] = []) {
   useAppStore.setState({
     jobs,
+    jobProgress: {},
     isDragging: false,
     previewJobId: null,
     settingsOpen: false,
@@ -246,6 +247,24 @@ describe('useAppStore — selectors', () => {
 
 describe('useAppStore — toasts', () => {
   beforeEach(() => resetStore())
+
+  it('applyProgressBatch updates jobProgress without recreating jobs array', () => {
+    resetStore([job({ id: 'a', status: 'processing', generation: 1 })])
+    const jobsBefore = useAppStore.getState().jobs
+    useAppStore.getState().applyProgressBatch([
+      { id: 'a', generation: 1, progress: 35, etaSecs: 10, fps: 30, kbps: 1200 },
+      // Stale generation must be ignored.
+      { id: 'a', generation: 0, progress: 99 },
+    ])
+    const state = useAppStore.getState()
+    expect(state.jobs).toBe(jobsBefore)
+    expect(state.jobProgress.a).toEqual({
+      progress: 35,
+      etaSecs: 10,
+      fps: 30,
+      kbps: 1200,
+    })
+  })
 
   it('keeps at most the last four toasts and dismisses by id', () => {
     const { toast, dismissToast } = useAppStore.getState()

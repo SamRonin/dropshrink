@@ -36,7 +36,7 @@ $OutLog = Join-Path $SmokeDir "app-out.log"
 $ErrLog = Join-Path $SmokeDir "app-err.log"
 
 foreach ($cand in $CandidateDirs) {
-    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $cand "ds-sample.mp4"), (Join-Path $cand "ds-sample.jpg")
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $cand "ds-sample.mp4"), (Join-Path $cand "ds-sample.jpg"), (Join-Path $cand "ds-sample.webp")
 }
 
 $proc = $null
@@ -72,7 +72,9 @@ try {
             if (-not (Test-Path $cand)) { continue }
             $parts = @(Get-ChildItem -Path $cand -Filter "*.part-*" -ErrorAction SilentlyContinue)
             $vo = Join-Path $cand "ds-sample.mp4"
-            $io = Join-Path $cand "ds-sample.jpg"
+            $ioWebp = Join-Path $cand "ds-sample.webp"
+            $ioJpg = Join-Path $cand "ds-sample.jpg"
+            $io = if ((Test-Path $ioWebp) -and ((Get-Item $ioWebp).Length -gt 0)) { $ioWebp } else { $ioJpg }
             $vOk = (Test-Path $vo) -and ((Get-Item $vo).Length -gt 0)
             $iOk = (Test-Path $io) -and ((Get-Item $io).Length -gt 0)
             if ($vOk -and $iOk -and ($parts.Count -eq 0)) {
@@ -114,7 +116,7 @@ try {
     }
 
     $iProbe = (& $FfprobeBin -v error -select_streams v:0 -show_entries stream=codec_name,width,height -of csv=p=0 $ImageOut).Trim()
-    if ($LASTEXITCODE -ne 0 -or -not $iProbe.StartsWith("mjpeg,")) {
+    if ($LASTEXITCODE -ne 0 -or (-not $iProbe.StartsWith("webp,") -and -not $iProbe.StartsWith("mjpeg,"))) {
         throw "Unexpected image probe output: $iProbe"
     }
 

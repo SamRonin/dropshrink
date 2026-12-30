@@ -48,7 +48,7 @@ VIDEO_OUT=""
 IMAGE_OUT=""
 APP_LOG="$SMOKE_DIR/app.log"
 
-rm -f "$APP_DIR_OUT/ds-sample.mp4" "$APP_DIR_OUT/ds-sample.jpg" "$HOME_DL_OUT/ds-sample.mp4" "$HOME_DL_OUT/ds-sample.jpg" "$HOME_OUT/ds-sample.mp4" "$HOME_OUT/ds-sample.jpg" 2>/dev/null || true
+rm -f "$APP_DIR_OUT/ds-sample.mp4" "$APP_DIR_OUT/ds-sample.jpg" "$APP_DIR_OUT/ds-sample.webp" "$HOME_DL_OUT/ds-sample.mp4" "$HOME_DL_OUT/ds-sample.jpg" "$HOME_DL_OUT/ds-sample.webp" "$HOME_OUT/ds-sample.mp4" "$HOME_OUT/ds-sample.jpg" "$HOME_OUT/ds-sample.webp" 2>/dev/null || true
 
 echo "→ Generating real test media with $FFMPEG_BIN…"
 "$FFMPEG_BIN" -hide_banner -loglevel error -y \
@@ -92,12 +92,20 @@ while (( SECONDS < DEADLINE )); do
     shopt -s nullglob
     PARTS=("$cand/"*.part-*)
     shopt -u nullglob
-    if [[ -s "$cand/ds-sample.mp4" && -s "$cand/ds-sample.jpg" && "${#PARTS[@]}" -eq 0 ]]; then
-      OUT_DIR="$cand"
-      VIDEO_OUT="$cand/ds-sample.mp4"
-      IMAGE_OUT="$cand/ds-sample.jpg"
-      FINISHED=1
-      break
+    if [[ -s "$cand/ds-sample.mp4" && "${#PARTS[@]}" -eq 0 ]]; then
+      if [[ -s "$cand/ds-sample.webp" ]]; then
+        OUT_DIR="$cand"
+        VIDEO_OUT="$cand/ds-sample.mp4"
+        IMAGE_OUT="$cand/ds-sample.webp"
+        FINISHED=1
+        break
+      elif [[ -s "$cand/ds-sample.jpg" ]]; then
+        OUT_DIR="$cand"
+        VIDEO_OUT="$cand/ds-sample.mp4"
+        IMAGE_OUT="$cand/ds-sample.jpg"
+        FINISHED=1
+        break
+      fi
     fi
   done
   if [[ "$FINISHED" == "1" ]]; then
@@ -146,7 +154,7 @@ V_PROBE="$("$FFPROBE_BIN" -v error -select_streams v:0 -show_entries stream=code
 I_PROBE="$("$FFPROBE_BIN" -v error -select_streams v:0 -show_entries stream=codec_name,width,height -of csv=p=0 "$IMAGE_OUT")"
 
 [[ "$V_PROBE" == h264,* ]] || { echo "ERROR: unexpected video probe output: $V_PROBE" >&2; exit 1; }
-[[ "$I_PROBE" == mjpeg,* ]] || { echo "ERROR: unexpected image probe output: $I_PROBE" >&2; exit 1; }
+[[ "$I_PROBE" == webp,* || "$I_PROBE" == mjpeg,* ]] || { echo "ERROR: unexpected image probe output: $I_PROBE" >&2; exit 1; }
 
 echo "✓ Packaged smoke test passed (output dir: $OUT_DIR):"
 echo "  video: $V_IN_SIZE B -> $V_OUT_SIZE B ($V_PROBE)"

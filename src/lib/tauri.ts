@@ -6,9 +6,12 @@ import type {
   FfmpegStatus,
   InstallResult,
   Job,
+  JobKind,
   JobMode,
   JobUpdate,
   Preset,
+  RecoveryJobEntry,
+  ResourcePolicy,
   UpdateInfo,
   UpdateProgress,
   VideoPreview,
@@ -41,6 +44,14 @@ export const api = {
   beginImports: (ids: string[]) => invoke<void>('begin_imports', { ids }),
 
   getJobs: () => invoke<Job[]>('get_jobs'),
+
+  getResourceStatus: () => invoke<ResourcePolicy>('get_resource_status'),
+
+  setQueuePaused: (paused: boolean) => invoke<void>('set_queue_paused', { paused }),
+
+  getQueuePaused: () => invoke<boolean>('get_queue_paused'),
+
+  takeRecoveryJobs: () => invoke<RecoveryJobEntry[]>('take_recovery_jobs'),
 
   setReadyPreset: (preset: Preset) => invoke<void>('set_ready_preset', { preset }),
 
@@ -83,6 +94,9 @@ export const api = {
   saveOutputToPath: (sourcePath: string, destPath: string) =>
     invoke<void>('save_output_to_path', { sourcePath, destPath }),
 
+  getThumbnail: (path: string, kind: JobKind) =>
+    invoke<string>('get_thumbnail', { path, kind }),
+
   preparePreview: (input: string, output: string | null) =>
     invoke<void>('prepare_preview', { input, output: output ?? null }),
 
@@ -122,6 +136,7 @@ export interface AndroidBridge {
   saveToDownloads?: (cachePath: string, fileName: string, mimeType: string) => string
   registerPreviewVideo?: (filePath: string) => string
   clearPreviewVideos?: () => void
+  shareFile?: (cachePath: string, fileName: string) => string
   installApk?: (apkPath: string) => string
 }
 

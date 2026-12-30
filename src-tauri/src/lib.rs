@@ -7,6 +7,7 @@ mod presets;
 mod probe;
 mod proc;
 mod progress;
+mod resources;
 mod runner;
 mod settings;
 mod state;
@@ -39,6 +40,9 @@ pub fn run() {
                 android_sync::cleanup_stale_cache(&cache_dir);
                 if let Some(lang) = android_sync::load_saved_lang(&cache_dir) {
                     *state.ui_lang.lock().unwrap() = lang;
+                }
+                if let Some(caps) = resources::load_device_caps(&cache_dir) {
+                    *state.device_caps.write().unwrap() = Some(caps);
                 }
                 *state.app_cache_dir.lock().unwrap() = Some(cache_dir);
             }
@@ -73,6 +77,10 @@ pub fn run() {
             commands::start_jobs,
             commands::begin_imports,
             commands::get_jobs,
+            commands::get_resource_status,
+            commands::set_queue_paused,
+            commands::get_queue_paused,
+            commands::take_recovery_jobs,
             commands::set_ready_preset,
             commands::set_ready_config,
             commands::set_ui_lang,
@@ -91,6 +99,7 @@ pub fn run() {
             commands::reveal_path,
             commands::save_output_to_uri,
             commands::save_output_to_path,
+            commands::get_thumbnail,
             commands::prepare_preview,
             commands::video_preview,
             commands::cancel_preview,

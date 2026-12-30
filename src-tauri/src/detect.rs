@@ -7,10 +7,11 @@ use tauri::Manager;
 use tokio::sync::Semaphore;
 
 use crate::proc::{run_with_timeout, tokio_command, DEFAULT_MAX_OUTPUT_BYTES};
+use crate::resources::{self, HwEncoderCapability};
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const LIST_TIMEOUT: Duration = Duration::from_secs(8);
-const HW_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const HW_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_PARALLEL_HW_PROBES: usize = 4;
 
 /// Hardware encoders that were detected **and** verified to actually work
@@ -21,8 +22,11 @@ pub struct HwAccelStatus {
     pub available: bool,
     /// Verified encoder names, e.g. `["h264_nvenc", "hevc_nvenc"]`.
     pub encoders: Vec<String>,
-    /// "nvidia" | "intel" | "vaapi" | "apple"
+    /// "nvidia" | "intel" | "vaapi" | "apple" | "android"
     pub vendor: Option<String>,
+    /// Optional capability limits reported by the device (e.g. Android MediaCodec).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<HwEncoderCapability>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,6 +71,9 @@ const HW_CANDIDATES: &[&str] = &[
     // macOS VideoToolbox
     "h264_videotoolbox",
     "hevc_videotoolbox",
+    // Android NDK MediaCodec
+    "h264_mediacodec",
+    "hevc_mediacodec",
 ];
 
 fn vendor_of(encoder: &str) -> Option<&'static str> {
@@ -78,6 +85,8 @@ fn vendor_of(encoder: &str) -> Option<&'static str> {
         Some("vaapi")
     } else if encoder.ends_with("videotoolbox") {
         Some("apple")
+    } else if encoder.ends_with("mediacodec") {
+        Some("android")
     } else {
         None
     }
@@ -86,12 +95,14 @@ fn vendor_of(encoder: &str) -> Option<&'static str> {
 /// Hardware encoders make no sense on foreign platforms even if a build
 /// somehow lists them.
 fn encoder_supported_on_platform(encoder: &str) -> bool {
-    if encoder.ends_with("videotoolbox") {
+    if encoder.ends_with("mediacodec") {
+        cfg!(target_os = "android")
+    } else if encoder.ends_with("videotoolbox") {
         cfg!(target_os = "macos")
     } else if encoder.ends_with("vaapi") {
         cfg!(target_os = "linux")
     } else {
-        !cfg!(target_os = "macos")
+        !cfg!(target_os = "macos") && !cfg!(target_os = "android")
     }
 }
 
@@ -243,11 +254,54 @@ async fn encoder_works(ffmpeg_path: &Path, encoder: &str) -> bool {
             "color=c=black:s=64x64:d=0.04",
             "-vf",
             "format=nv12,hwupload=extra_hw_frames=8",
+            "-c:v",
+            encoder,
+            "-frames:v",
+            "1",
+            "-f",
+            "null",
+            "-",
+        ]);
+    } else if encoder.ends_with("mediacodec") {
+        // Many Android hardware encoders reject 64×64 frames or missing
+        // explicit NDK/pixel-format flags. Probe a tiny 160×128 NV12 encode
+        // using the standalone NDK backend (`-ndk_codec 1`, no JVM needed).
+        cmd.args([
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=160x128:d=0.08",
+            "-c:v",
+            encoder,
+            "-ndk_codec",
+            "1",
+            "-bitrate_mode",
+            "vbr",
+            "-b:v",
+            "800k",
+            "-pix_fmt",
+            "nv12",
+            "-frames:v",
+            "2",
+            "-f",
+            "null",
+            "-",
         ]);
     } else {
-        cmd.args(["-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.04"]);
+        cmd.args([
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:d=0.04",
+            "-c:v",
+            encoder,
+            "-frames:v",
+            "1",
+            "-f",
+            "null",
+            "-",
+        ]);
     }
-    cmd.args(["-c:v", encoder, "-frames:v", "1", "-f", "null", "-"]);
 
     match run_with_timeout(&mut cmd, HW_PROBE_TIMEOUT, 64 * 1024).await {
         Ok(output) => output.status.success(),
@@ -255,11 +309,27 @@ async fn encoder_works(ffmpeg_path: &Path, encoder: &str) -> bool {
     }
 }
 
-async fn detect_hw_accel(ffmpeg_path: &Path, listed: &[String]) -> HwAccelStatus {
+async fn detect_hw_accel(
+    ffmpeg_path: &Path,
+    listed: &[String],
+    device_caps: &[HwEncoderCapability],
+) -> HwAccelStatus {
     let candidates: Vec<&'static str> = HW_CANDIDATES
         .iter()
         .copied()
         .filter(|c| encoder_supported_on_platform(c) && listed.iter().any(|e| e == c))
+        .filter(|c| {
+            // On Android, skip encoders explicitly reported as software-only
+            // when MediaCodecList metadata is available so CPU isn't tricked
+            // into using a slower software MediaCodec wrapper.
+            if c.ends_with("mediacodec") && !device_caps.is_empty() {
+                device_caps
+                    .iter()
+                    .any(|cap| cap.encoder == *c && cap.hardware_accelerated)
+            } else {
+                true
+            }
+        })
         .collect();
 
     if candidates.is_empty() {
@@ -293,10 +363,16 @@ async fn detect_hw_accel(ffmpeg_path: &Path, listed: &[String]) -> HwAccelStatus
     if encoders.is_empty() {
         HwAccelStatus::default()
     } else {
+        let capabilities: Vec<HwEncoderCapability> = device_caps
+            .iter()
+            .filter(|cap| encoders.iter().any(|e| e == &cap.encoder))
+            .cloned()
+            .collect();
         HwAccelStatus {
             available: true,
             encoders,
             vendor,
+            capabilities,
         }
     }
 }
@@ -394,9 +470,17 @@ pub async fn detect<R: tauri::Runtime>(
         None
     };
 
+    let device_hw_caps: Vec<HwEncoderCapability> = app
+        .path()
+        .app_cache_dir()
+        .ok()
+        .and_then(|dir| resources::load_device_caps(&dir))
+        .map(|c| c.hw_encoders)
+        .unwrap_or_default();
+
     let (listed, hw_accel) = if let Some(ff) = &ffmpeg {
         let listed = list_encoders(ff).await;
-        let hw = detect_hw_accel(ff, &listed).await;
+        let hw = detect_hw_accel(ff, &listed, &device_hw_caps).await;
         (listed, hw)
     } else {
         (Vec::new(), HwAccelStatus::default())

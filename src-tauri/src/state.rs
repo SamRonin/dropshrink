@@ -3,10 +3,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::detect::FfmpegStatus;
-use crate::jobs::{Job, JobKind, JobMode, JobStatus, JobUpdate, Preset};
+use crate::jobs::{Job, JobKind, JobMode, JobStatus, JobUpdate, Preset, StageMetrics};
+use crate::resources::DeviceCapabilities;
 use crate::settings::Settings;
 use crate::updater::VerifiedUpdate;
 
@@ -74,6 +75,8 @@ pub struct JobControl {
     pub last_output_size: Option<u64>,
     pub last_error: Option<String>,
     pub last_warning: Option<String>,
+    pub last_save_status: Option<String>,
+    pub last_metrics: Option<StageMetrics>,
 }
 
 impl JobControl {
@@ -96,6 +99,8 @@ impl JobControl {
             last_output_size: None,
             last_error: None,
             last_warning: None,
+            last_save_status: None,
+            last_metrics: None,
         }
     }
 
@@ -149,6 +154,7 @@ impl SlotState {
 pub struct IntentMeta {
     pub display_name: Option<String>,
     pub size: Option<u64>,
+    pub direct_path: Option<String>,
 }
 
 /// An Android `content://` import that is registered but whose byte copy has
@@ -184,6 +190,15 @@ pub struct AppState {
     /// Active preview extraction cancellation token (sequence id + notify).
     pub preview_seq: AtomicU64,
     pub preview_cancel: Mutex<Option<(u64, Arc<Notify>)>>,
+    /// Bounds concurrent preview / thumbnail FFmpeg extractions so cards never flood CPU/RAM.
+    pub preview_sem: Arc<Semaphore>,
+    /// Queue-level pause switch (stops starting queued jobs without SIGSTOPing MediaCodec).
+    pub queue_paused: AtomicBool,
+    pub pause_notify: Arc<Notify>,
+    /// Latest Android hardware/thermal/RAM snapshot from `android_device_caps.json`.
+    pub device_caps: RwLock<Option<DeviceCapabilities>>,
+    /// Local-only count of runtime HW encoder fallbacks by encoder name.
+    pub hw_fallback_counts: Mutex<HashMap<String, u32>>,
     /// Current UI language (`"fa"` or `"en"`), used for Android notifications.
     pub ui_lang: Mutex<String>,
     /// App cache directory (used on Android to persist ForegroundService state).
@@ -213,6 +228,11 @@ impl AppState {
             verified_update: Mutex::new(None),
             preview_seq: AtomicU64::new(0),
             preview_cancel: Mutex::new(None),
+            preview_sem: Arc::new(Semaphore::new(2)),
+            queue_paused: AtomicBool::new(false),
+            pause_notify: Arc::new(Notify::new()),
+            device_caps: RwLock::new(None),
+            hw_fallback_counts: Mutex::new(HashMap::new()),
             ui_lang: Mutex::new("fa".to_string()),
             app_cache_dir: Mutex::new(None),
             last_service_write_ms: AtomicU64::new(0),
@@ -224,8 +244,12 @@ impl AppState {
     }
 
     /// Await a free encoding slot. Waiters are served FIFO, and the `max`
-    /// limit can change live via settings.
+    /// limit can change live via settings or dynamic resource policies.
     pub async fn acquire_slot(&self) {
+        self.acquire_slot_limited(MAX_CONCURRENT_SLOTS).await;
+    }
+
+    pub async fn acquire_slot_limited(&self, policy_cap: u32) {
         let notify = Arc::new(Notify::new());
         // A waiter that has been woken once keeps its turn: it takes a free
         // slot even when other jobs are queued behind it. Fresh arrivals may
@@ -234,7 +258,8 @@ impl AppState {
         loop {
             {
                 let mut slot = self.slot.lock().unwrap();
-                if slot.running < slot.max && (woken || slot.waiters.is_empty()) {
+                let effective = slot.max.min(policy_cap.max(1));
+                if slot.running < effective && (woken || slot.waiters.is_empty()) {
                     slot.running += 1;
                     return;
                 }
@@ -246,6 +271,22 @@ impl AppState {
             notify.notified().await;
             woken = true;
         }
+    }
+
+    /// Record a local hardware encoder fallback event for diagnostics.
+    pub fn record_hw_fallback(&self, encoder: &str) {
+        let mut counts = self.hw_fallback_counts.lock().unwrap();
+        *counts.entry(encoder.to_string()).or_insert(0) += 1;
+    }
+
+    /// Compute the active resource policy using the latest device snapshot.
+    pub fn current_policy(&self) -> crate::resources::ResourcePolicy {
+        let user_max = self.settings.lock().unwrap().max_concurrent;
+        let caps = self.device_caps.read().unwrap().clone();
+        let mut policy =
+            crate::resources::compute_policy(caps.as_ref(), user_max, cfg!(target_os = "android"));
+        policy.hw_fallback_counts = self.hw_fallback_counts.lock().unwrap().clone();
+        policy
     }
 
     pub fn release_slot(&self) {
@@ -366,6 +407,12 @@ impl AppState {
         if let Some(w) = &update.warning {
             control.last_warning = w.clone();
         }
+        if let Some(ss) = &update.save_status {
+            control.last_save_status = ss.clone();
+        }
+        if let Some(m) = &update.metrics {
+            control.last_metrics = m.clone();
+        }
         update.generation = Some(generation);
         Some(update)
     }
@@ -394,6 +441,8 @@ impl AppState {
                 error: c.last_error.clone(),
                 warning: c.last_warning.clone(),
                 generation: c.generation,
+                save_status: c.last_save_status.clone(),
+                metrics: c.last_metrics.clone(),
             })
             .collect()
     }

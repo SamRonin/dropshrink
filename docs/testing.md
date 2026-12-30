@@ -103,3 +103,21 @@ works unchanged on any developer machine and on CI.
   documented in the README's development section.
 - Windows runs the full unit suite (the fake-ffmpeg tests are skipped by
   `#[cfg(unix)]`).
+
+## Real-device Android performance benchmarks
+
+Run the ADB benchmark harness against low-end, mid-range, and flagship Android
+devices before cutting a release:
+
+```bash
+bash scripts/android-perf-bench.sh app.dropshrink.desktop /path/to/sample.mp4
+```
+
+It measures cold-start latency (`am start -W`), memory PSS (`dumpsys meminfo`),
+thermal state (`dumpsys thermalservice`), UI frame drops (`dumpsys gfxinfo`),
+and compares `h264_mediacodec` (NDK VBR NV12) against `libx264` on the bundled
+`libffmpeg.so`.
+
+See [docs/performance-budgets.md](performance-budgets.md) for official
+Android & Desktop performance budgets and [docs/ux-validation.md](ux-validation.md)
+for the usability testing protocol.

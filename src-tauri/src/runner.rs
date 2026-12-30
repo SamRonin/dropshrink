@@ -8,7 +8,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::jobs::{JobKind, JobMode, JobStatus, JobUpdate, Preset};
+use crate::jobs::{JobKind, JobMode, JobStatus, JobUpdate, Preset, StageMetrics};
 use crate::presets;
 use crate::probe;
 use crate::progress::ProgressParser;
@@ -54,7 +54,15 @@ pub fn sync_android_service<R: Runtime>(app: &AppHandle<R>, force: bool) {
         state.last_service_write_ms.store(now, Ordering::Relaxed);
         let lang = state.ui_lang.lock().unwrap().clone();
         let jobs = state.snapshot_jobs();
-        crate::android_sync::write_service_state(&cache_dir, &lang, &jobs);
+        let paused = state.queue_paused.load(Ordering::SeqCst);
+        let policy = state.current_policy();
+        crate::android_sync::write_service_state(
+            &cache_dir,
+            &lang,
+            &jobs,
+            paused,
+            &policy.throttle_level,
+        );
     }
     #[cfg(not(target_os = "android"))]
     let _ = (app, force);
@@ -85,6 +93,15 @@ pub fn apply_emit<R: Runtime>(
 async fn wait_cancel(cancel: &Arc<std::sync::atomic::AtomicBool>, notify: &Arc<Notify>) {
     loop {
         if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        notify.notified().await;
+    }
+}
+
+async fn wait_while_paused(paused: &std::sync::atomic::AtomicBool, notify: &Arc<Notify>) {
+    loop {
+        if !paused.load(Ordering::SeqCst) {
             return;
         }
         notify.notified().await;
@@ -423,12 +440,20 @@ async fn run_attempt<R: Runtime>(
         return Some(canceled_update(id));
     }
 
-    // Acquire a slot, but abort instantly when a cancel arrives while parked —
-    // a canceled job must not keep waiting for a slot it will never use. The
-    // select is race-free: dropping the unfinished acquire future never takes
-    // a slot, and a completed acquire always wins the select.
+    // Wait while the queue is paused (clean scheduler-level pause avoids
+    // SIGSTOPing Android MediaCodec hardware sessions).
+    if state.queue_paused.load(Ordering::SeqCst) {
+        tokio::select! {
+            _ = wait_while_paused(&state.queue_paused, &state.pause_notify) => {}
+            _ = wait_cancel(&cancel, &cancel_notify) => return Some(canceled_update(id)),
+        }
+    }
+
+    // Acquire a slot respecting both user settings and active thermal/RAM cap,
+    // aborting instantly if canceled while waiting.
+    let policy_at_acquire = state.current_policy();
     let _slot_guard = tokio::select! {
-        _ = state.acquire_slot() => Some(SlotGuard(&state)),
+        _ = state.acquire_slot_limited(policy_at_acquire.effective_max_concurrent) => Some(SlotGuard(&state)),
         _ = wait_cancel(&cancel, &cancel_notify) => None,
     };
     if _slot_guard.is_none() {
@@ -474,12 +499,17 @@ async fn run_attempt<R: Runtime>(
 
     // --- Probe (videos, audio, and GIFs for frame rate / duration) -----------
     let mut media = None;
+    let mut probe_ms: Option<u64> = None;
     if matches!(spec.kind, JobKind::Video | JobKind::Audio) {
         let Some(ffprobe) = ffmpeg_status.ffprobe_path.clone() else {
             return Some(error_update(id, ERROR_FFMPEG_MISSING));
         };
+        let probe_start = std::time::Instant::now();
         match probe::probe_cancellable(&state, id, &ffprobe, Path::new(&spec.input_path)).await {
-            Ok(info) => media = Some(info),
+            Ok(info) => {
+                probe_ms = Some(probe_start.elapsed().as_millis() as u64);
+                media = Some(info);
+            }
             Err(err) => {
                 if err == PROBE_CANCELED {
                     return Some(canceled_update(id));
@@ -496,9 +526,11 @@ async fn run_attempt<R: Runtime>(
 
     if is_gif_input && spec.mode == JobMode::Compress {
         if let Some(ffprobe) = ffmpeg_status.ffprobe_path.clone() {
+            let probe_start = std::time::Instant::now();
             if let Ok(info) =
                 probe::probe_cancellable(&state, id, &ffprobe, Path::new(&spec.input_path)).await
             {
+                probe_ms = Some(probe_start.elapsed().as_millis() as u64);
                 media = Some(info);
             }
         }
@@ -569,8 +601,12 @@ async fn run_attempt<R: Runtime>(
     // --- Encode loop: HW first (when enabled), one CPU retry on HW failure ---
     let mut settings_eff = settings.clone();
     let mut warning: Option<String> = None;
+    let mut encoder_used: Option<String> = None;
+    let mut hw_fallback_reason: Option<String> = None;
+    let mut encode_ms: Option<u64> = None;
     let total_secs = media.as_ref().and_then(|m| m.duration_secs);
     let ffmpeg_path = ffmpeg_status.ffmpeg_path.clone().unwrap_or_default();
+    let ffmpeg_threads = state.current_policy().ffmpeg_threads;
 
     let on_update: Arc<dyn Fn(JobUpdate) + Send + Sync> = {
         let emit_app = task_app.clone();
@@ -589,7 +625,7 @@ async fn run_attempt<R: Runtime>(
             };
         }
         let plan = match spec.kind {
-            JobKind::Video => presets::plan_video_for_ext(
+            JobKind::Video => presets::plan_video_for_ext_with_threads(
                 spec.mode,
                 spec.preset,
                 &ext,
@@ -598,9 +634,10 @@ async fn run_attempt<R: Runtime>(
                 &spec.input_path,
                 &temp_output.to_string_lossy(),
                 media.as_ref().expect("video jobs are always probed"),
+                ffmpeg_threads,
             ),
             JobKind::Audio => {
-                let mut args = presets::build_audio_args(
+                let mut args = presets::build_audio_args_with_threads(
                     spec.mode,
                     spec.preset,
                     &ext,
@@ -610,6 +647,7 @@ async fn run_attempt<R: Runtime>(
                     &ffmpeg_status,
                     media.as_ref().expect("audio jobs are always probed"),
                     true,
+                    ffmpeg_threads,
                 );
                 if let Some(out) = args.pop() {
                     args.extend(["-progress".into(), "pipe:1".into(), "-nostats".into(), out]);
@@ -617,34 +655,44 @@ async fn run_attempt<R: Runtime>(
                 presets::EncodePlan {
                     args,
                     hw_encoder: None,
+                    encoder_label: format!("audio-{ext}"),
                 }
             }
             JobKind::Image => {
-                let args = if ext == "gif" {
-                    presets::build_gif_args(
-                        spec.preset,
-                        &spec.input_path,
-                        &temp_output.to_string_lossy(),
-                        &settings_eff,
-                        media.as_ref().and_then(|m| m.fps),
+                let (args, label) = if ext == "gif" {
+                    (
+                        presets::build_gif_args(
+                            spec.preset,
+                            &spec.input_path,
+                            &temp_output.to_string_lossy(),
+                            &settings_eff,
+                            media.as_ref().and_then(|m| m.fps),
+                        ),
+                        "gif-palette".to_string(),
                     )
                 } else {
-                    presets::build_image_args_for_ext(
-                        spec.mode,
-                        spec.preset,
-                        &ext,
-                        &spec.input_path,
-                        &temp_output.to_string_lossy(),
-                        &settings_eff,
+                    (
+                        presets::build_image_args_for_ext(
+                            spec.mode,
+                            spec.preset,
+                            &ext,
+                            &spec.input_path,
+                            &temp_output.to_string_lossy(),
+                            &settings_eff,
+                        ),
+                        format!("image-{ext}"),
                     )
                 };
                 presets::EncodePlan {
                     args,
                     hw_encoder: None,
+                    encoder_label: label,
                 }
             }
         };
 
+        encoder_used = Some(plan.encoder_label.clone());
+        let encode_start = std::time::Instant::now();
         let outcome = run_encode(
             &state,
             id,
@@ -654,6 +702,7 @@ async fn run_attempt<R: Runtime>(
             Arc::clone(&on_update),
         )
         .await;
+        encode_ms = Some(encode_start.elapsed().as_millis() as u64);
 
         // Killed via cancel_job → report "canceled" regardless of exit code.
         if cancel.load(Ordering::SeqCst) {
@@ -663,29 +712,51 @@ async fn run_attempt<R: Runtime>(
             break outcome;
         }
 
-        // Hardware encoder failed → fall back to the CPU path exactly once.
-        if plan.hw_encoder.is_some() && settings_eff.hw_accel {
-            settings_eff.hw_accel = false;
-            warning = Some(WARNING_HW_FALLBACK.to_string());
-            apply_emit(
-                &task_app,
-                id,
-                generation,
-                JobUpdate {
-                    status: Some(JobStatus::Processing),
-                    progress: Some(Some(0.0)),
-                    error: Some(None),
-                    warning: Some(warning.clone()),
-                    ..JobUpdate::new(id)
-                },
-            );
-            continue;
+        // Hardware encoder failed → record diagnostic & fall back to CPU once.
+        if let Some(hw_name) = plan.hw_encoder {
+            if settings_eff.hw_accel {
+                state.record_hw_fallback(hw_name);
+                hw_fallback_reason = outcome.stderr_tail.last().cloned().or_else(|| {
+                    Some(format!("{hw_name} failed (exit={:?})", outcome.exit_code))
+                });
+                settings_eff.hw_accel = false;
+                warning = Some(WARNING_HW_FALLBACK.to_string());
+                apply_emit(
+                    &task_app,
+                    id,
+                    generation,
+                    JobUpdate {
+                        status: Some(JobStatus::Processing),
+                        progress: Some(Some(0.0)),
+                        error: Some(None),
+                        warning: Some(warning.clone()),
+                        ..JobUpdate::new(id)
+                    },
+                );
+                continue;
+            }
         }
 
         break outcome;
     };
 
     drop(_slot_guard);
+
+    let existing_import_ms = state
+        .jobs
+        .lock()
+        .unwrap()
+        .get(id)
+        .and_then(|c| c.last_metrics.as_ref())
+        .and_then(|m| m.import_ms);
+    let metrics = StageMetrics {
+        import_ms: existing_import_ms,
+        probe_ms,
+        encode_ms,
+        save_ms: None,
+        encoder_used,
+        hw_fallback_reason,
+    };
 
     // --- Final status ---------------------------------------------------------
     if !state.is_current_generation(id, generation) {
@@ -719,6 +790,7 @@ async fn run_attempt<R: Runtime>(
         };
         let mut update = error_update(id, &message);
         update.warning = Some(warning);
+        update.metrics = Some(Some(metrics));
         return Some(update);
     }
 
@@ -746,6 +818,7 @@ async fn run_attempt<R: Runtime>(
             kbps: Some(None),
             output_size: Some(None),
             error: Some(None),
+            metrics: Some(Some(metrics)),
             ..JobUpdate::new(id)
         });
     }
@@ -758,6 +831,8 @@ async fn run_attempt<R: Runtime>(
 
     // On Android, enqueue native auto-save directly from Rust so completed
     // files are saved to MediaStore/SAF even when MainActivity/WebView is dead.
+    #[allow(unused_mut)]
+    let mut initial_save_status: Option<String> = None;
     #[cfg(target_os = "android")]
     if settings.auto_save {
         if let Some(cache_dir) = state.app_cache_dir.lock().unwrap().clone() {
@@ -773,6 +848,7 @@ async fn run_attempt<R: Runtime>(
                 &final_name,
                 settings.output_dir.as_deref(),
             );
+            initial_save_status = Some("saving".to_string());
         }
     }
     if let Err(err) = crate::commands::allow_asset_file(app, &output) {
@@ -794,6 +870,8 @@ async fn run_attempt<R: Runtime>(
         output_size: Some(Some(output_size)),
         warning: Some(warning),
         error: Some(None),
+        save_status: initial_save_status.map(Some),
+        metrics: Some(Some(metrics)),
         ..JobUpdate::new(id)
     };
     Some(update)

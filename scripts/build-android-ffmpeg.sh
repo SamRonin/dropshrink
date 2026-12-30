@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# build-android-ffmpeg.sh — cross-compile pinned FFmpeg + FFprobe (with libx264,
-# libwebp, libmp3lame, and libopus) for Android using the Android NDK, and
-# install them as:
+# build-android-ffmpeg.sh — cross-compile pinned FFmpeg + FFprobe (with
+# MediaCodec NDK hardware H.264/HEVC encoding, libx264, libwebp, libmp3lame,
+# and libopus) for Android using the Android NDK, and install them as:
 #   src-tauri/gen/android/app/src/main/jniLibs/<abi>/libffmpeg.so
 #   src-tauri/gen/android/app/src/main/jniLibs/<abi>/libffprobe.so
 #
@@ -167,6 +167,8 @@ cd "$WORK/ffmpeg-${FFMPEG_VER}"
   --enable-cross-compile \
   --enable-pic \
   --enable-gpl \
+  --enable-jni \
+  --enable-mediacodec \
   --enable-libx264 \
   --enable-libwebp \
   --enable-libmp3lame \
@@ -186,13 +188,13 @@ cd "$WORK/ffmpeg-${FFMPEG_VER}"
   --disable-shared \
   --enable-static \
   --disable-encoders \
-  --enable-encoder=libx264,mpeg4,flv,wmv2,mpeg2video,libwebp,mjpeg,png,gif,bmp,tiff,tga,ppm,libmp3lame,libopus,aac,flac,alac,wmav2,ac3,mp2,pcm_s16le,pcm_s16be,rawvideo,wrapped_avframe \
+  --enable-encoder=h264_mediacodec,hevc_mediacodec,libx264,mpeg4,flv,wmv2,mpeg2video,libwebp,mjpeg,png,gif,bmp,tiff,tga,ppm,libmp3lame,libopus,aac,flac,alac,wmav2,ac3,mp2,pcm_s16le,pcm_s16be,rawvideo,wrapped_avframe \
   --disable-muxers \
   --enable-muxer=mp4,mov,ipod,matroska,webm,avi,asf,flv,mpegts,mpeg,ogg,opus,mp3,adts,flac,wav,aiff,ac3,webp,image2,gif,mjpeg,ico,null \
   --disable-protocols \
   --enable-protocol=file,pipe \
   --extra-cflags="-I$PREFIX/include -O3 -fPIE -ffunction-sections -fdata-sections" \
-  --extra-ldflags="-L$PREFIX/lib -Wl,-z,max-page-size=16384 -Wl,--gc-sections" \
+  --extra-ldflags="-L$PREFIX/lib -Wl,-z,max-page-size=16384 -Wl,--gc-sections -lmediandk -landroid" \
   --extra-ldexeflags="-pie" \
   || {
     echo "ERROR: FFmpeg ./configure failed — last 120 lines of ffbuild/config.log:" >&2
@@ -220,6 +222,11 @@ for BIN in "$JNI_DIR/libffmpeg.so" "$JNI_DIR/libffprobe.so"; do
     exit 1
   }
 done
+
+if ! "$READELF" -d "$JNI_DIR/libffmpeg.so" | grep -q "libmediandk.so"; then
+  echo "ERROR: libffmpeg.so does not link libmediandk.so — MediaCodec would be unavailable!" >&2
+  exit 1
+fi
 
 echo "✓ Built and verified Android PIE sidecars in $JNI_DIR:"
 ls -lh "$JNI_DIR/libffmpeg.so" "$JNI_DIR/libffprobe.so"
