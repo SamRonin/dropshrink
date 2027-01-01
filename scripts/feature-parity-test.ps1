@@ -51,7 +51,7 @@ try {
     $SrcI = Join-Path $Work "src.png"
     $SrcA = Join-Path $Work "src.wav"
 
-    & $FfmpegBin -hide_banner -loglevel error -y -filter_complex "color=c=0x102030:s=320x240:r=25:d=1.0[v];sine=frequency=440:duration=1.0[a]" -map "[v]" -map "[a]" -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -b:a 96k -metadata title="DropShrinkParityTest" $SrcV
+    & $FfmpegBin -hide_banner -loglevel error -y -filter_complex "testsrc=s=320x240:r=25:d=1.0[v];sine=frequency=440:duration=1.0[a]" -map "[v]" -map "[a]" -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -b:a 96k -metadata title="DropShrinkParityTest" $SrcV
     if ($LASTEXITCODE -ne 0) { throw "Failed generating src.mp4" }
     & $FfmpegBin -hide_banner -loglevel error -y -filter_complex "color=c=0x3df9ca:s=320x240:r=25:d=0.1[v]" -map "[v]" -frames:v 1 $SrcI
     if ($LASTEXITCODE -ne 0) { throw "Failed generating src.png" }

@@ -91,7 +91,7 @@ SRC_I="$WORK/src.png"
 SRC_A="$WORK/src.wav"
 
 "$FFMPEG" -hide_banner -loglevel error -y \
-  -filter_complex "color=c=0x102030:s=320x240:r=25:d=1.0[v];sine=frequency=440:duration=1.0[a]" \
+  -filter_complex "testsrc=s=320x240:r=25:d=1.0[v];sine=frequency=440:duration=1.0[a]" \
   -map "[v]" -map "[a]" -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -b:a 96k \
   -metadata title="DropShrinkParityTest" \
   "$SRC_V"
@@ -113,10 +113,10 @@ kind = sys.argv[2]
 path = sys.argv[3]
 streams = data.get("streams", [])
 fmt = data.get("format", {})
-assert streams, f"no streams in {path}"
+assert streams, f"no streams in {path}: {data}"
 if kind == "video":
     vs = [s for s in streams if s.get("codec_type") == "video"]
-    assert vs, f"no video stream in {path}"
+    assert vs, f"no video stream in {path}: {data}"
     assert int(vs[0].get("width", 0)) > 0 and int(vs[0].get("height", 0)) > 0
     assert vs[0].get("codec_name")
     assert float(fmt.get("duration", 0) or 0) > 0

@@ -83,8 +83,8 @@ jobs:
           FULL='[
             {"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","bundles":"appimage deb rpm","deb_arch":"amd64","ai_arch":"amd64","rpm_arch":"x86_64"},
             {"os":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu","bundles":"appimage deb rpm","deb_arch":"arm64","ai_arch":"aarch64","rpm_arch":"aarch64"},
-            {"os":"windows-latest","target":"x86_64-pc-windows-msvc","msys":"MINGW64","msys_pkgs":"mingw-w64-x86_64-gcc mingw-w64-x86_64-nasm mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf mingw-w64-x86_64-zlib make diffutils git curl tar xz gzip"},
-            {"os":"windows-11-arm","target":"aarch64-pc-windows-msvc","msys":"CLANGARM64","msys_pkgs":"mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-lld mingw-w64-clang-aarch64-llvm-tools mingw-w64-clang-aarch64-crt mingw-w64-clang-aarch64-headers mingw-w64-clang-aarch64-libc++ mingw-w64-clang-aarch64-winpthreads mingw-w64-clang-aarch64-zlib mingw-w64-clang-aarch64-cmake mingw-w64-clang-aarch64-ninja mingw-w64-clang-aarch64-pkgconf make diffutils git curl tar xz gzip"}
+            {"os":"windows-latest","target":"x86_64-pc-windows-msvc","msys":"MINGW64","msys_pkgs":"mingw-w64-x86_64-gcc mingw-w64-x86_64-nasm mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf mingw-w64-x86_64-zlib make diffutils git curl tar xz gzip perl"},
+            {"os":"windows-11-arm","target":"aarch64-pc-windows-msvc","msys":"CLANGARM64","msys_pkgs":"mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-lld mingw-w64-clang-aarch64-llvm-tools mingw-w64-clang-aarch64-crt mingw-w64-clang-aarch64-headers mingw-w64-clang-aarch64-libc++ mingw-w64-clang-aarch64-winpthreads mingw-w64-clang-aarch64-zlib mingw-w64-clang-aarch64-cmake mingw-w64-clang-aarch64-ninja mingw-w64-clang-aarch64-pkgconf make diffutils git curl tar xz gzip perl"}
           ]'
           FULL_ANDROID='[
             {"abi":"arm64-v8a","rust_target":"aarch64-linux-android","tauri_target":"aarch64","ndk_cc":"aarch64-linux-android24-clang","apk_suffix":"arm64"},
