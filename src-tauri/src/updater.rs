@@ -267,9 +267,12 @@ pub(crate) fn lookup_sha256sum(contents: &str, target: &str) -> Option<String> {
 }
 
 /// Extract a concise, updater-friendly Markdown summary from a GitHub release
-/// body. Prefers explicit `<!-- updater-summary:<lang> -->` blocks (then `en`,
-/// then generic `<!-- updater-summary -->`), and otherwise trims legacy long
-/// bilingual notes to a clean, bounded preview.
+/// body. Prefers hidden `<!-- updater-summary:<lang>\n...\n-->` comments (so
+/// GitHub release pages stay clean), then legacy
+/// `<!-- updater-summary:<lang> -->...<!-- /updater-summary:<lang> -->` blocks,
+/// and otherwise extracts the matching language changelog section while
+/// skipping the top direct-download table, badges, HTML tags, and redundant
+/// "use the in-app updater" tips.
 pub(crate) fn extract_updater_summary(body: &str, lang: &str) -> String {
     fn extract_between(text: &str, start_tag: &str, end_tag: &str) -> Option<String> {
         let start = text.find(start_tag)? + start_tag.len();
@@ -283,52 +286,204 @@ pub(crate) fn extract_updater_summary(body: &str, lang: &str) -> String {
         }
     }
 
+    fn is_divider(trimmed: &str) -> bool {
+        trimmed.contains("ــــــــــــ")
+            || (trimmed.len() >= 3
+                && (trimmed.chars().all(|c| c == '-')
+                    || trimmed.chars().all(|c| c == '*')
+                    || trimmed.chars().all(|c| c == '_')))
+    }
+
+    fn is_download_heading(trimmed: &str) -> bool {
+        if !trimmed.starts_with('#') {
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        lower.contains("direct download") || trimmed.contains("دانلود مستقیم")
+    }
+
+    fn is_table_or_html_line(trimmed: &str) -> bool {
+        (trimmed.starts_with('|') && trimmed.ends_with('|'))
+            || trimmed.starts_with("<sub")
+            || trimmed.starts_with("</sub")
+            || trimmed.starts_with("<img")
+            || trimmed.starts_with("[![")
+    }
+
+    fn is_section_lang_header(trimmed: &str, target_fa: bool) -> bool {
+        let lower = trimmed.to_ascii_lowercase();
+        if target_fa {
+            trimmed.contains("Fa | فارسی")
+                || lower.starts_with("**fa")
+                || trimmed.contains("فارسی**")
+        } else {
+            trimmed.contains("En | انگلیسی")
+                || lower.starts_with("**en")
+                || lower.contains("english**")
+        }
+    }
+
+    fn clean_section(lines: &[&str]) -> String {
+        let mut out = String::new();
+        let mut out_chars = 0usize;
+        let mut out_bullets = 0usize;
+        let mut in_tip_alert = false;
+
+        for raw in lines {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                in_tip_alert = false;
+                continue;
+            }
+            if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
+                continue;
+            }
+            if is_table_or_html_line(trimmed) {
+                continue;
+            }
+            if trimmed.starts_with('>') {
+                let inner = trimmed.trim_start_matches('>').trim();
+                if inner.eq_ignore_ascii_case("[!TIP]") {
+                    in_tip_alert = true;
+                    continue;
+                }
+                if in_tip_alert {
+                    continue;
+                }
+                if inner.is_empty() {
+                    continue;
+                }
+                // Unwrap blockquote bullets so MarkdownView renders real <ul><li>.
+                let line = if inner.starts_with("- ") || inner.starts_with("* ") {
+                    if out_bullets >= 6 {
+                        break;
+                    }
+                    out_bullets += 1;
+                    inner
+                } else {
+                    inner
+                };
+                let add_len = line.chars().count();
+                if out_chars + add_len > 900 && !out.is_empty() {
+                    break;
+                }
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(line);
+                out_chars += add_len + 1;
+                continue;
+            }
+            in_tip_alert = false;
+            if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+                if out_bullets >= 6 {
+                    break;
+                }
+                out_bullets += 1;
+            }
+            let add_len = trimmed.chars().count();
+            if out_chars + add_len > 900 && !out.is_empty() {
+                break;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(trimmed);
+            out_chars += add_len + 1;
+        }
+        out.trim().to_string()
+    }
+
+    let normalized = body.replace("\r\n", "\n");
     let normalized_lang = crate::android_sync::normalize_lang(lang);
+
+    // 1. Hidden single-comment markers (invisible on GitHub release pages).
+    for candidate in [normalized_lang, "en"] {
+        let start_tag = format!("<!-- updater-summary:{candidate}\n");
+        if let Some(found) = extract_between(&normalized, &start_tag, "-->") {
+            return found;
+        }
+    }
+    // 2. Legacy explicit open/close markers.
     for candidate in [normalized_lang, "en"] {
         let start_tag = format!("<!-- updater-summary:{candidate} -->");
         let end_tag = format!("<!-- /updater-summary:{candidate} -->");
-        if let Some(found) = extract_between(body, &start_tag, &end_tag) {
+        if let Some(found) = extract_between(&normalized, &start_tag, &end_tag) {
             return found;
         }
     }
     if let Some(found) = extract_between(
-        body,
+        &normalized,
         "<!-- updater-summary -->",
         "<!-- /updater-summary -->",
     ) {
         return found;
     }
 
-    // Fallback for releases without summary markers: keep the first language
-    // section only (stop before the bilingual divider) and cap length cleanly.
-    let mut out = String::new();
-    let mut out_chars = 0usize;
-    let mut out_bullets = 0usize;
-    let normalized = body.replace("\r\n", "\n");
+    // 3. Fallback: strip the top direct-download table & split by language dividers.
+    let mut sections: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    let mut skipping_download = false;
+
     for raw in normalized.lines() {
         let trimmed = raw.trim();
-        if trimmed.contains("ــــــــــــ") || (trimmed == "---" && !out.is_empty()) {
-            break;
-        }
-        if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
+        if is_divider(trimmed) {
+            if skipping_download {
+                skipping_download = false;
+                current.clear();
+                continue;
+            }
+            if current.iter().any(|l| !l.trim().is_empty()) {
+                sections.push(std::mem::take(&mut current));
+            }
             continue;
         }
-        if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
-            if out_bullets >= 6 {
-                break;
+        if is_download_heading(trimmed) {
+            skipping_download = true;
+            current.clear();
+            continue;
+        }
+        if skipping_download {
+            if trimmed.is_empty() || is_table_or_html_line(trimmed) {
+                continue;
             }
-            out_bullets += 1;
+            if is_section_lang_header(trimmed, true) || is_section_lang_header(trimmed, false) {
+                skipping_download = false;
+            } else {
+                continue;
+            }
         }
-        if out_chars + trimmed.len() > 900 && !out.is_empty() {
-            break;
+        if is_table_or_html_line(trimmed) {
+            continue;
         }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(raw);
-        out_chars += raw.len() + 1;
+        current.push(raw);
     }
-    out.trim().to_string()
+    if current.iter().any(|l| !l.trim().is_empty()) {
+        sections.push(current);
+    }
+
+    let want_fa = normalized_lang == "fa";
+    let picked = sections
+        .iter()
+        .find(|sec| {
+            sec.iter()
+                .take(4)
+                .any(|l| is_section_lang_header(l.trim(), want_fa))
+        })
+        .or_else(|| {
+            if want_fa {
+                None
+            } else {
+                sections.iter().find(|sec| {
+                    sec.iter()
+                        .take(4)
+                        .any(|l| is_section_lang_header(l.trim(), false))
+                })
+            }
+        })
+        .or_else(|| sections.first());
+
+    picked.map(|sec| clean_section(sec)).unwrap_or_default()
 }
 
 /// Verify magic bytes match the downloaded installer/package extension.
@@ -1147,6 +1302,68 @@ Full long release notes here...";
             extract_updater_summary(body, "de"),
             "- **Faster** and smaller"
         );
+
+        let hidden = "\
+<!-- updater-summary:fa
+- **خلاصه مخفی**
+-->
+<!-- updater-summary:en
+- **Hidden summary**
+-->
+## 📥 دانلود مستقیم / Direct Download
+| OS | x64 |
+| --- | --- |
+| Windows | [EXE](https://example.com) |
+";
+        assert_eq!(extract_updater_summary(hidden, "fa"), "- **خلاصه مخفی**");
+        assert_eq!(extract_updater_summary(hidden, "en"), "- **Hidden summary**");
+
+        let table_notes = "\
+## 📥 دانلود مستقیم / Direct Download
+
+| سیستم‌عامل / OS | `x64` |
+| :---: | :---: |
+| **Windows** | [![EXE](https://img.shields.io/badge/EXE-blue)](https://github.com/SamRonin/dropshrink/releases/download/v0.9.0/a.exe) |
+
+<sub>SHA256SUMS.txt</sub>
+
+ــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــ
+
+**Fa | فارسی**
+نسخه ۰.۹.۰
+
+> [!TIP]
+> آپدیت درون‌برنامه‌ای
+
+> تغییرات اصلی:
+>
+> - **تغییر اول** فارسی
+> - **تغییر دوم** فارسی
+
+ــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــــ
+
+**En | انگلیسی**
+Version 0.9.0
+
+> [!TIP]
+> In-app updating
+
+> What's new:
+>
+> - **First change** English
+> - **Second change** English
+";
+        let fa_clean = extract_updater_summary(table_notes, "fa");
+        assert!(fa_clean.contains("- **تغییر اول** فارسی"));
+        assert!(!fa_clean.contains("Direct Download"));
+        assert!(!fa_clean.contains("img.shields.io"));
+        assert!(!fa_clean.contains("[!TIP]"));
+        assert!(!fa_clean.contains("First change"));
+
+        let en_clean = extract_updater_summary(table_notes, "en");
+        assert!(en_clean.contains("- **First change** English"));
+        assert!(!en_clean.contains("Direct Download"));
+        assert!(!en_clean.contains("تغییر اول"));
 
         let unmarked = "Intro\n- One\n- Two\n- Three\n- Four\n- Five\n- Six\n- Seven\n---\nSecond";
         let trimmed = extract_updater_summary(unmarked, "en");
