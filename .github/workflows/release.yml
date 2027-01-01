@@ -69,8 +69,10 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.set.outputs.matrix }}
+      android_matrix: ${{ steps.set.outputs.android_matrix }}
       has_desktop: ${{ steps.set.outputs.has_desktop }}
       has_macos: ${{ steps.set.outputs.has_macos }}
+      has_android: ${{ steps.set.outputs.has_android }}
       build_macos_arm64: ${{ steps.set.outputs.build_macos_arm64 }}
       build_macos_x64: ${{ steps.set.outputs.build_macos_x64 }}
     steps:
@@ -84,22 +86,33 @@ jobs:
             {"os":"windows-latest","target":"x86_64-pc-windows-msvc","msys":"MINGW64","msys_pkgs":"mingw-w64-x86_64-gcc mingw-w64-x86_64-nasm mingw-w64-x86_64-yasm mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf make diffutils git curl tar xz gzip"},
             {"os":"windows-11-arm","target":"aarch64-pc-windows-msvc","msys":"CLANGARM64","msys_pkgs":"mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-cmake mingw-w64-clang-aarch64-ninja mingw-w64-clang-aarch64-pkgconf make diffutils git curl tar xz gzip"}
           ]'
+          FULL_ANDROID='[
+            {"abi":"arm64-v8a","rust_target":"aarch64-linux-android","tauri_target":"aarch64","ndk_cc":"aarch64-linux-android24-clang","apk_suffix":"arm64"},
+            {"abi":"armeabi-v7a","rust_target":"armv7-linux-androideabi","tauri_target":"armv7","ndk_cc":"armv7a-linux-androideabi24-clang","apk_suffix":"armeabi-v7a"},
+            {"abi":"x86_64","rust_target":"x86_64-linux-android","tauri_target":"x86_64","ndk_cc":"x86_64-linux-android24-clang","apk_suffix":"x86_64"},
+            {"abi":"x86","rust_target":"i686-linux-android","tauri_target":"i686","ndk_cc":"i686-linux-android24-clang","apk_suffix":"x86"}
+          ]'
           if [ -z "$ONLY_TARGET" ]; then
             FILTERED="$(echo "$FULL" | jq -c '.')"
+            FILTERED_ANDROID="$(echo "$FULL_ANDROID" | jq -c '.')"
             MAC_ARM=true; MAC_X64=true
           elif [ "$ONLY_TARGET" = "macos" ]; then
-            FILTERED='[]'; MAC_ARM=true; MAC_X64=true
+            FILTERED='[]'; FILTERED_ANDROID='[]'; MAC_ARM=true; MAC_X64=true
           elif [ "$ONLY_TARGET" = "aarch64-apple-darwin" ]; then
-            FILTERED='[]'; MAC_ARM=true; MAC_X64=false
+            FILTERED='[]'; FILTERED_ANDROID='[]'; MAC_ARM=true; MAC_X64=false
           elif [ "$ONLY_TARGET" = "x86_64-apple-darwin" ]; then
-            FILTERED='[]'; MAC_ARM=false; MAC_X64=true
+            FILTERED='[]'; FILTERED_ANDROID='[]'; MAC_ARM=false; MAC_X64=true
           else
             FILTERED="$(echo "$FULL" | jq -c --arg t "$ONLY_TARGET" '[.[] | select(.target == $t)]')"
+            FILTERED_ANDROID="$(echo "$FULL_ANDROID" | jq -c --arg t "$ONLY_TARGET" '[.[] | select(.rust_target == $t or .abi == $t)]')"
             MAC_ARM=false; MAC_X64=false
           fi
           COUNT="$(echo "$FILTERED" | jq 'length')"
+          ACOUNT="$(echo "$FILTERED_ANDROID" | jq 'length')"
           echo "matrix={\"include\":$FILTERED}" >> "$GITHUB_OUTPUT"
+          echo "android_matrix={\"include\":$FILTERED_ANDROID}" >> "$GITHUB_OUTPUT"
           [ "$COUNT" -gt 0 ] && echo "has_desktop=true" >> "$GITHUB_OUTPUT" || echo "has_desktop=false" >> "$GITHUB_OUTPUT"
+          [ "$ACOUNT" -gt 0 ] && echo "has_android=true" >> "$GITHUB_OUTPUT" || echo "has_android=false" >> "$GITHUB_OUTPUT"
           if [ "$MAC_ARM" = "true" ] || [ "$MAC_X64" = "true" ]; then
             echo "has_macos=true" >> "$GITHUB_OUTPUT"
           else
@@ -373,33 +386,12 @@ jobs:
 
   android:
     name: Build (Android / ${{ matrix.abi }} APK)
-    needs: verify
-    if: always() && (needs.verify.result == 'success' || needs.verify.result == 'skipped') && (github.event_name == 'push' || inputs.only_target == '' || inputs.only_target == matrix.rust_target)
+    needs: [verify, plan]
+    if: always() && (needs.verify.result == 'success' || needs.verify.result == 'skipped') && needs.plan.result == 'success' && needs.plan.outputs.has_android == 'true'
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - abi: arm64-v8a
-            rust_target: aarch64-linux-android
-            tauri_target: aarch64
-            ndk_cc: aarch64-linux-android24-clang
-            apk_suffix: arm64
-          - abi: armeabi-v7a
-            rust_target: armv7-linux-androideabi
-            tauri_target: armv7
-            ndk_cc: armv7a-linux-androideabi24-clang
-            apk_suffix: armeabi-v7a
-          - abi: x86_64
-            rust_target: x86_64-linux-android
-            tauri_target: x86_64
-            ndk_cc: x86_64-linux-android24-clang
-            apk_suffix: x86_64
-          - abi: x86
-            rust_target: i686-linux-android
-            tauri_target: i686
-            ndk_cc: i686-linux-android24-clang
-            apk_suffix: x86
+      matrix: ${{ fromJSON(needs.plan.outputs.android_matrix) }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
