@@ -251,7 +251,8 @@ mkdir -p "$WORK/b-ogg" && (cd "$WORK/b-ogg"
   OGG_HOST=""
   [[ "$IS_DARWIN" -eq 1 && "$FF_ARCH" == "x86_64" && "$HOST_ARCH" != "x86_64" ]] && OGG_HOST="--host=x86_64-apple-darwin"
   CC="$CC_BIN" CFLAGS="$PLATFORM_CFLAGS" LDFLAGS="$PLATFORM_LDFLAGS" \
-    "$SRC/libogg-${LIBOGG_VER}/configure" --prefix="$PREFIX" --enable-static --disable-shared --with-pic $OGG_HOST
+    "$SRC/libogg-${LIBOGG_VER}/configure" --prefix="$PREFIX" --enable-static --disable-shared --with-pic $OGG_HOST \
+    || { cat config.log >&2 || true; exit 1; }
   make -j"$JOBS" && make install
 )
 
@@ -418,10 +419,6 @@ if [[ "$IS_LINUX" -eq 1 ]]; then
     HW_FLAGS+=(--enable-vaapi)
     HW_ENCODERS="${HW_ENCODERS:+$HW_ENCODERS,}h264_vaapi,hevc_vaapi,av1_vaapi"
   fi
-  if pkg-config --exists vpl 2>/dev/null; then
-    HW_FLAGS+=(--enable-libvpl)
-    HW_ENCODERS="${HW_ENCODERS:+$HW_ENCODERS,}h264_qsv,hevc_qsv,av1_qsv"
-  fi
 elif [[ "$IS_DARWIN" -eq 1 ]]; then
   HW_FLAGS+=(--enable-videotoolbox --enable-audiotoolbox)
   HW_ENCODERS="h264_videotoolbox,hevc_videotoolbox"
@@ -432,13 +429,13 @@ fetch_verified "$FFMPEG_URL" "$WORK/ffmpeg.tar.xz" "$FFMPEG_SHA256" "FFmpeg $FFM
 tar -xJf "$WORK/ffmpeg.tar.xz" -C "$SRC"
 FF_SRC="$SRC/ffmpeg-${FFMPEG_VER}"
 
-REQ_ENCODERS="libx264,libx265,libvpx_vp8,libvpx_vp9,mpeg4,mpeg2video,wmv2,flv,libwebp,mjpeg,png,gif,bmp,tiff,tga,ppm,libmp3lame,libopus,libvorbis,aac,flac,alac,wmav2,ac3,mp2,pcm_s16le,pcm_s16be,rawvideo,wrapped_avframe"
+REQ_ENCODERS="libx264,libx265,libvpx_vp8,libvpx_vp9,mpeg4,mpeg2video,wmv2,flv,libwebp,mjpeg,png,gif,bmp,tiff,targa,ppm,libmp3lame,libopus,libvorbis,aac,flac,alac,wmav2,ac3,mp2,pcm_s16le,pcm_s16be,rawvideo,wrapped_avframe"
 [[ "$HAVE_SVTAV1" -eq 1 ]] && REQ_ENCODERS="$REQ_ENCODERS,libsvtav1"
 [[ -n "$HW_ENCODERS" ]] && REQ_ENCODERS="$REQ_ENCODERS,$HW_ENCODERS"
 
-REQ_DECODERS="h264,hevc,vp8,vp9,av1,mpeg4,mpeg2video,mpeg1video,wmv1,wmv2,wmv3,vc1,flv,h263,theora,mjpeg,png,webp,gif,bmp,tiff,tga,ppm,ico,mp3,aac,opus,vorbis,flac,alac,wmav1,wmav2,ac3,eac3,mp2,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s32le,pcm_f32le,pcm_u8,rawvideo,wrapped_avframe"
-REQ_MUXERS="mp4,mov,ipod,matroska,webm,avi,asf,flv,mpegts,mpeg,ogg,opus,mp3,adts,flac,wav,aiff,ac3,webp,image2,image2pipe,gif,mjpeg,ico,null"
-REQ_DEMUXERS="mov,matroska,avi,asf,flv,mpegts,mpegps,ogg,mp3,aac,flac,wav,aiff,ac3,webp_pipe,image2,image2pipe,gif,mjpeg,png_pipe,bmp_pipe,tiff_pipe,ico,ppm_pipe"
+REQ_DECODERS="h264,hevc,vp8,vp9,av1,mpeg4,mpeg2video,mpeg1video,wmv1,wmv2,wmv3,vc1,flv,h263,theora,mjpeg,png,webp,gif,bmp,tiff,targa,ppm,ico,mp3,aac,opus,vorbis,flac,alac,wmav1,wmav2,ac3,eac3,mp2,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s32le,pcm_f32le,pcm_u8,rawvideo,wrapped_avframe"
+REQ_MUXERS="mp4,mov,ipod,matroska,webm,avi,asf,flv,mpegts,mpeg1system,ogg,opus,mp3,adts,flac,wav,aiff,ac3,webp,image2,image2pipe,gif,mjpeg,ico,null"
+REQ_DEMUXERS="mov,matroska,avi,asf,flv,mpegts,mpegps,ogg,mp3,aac,flac,wav,aiff,ac3,image_webp_pipe,image_png_pipe,image_bmp_pipe,image_tiff_pipe,image_ppm_pipe,image2,image2pipe,gif,mjpeg,ico"
 REQ_PARSERS="h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,mpegaudio,aac,opus,vorbis,flac,ac3,mjpeg,png,webp,bmp,gif"
 REQ_FILTERS="scale,fps,format,palettegen,paletteuse,split,color,sine,testsrc,null,anull,aresample,aformat,transpose,crop,pad,hwupload,scale_vaapi,hwdownload,vpp_qsv"
 [[ "$IS_LINUX" -eq 1 ]] || REQ_FILTERS="scale,fps,format,palettegen,paletteuse,split,color,sine,testsrc,null,anull,aresample,aformat,transpose,crop,pad"
