@@ -180,12 +180,13 @@ jobs:
 
       - name: Build minimal FFmpeg/FFprobe sidecars (Windows)
         if: startsWith(matrix.os, 'windows')
+        shell: msys2 {0}
         run: |
-          $extra = @()
-          if ("${{ inputs.compare_links }}" -eq "true" -and "${{ matrix.target }}" -eq "x86_64-pc-windows-msvc") {
-            $extra += "-CompareLinks"
-          }
-          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-desktop-ffmpeg.ps1 -Triple ${{ matrix.target }} -LinkMode static @extra
+          CMP=""
+          if [ "${{ inputs.compare_links }}" = "true" ] && [ "${{ matrix.target }}" = "x86_64-pc-windows-msvc" ]; then
+            CMP="--compare-links"
+          fi
+          bash scripts/build-desktop-ffmpeg.sh ${{ matrix.target }} --link-mode static $CMP
 
       - name: Feature parity test on minimal FFmpeg/FFprobe (Linux)
         if: startsWith(matrix.os, 'ubuntu')

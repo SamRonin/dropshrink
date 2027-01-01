@@ -24,15 +24,15 @@ try {
     $Fails = 0
     function Assert-Listed([string]$Label, [string]$Hay, [string[]]$Items) {
         foreach ($item in $Items) {
-            if ($Hay -notmatch "(?m)\s$([regex]::Escape($item))(\s|$)") {
+            if ($Hay -notmatch "(?m)(\s|,)$([regex]::Escape($item))(\s|,|$)") {
                 Write-Host "::error::Missing $Label`: $item ($Triple)"
                 $script:Fails++
             }
         }
     }
 
-    Assert-Listed "encoder" $Encoders @("libx264","libx265","libvpx","libvpx-vp9","mpeg4","mpeg2video","wmv2","flv","libwebp","mjpeg","png","gif","bmp","tiff","tga","ppm","libmp3lame","aac","libopus","libvorbis","flac","wmav2","ac3","mp2","pcm_s16le","pcm_s16be")
-    Assert-Listed "decoder" $Decoders @("h264","hevc","vp8","vp9","av1","mpeg4","mpeg2video","wmv2","flv","mjpeg","png","webp","gif","bmp","tiff","tga","ppm","mp3","aac","opus","vorbis","flac","wmav2","ac3","mp2","pcm_s16le","pcm_s16be")
+    Assert-Listed "encoder" $Encoders @("libx264","libx265","libvpx","libvpx-vp9","mpeg4","mpeg2video","wmv2","flv","libwebp","mjpeg","png","gif","bmp","tiff","targa","ppm","libmp3lame","aac","libopus","libvorbis","flac","wmav2","ac3","mp2","pcm_s16le","pcm_s16be")
+    Assert-Listed "decoder" $Decoders @("h264","hevc","vp8","vp9","av1","mpeg4","mpeg2video","wmv2","flv","mjpeg","png","webp","gif","bmp","tiff","targa","ppm","mp3","aac","opus","vorbis","flac","wmav2","ac3","mp2","pcm_s16le","pcm_s16be")
     Assert-Listed "muxer" $Muxers @("mp4","mov","matroska","webm","avi","asf","flv","mpegts","mpeg","ogg","opus","mp3","adts","flac","wav","aiff","ac3","webp","image2","gif","mjpeg","ico","null")
     Assert-Listed "demuxer" $Demuxers @("mov","matroska","avi","asf","flv","mpegts","mpeg","ogg","mp3","aac","flac","wav","aiff","ac3","webp_pipe","image2","gif")
     Assert-Listed "filter" $Filters @("scale","fps","format","palettegen","paletteuse","color")

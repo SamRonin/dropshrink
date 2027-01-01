@@ -35,7 +35,7 @@ check_list() {
   local label="$1" hay="$2"
   shift 2
   for item in "$@"; do
-    if ! grep -Eq "[[:space:]]${item}([[:space:]]|$)" <<< "$hay"; then
+    if ! grep -Eq "(^|[[:space:],])${item}([[:space:],]|$)" <<< "$hay"; then
       echo "::error::Missing $label: $item ($TRIPLE)" >&2
       FAILS=$((FAILS + 1))
     fi
@@ -45,12 +45,12 @@ check_list() {
 echo "-> Checking capability lists for ${TRIPLE}..."
 check_list "encoder" "$ENCODERS" \
   libx264 libx265 libvpx libvpx-vp9 mpeg4 mpeg2video wmv2 flv \
-  libwebp mjpeg png gif bmp tiff tga ppm \
+  libwebp mjpeg png gif bmp tiff targa ppm \
   libmp3lame aac libopus libvorbis flac wmav2 ac3 mp2 pcm_s16le pcm_s16be
 
 check_list "decoder" "$DECODERS" \
   h264 hevc vp8 vp9 av1 mpeg4 mpeg2video wmv2 flv \
-  mjpeg png webp gif bmp tiff tga ppm \
+  mjpeg png webp gif bmp tiff targa ppm \
   mp3 aac opus vorbis flac wmav2 ac3 mp2 pcm_s16le pcm_s16be
 
 check_list "muxer" "$MUXERS" \

@@ -1358,7 +1358,7 @@ pub fn build_image_args_for_ext(
         }
         "bmp" => args.extend(["-c:v".into(), "bmp".into()]),
         "tif" | "tiff" => args.extend(["-c:v".into(), "tiff".into()]),
-        "tga" => args.extend(["-c:v".into(), "tga".into()]),
+        "tga" => args.extend(["-c:v".into(), "targa".into()]),
         "ppm" => args.extend(["-c:v".into(), "ppm".into()]),
         "ico" => args.extend(["-c:v".into(), "png".into()]),
         _ => {
