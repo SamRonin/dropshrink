@@ -291,7 +291,11 @@ pub(crate) fn extract_updater_summary(body: &str, lang: &str) -> String {
             return found;
         }
     }
-    if let Some(found) = extract_between(body, "<!-- updater-summary -->", "<!-- /updater-summary -->") {
+    if let Some(found) = extract_between(
+        body,
+        "<!-- updater-summary -->",
+        "<!-- /updater-summary -->",
+    ) {
         return found;
     }
 
@@ -600,10 +604,8 @@ pub async fn check_for_update(state: &AppState) -> Result<Option<UpdateInfo>, St
                     (None, None, None, None, None)
                 };
 
-            let release_notes = extract_updater_summary(
-                release.body.as_deref().unwrap_or_default(),
-                &ui_lang,
-            );
+            let release_notes =
+                extract_updater_summary(release.body.as_deref().unwrap_or_default(), &ui_lang);
             Ok((
                 Some(UpdateInfo {
                     version: latest_clean,
