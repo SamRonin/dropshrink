@@ -255,7 +255,7 @@ jobs:
           npx tauri android init --ci
           bash scripts/patch-android-project.sh
       - name: Cache Android FFmpeg sidecars (${{ matrix.abi }})
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: src-tauri/gen/android/app/src/main/jniLibs/${{ matrix.abi }}
           key: android-ffmpeg-v91-${{ matrix.abi }}-${{ hashFiles('scripts/build-android-ffmpeg.sh') }}
