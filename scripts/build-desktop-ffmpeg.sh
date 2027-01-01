@@ -362,10 +362,9 @@ CMAKE_X265_ARGS=(
   -DCMAKE_BUILD_TYPE=Release
 )
 if [[ "$IS_DARWIN" -eq 1 ]]; then
-  CMAKE_X265_ARGS+=(-DCMAKE_OSX_ARCHITECTURES="$FF_ARCH" -DCMAKE_OSX_DEPLOYMENT_TARGET="11.0")
-  if [[ "$FF_ARCH" == "x86_64" && "$HOST_ARCH" != "x86_64" ]]; then
-    CMAKE_X265_ARGS+=(-DENABLE_ASSEMBLY=OFF)
-  fi
+  # Avoid x265 4.1 AppleClang aarch64 NEON intrinsic compile error (with CMake 4 CMP0025 NEW)
+  # and cross-compile mismatch on x86_64; macOS users still have VideoToolbox HW HEVC.
+  CMAKE_X265_ARGS+=(-DCMAKE_OSX_ARCHITECTURES="$FF_ARCH" -DCMAKE_OSX_DEPLOYMENT_TARGET="11.0" -DENABLE_ASSEMBLY=OFF)
 elif [[ "$IS_LINUX" -eq 1 && "$FF_ARCH" == "aarch64" ]]; then
   # Ubuntu 22.04 GCC 11.4 rejects -march=armv9-a+i8mm+sve2 emitted by x265 4.1 SVE2 assembly.
   CMAKE_X265_ARGS+=(-DENABLE_ASSEMBLY=OFF)
