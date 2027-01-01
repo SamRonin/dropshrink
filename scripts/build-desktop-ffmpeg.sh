@@ -350,6 +350,9 @@ git clone --depth 1 https://code.videolan.org/videolan/x264.git "$SRC/x264"
 # x265 (HEVC)
 fetch_verified "$X265_URL" "$WORK/x265.tar.gz" "$X265_SHA256" "x265 $X265_VER"
 tar -xzf "$WORK/x265.tar.gz" -C "$SRC"
+# CMake 4.x removed OLD behavior for CMP0025 and CMP0054; rewrite x265 4.1 policies to NEW.
+sed -i.bak -E 's/(cmake_policy[[:space:]]*\([[:space:]]*SET[[:space:]]+CMP[0-9]+[[:space:]]+)OLD/\1NEW/g' "$SRC/x265_${X265_VER}/source/CMakeLists.txt"
+rm -f "$SRC/x265_${X265_VER}/source/CMakeLists.txt.bak"
 CMAKE_X265_ARGS=(
   -DCMAKE_INSTALL_PREFIX="$PREFIX"
   -DCMAKE_POLICY_VERSION_MINIMUM=3.5

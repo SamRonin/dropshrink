@@ -96,16 +96,19 @@ jobs:
             FILTERED="$(echo "$FULL" | jq -c '.')"
             FILTERED_ANDROID="$(echo "$FULL_ANDROID" | jq -c '.')"
             MAC_ARM=true; MAC_X64=true
-          elif [ "$ONLY_TARGET" = "macos" ]; then
-            FILTERED='[]'; FILTERED_ANDROID='[]'; MAC_ARM=true; MAC_X64=true
-          elif [ "$ONLY_TARGET" = "aarch64-apple-darwin" ]; then
-            FILTERED='[]'; FILTERED_ANDROID='[]'; MAC_ARM=true; MAC_X64=false
-          elif [ "$ONLY_TARGET" = "x86_64-apple-darwin" ]; then
-            FILTERED='[]'; FILTERED_ANDROID='[]'; MAC_ARM=false; MAC_X64=true
           else
-            FILTERED="$(echo "$FULL" | jq -c --arg t "$ONLY_TARGET" '[.[] | select(.target == $t)]')"
-            FILTERED_ANDROID="$(echo "$FULL_ANDROID" | jq -c --arg t "$ONLY_TARGET" '[.[] | select(.rust_target == $t or .abi == $t)]')"
+            FILTERED="$(echo "$FULL" | jq -c --arg t "$ONLY_TARGET" '($t | split(",") | map(gsub("^\\s+|\\s+$"; ""))) as $want | [.[] | select(.target as $x | $want | index($x))]')"
+            FILTERED_ANDROID="$(echo "$FULL_ANDROID" | jq -c --arg t "$ONLY_TARGET" '($t | split(",") | map(gsub("^\\s+|\\s+$"; ""))) as $want | [.[] | select((.rust_target as $r | $want | index($r)) or (.abi as $a | $want | index($a)))]')"
             MAC_ARM=false; MAC_X64=false
+            IFS=',' read -ra PARTS <<< "$ONLY_TARGET"
+            for raw in "${PARTS[@]}"; do
+              tok="$(echo "$raw" | tr -d '[:space:]')"
+              case "$tok" in
+                macos) MAC_ARM=true; MAC_X64=true ;;
+                aarch64-apple-darwin) MAC_ARM=true ;;
+                x86_64-apple-darwin) MAC_X64=true ;;
+              esac
+            done
           fi
           COUNT="$(echo "$FILTERED" | jq 'length')"
           ACOUNT="$(echo "$FILTERED_ANDROID" | jq 'length')"
