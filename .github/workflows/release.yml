@@ -193,7 +193,7 @@ jobs:
       - run: npm ci
 
       - name: Build app & upload to draft release
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LDAI_UPDATE_INFORMATION: ${{ startsWith(matrix.os, 'ubuntu') && format('gh-releases-zsync|{0}|{1}|latest|DropShrink_*_{2}.AppImage.zsync', github.repository_owner, github.event.repository.name, matrix.ai_arch) || '' }}
@@ -322,7 +322,7 @@ jobs:
             aarch64-apple-darwin
       - name: Build Apple Silicon app & upload to draft release
         if: needs.plan.outputs.build_macos_arm64 == 'true'
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -348,7 +348,7 @@ jobs:
         run: bash scripts/build-desktop-ffmpeg.sh x86_64-apple-darwin --link-mode static
       - name: Build Intel app (cross-compile) & upload to draft release
         if: needs.plan.outputs.build_macos_x64 == 'true'
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
