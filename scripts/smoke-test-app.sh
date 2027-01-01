@@ -50,7 +50,7 @@ APP_LOG="$SMOKE_DIR/app.log"
 
 rm -f "$APP_DIR_OUT/ds-sample.mp4" "$APP_DIR_OUT/ds-sample.jpg" "$APP_DIR_OUT/ds-sample.webp" "$HOME_DL_OUT/ds-sample.mp4" "$HOME_DL_OUT/ds-sample.jpg" "$HOME_DL_OUT/ds-sample.webp" "$HOME_OUT/ds-sample.mp4" "$HOME_OUT/ds-sample.jpg" "$HOME_OUT/ds-sample.webp" 2>/dev/null || true
 
-echo "→ Generating real test media with $FFMPEG_BIN…"
+echo "-> Generating real test media with ${FFMPEG_BIN}..."
 "$FFMPEG_BIN" -hide_banner -loglevel error -y \
   -f lavfi -i "testsrc=size=1280x720:rate=30" -t 1.5 \
   -c:v libx264 -preset ultrafast -crf 8 -pix_fmt yuv420p \
@@ -61,7 +61,7 @@ echo "→ Generating real test media with $FFMPEG_BIN…"
   -compression_level 0 \
   "$IMAGE_IN"
 
-echo "→ Launching packaged DropShrink binary: $APP_BIN"
+echo "-> Launching packaged DropShrink binary: ${APP_BIN}"
 if [[ "$(uname -s)" == "Linux" ]]; then
   DROPSHRINK_SMOKE_AUTOSTART=1 \
   HOME="$SMOKE_DIR/home" \
@@ -156,7 +156,7 @@ I_PROBE="$("$FFPROBE_BIN" -v error -select_streams v:0 -show_entries stream=code
 [[ "$V_PROBE" == h264,* ]] || { echo "ERROR: unexpected video probe output: $V_PROBE" >&2; exit 1; }
 [[ "$I_PROBE" == webp,* || "$I_PROBE" == mjpeg,* ]] || { echo "ERROR: unexpected image probe output: $I_PROBE" >&2; exit 1; }
 
-echo "✓ Packaged smoke test passed (output dir: $OUT_DIR):"
+echo "OK Packaged smoke test passed (output dir: ${OUT_DIR}):"
 echo "  video: $V_IN_SIZE B -> $V_OUT_SIZE B ($V_PROBE)"
 echo "  image: $I_IN_SIZE B -> $I_OUT_SIZE B ($I_PROBE)"
 rm -f "$VIDEO_OUT" "$IMAGE_OUT" 2>/dev/null || true

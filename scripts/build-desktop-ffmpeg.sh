@@ -117,15 +117,15 @@ sha_of() {
 
 fetch_verified() {
   local url="$1" out="$2" expected="$3" label="$4"
-  echo "→ Fetching $label…"
+  echo "-> Fetching ${label}..."
   curl -fsSL --retry 4 --retry-delay 3 --connect-timeout 20 --max-time 600 "$url" -o "$out"
   local actual
   actual="$(sha_of "$out")"
   if [[ "$actual" != "$expected" ]]; then
-    echo "ERROR: SHA-256 mismatch for $label (expected $expected, got $actual)" >&2
+    echo "ERROR: SHA-256 mismatch for ${label} (expected ${expected}, got ${actual})" >&2
     exit 1
   fi
-  echo "  ✓ SHA-256 verified: $label"
+  echo "  OK SHA-256 verified: ${label}"
 }
 
 JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
@@ -194,7 +194,7 @@ if [[ "$COMPARE_LINKS" -eq 0 && -f "$MANIFEST" && -f "$FF_OUT" && -f "$FP_OUT" ]
     FF_HASH="$(sha_of "$FF_OUT")"
     FP_HASH="$(sha_of "$FP_OUT")"
     if grep -qx "$FF_HASH  $(basename "$FF_OUT")" "$MANIFEST" && grep -qx "$FP_HASH  $(basename "$FP_OUT")" "$MANIFEST"; then
-      echo "✓ Verified cached minimal FFmpeg/FFprobe for $TRIPLE ($LINK_MODE)"
+      echo "OK Verified cached minimal FFmpeg/FFprobe for ${TRIPLE} (${LINK_MODE})"
       exit 0
     fi
   fi
@@ -223,6 +223,22 @@ elif [[ "$IS_WIN" -eq 1 && "$FF_ARCH" == "aarch64" ]]; then
 elif [[ "$IS_WIN" -eq 1 ]]; then
   CC_BIN="${CC:-gcc}"
   CXX_BIN="${CXX:-g++}"
+fi
+AR_BIN="${AR:-$(command -v ar || command -v llvm-ar || echo ar)}"
+RANLIB_BIN="${RANLIB:-$(command -v ranlib || command -v llvm-ranlib || echo ranlib)}"
+NM_BIN="${NM:-$(command -v nm || command -v llvm-nm || echo nm)}"
+if [[ "$IS_WIN" -eq 1 && "$FF_ARCH" == "aarch64" ]]; then
+  export AR="$AR_BIN" RANLIB="$RANLIB_BIN" NM="$NM_BIN"
+fi
+if [[ "$IS_DARWIN" -eq 0 ]]; then
+  STRIP_CMD="$(command -v strip || command -v llvm-strip || echo true)"
+fi
+WIN_TOOL_FLAGS=()
+if [[ "$IS_WIN" -eq 1 ]]; then
+  WIN_TOOL_FLAGS=(--cc="$CC_BIN" --cxx="$CXX_BIN" --ar="$AR_BIN" --ranlib="$RANLIB_BIN")
+  if [[ "$FF_ARCH" == "aarch64" ]]; then
+    WIN_TOOL_FLAGS+=(--arch=aarch64 --target-os=mingw32 --nm="$NM_BIN")
+  fi
 fi
 
 # --- 1. Build static codec dependencies --------------------------------------
@@ -299,15 +315,15 @@ esac
 VPX_EXTRA=()
 [[ "$IS_WIN" -eq 1 && "$FF_ARCH" == "aarch64" ]] && VPX_EXTRA+=(--disable-unit-tests --disable-docs --disable-examples --disable-tools)
 mkdir -p "$WORK/b-vpx" && (cd "$WORK/b-vpx"
-  CC="$CC_BIN" CXX="$CXX_BIN" CFLAGS="$PLATFORM_CFLAGS" LDFLAGS="$PLATFORM_LDFLAGS" \
+  CC="$CC_BIN" CXX="$CXX_BIN" AR="$AR_BIN" CFLAGS="$PLATFORM_CFLAGS" LDFLAGS="$PLATFORM_LDFLAGS" \
     "$SRC/libvpx-${LIBVPX_VER}/configure" --target="$VPX_TARGET" --prefix="$PREFIX" \
     --enable-static --disable-shared --enable-pic --enable-vp8 --enable-vp9 \
-    --disable-examples --disable-tools --disable-docs --disable-unit-tests --enable-runtime-cpu-detect "${VPX_EXTRA[@]}"
+    --disable-examples --disable-tools --disable-docs --disable-unit-tests --enable-runtime-cpu-detect ${VPX_EXTRA[@]+"${VPX_EXTRA[@]}"}
   make -j"$JOBS" && make install
 )
 
 # x264
-echo "→ Cloning x264 ($X264_COMMIT)…"
+echo "-> Cloning x264 (${X264_COMMIT})..."
 git clone --depth 1 https://code.videolan.org/videolan/x264.git "$SRC/x264"
 (cd "$SRC/x264"
   git fetch --depth 1 origin "$X264_COMMIT" && git checkout "$X264_COMMIT"
@@ -317,7 +333,8 @@ git clone --depth 1 https://code.videolan.org/videolan/x264.git "$SRC/x264"
   elif [[ "$IS_WIN" -eq 1 && "$FF_ARCH" == "aarch64" ]]; then
     X264_FLAGS+=(--host=aarch64-w64-mingw32 --disable-asm)
   fi
-  CC="$CC_BIN" AS="$CC_BIN" CFLAGS="$PLATFORM_CFLAGS" LDFLAGS="$PLATFORM_LDFLAGS" \
+  # Do NOT force AS=$CC_BIN: x264 requires nasm on x86_64 and picks $CC itself on arm64.
+  env -u AS CC="$CC_BIN" AR="$AR_BIN" RANLIB="$RANLIB_BIN" CFLAGS="$PLATFORM_CFLAGS" LDFLAGS="$PLATFORM_LDFLAGS" \
     ./configure "${X264_FLAGS[@]}"
   make -j"$JOBS" && make install
 )
@@ -338,6 +355,9 @@ if [[ "$IS_DARWIN" -eq 1 ]]; then
   if [[ "$FF_ARCH" == "x86_64" && "$HOST_ARCH" != "x86_64" ]]; then
     CMAKE_X265_ARGS+=(-DENABLE_ASSEMBLY=OFF)
   fi
+elif [[ "$IS_LINUX" -eq 1 && "$FF_ARCH" == "aarch64" ]]; then
+  # Ubuntu 22.04 GCC 11.4 rejects -march=armv9-a+i8mm+sve2 emitted by x265 4.1 SVE2 assembly.
+  CMAKE_X265_ARGS+=(-DENABLE_ASSEMBLY=OFF)
 elif [[ "$IS_WIN" -eq 1 && "$FF_ARCH" == "aarch64" ]]; then
   CMAKE_X265_ARGS+=(-DENABLE_ASSEMBLY=OFF -G "Ninja")
 elif [[ "$IS_WIN" -eq 1 ]]; then
@@ -349,7 +369,7 @@ cmake --install "$WORK/b-x265"
 
 # Ensure x265.pc links C++ runtime cleanly for static FFmpeg
 if [[ -f "$PREFIX/lib/pkgconfig/x265.pc" ]]; then
-  if [[ "$IS_DARWIN" -eq 1 ]]; then
+  if [[ "$IS_DARWIN" -eq 1 || ( "$IS_WIN" -eq 1 && "$FF_ARCH" == "aarch64" ) ]]; then
     sed -i.bak 's/-lstdc++/-lc++/g' "$PREFIX/lib/pkgconfig/x265.pc" 2>/dev/null || true
     rm -f "$PREFIX/lib/pkgconfig/x265.pc.bak"
   fi
@@ -377,9 +397,9 @@ if [[ "$IS_WIN" -eq 0 ]]; then
      cmake --build "$WORK/b-svtav1" -j "$JOBS" && \
      cmake --install "$WORK/b-svtav1"; then
     HAVE_SVTAV1=1
-    echo "  ✓ Built SVT-AV1 $SVTAV1_VER"
+    echo "  OK Built SVT-AV1 ${SVTAV1_VER}"
   else
-    echo "  ⚠ SVT-AV1 build skipped for $TRIPLE (continuing without libsvtav1)"
+    echo "  WARN SVT-AV1 build skipped for ${TRIPLE} (continuing without libsvtav1)"
   fi
 fi
 
@@ -420,16 +440,18 @@ REQ_DECODERS="h264,hevc,vp8,vp9,av1,mpeg4,mpeg2video,mpeg1video,wmv1,wmv2,wmv3,v
 REQ_MUXERS="mp4,mov,ipod,matroska,webm,avi,asf,flv,mpegts,mpeg,ogg,opus,mp3,adts,flac,wav,aiff,ac3,webp,image2,image2pipe,gif,mjpeg,ico,null"
 REQ_DEMUXERS="mov,matroska,avi,asf,flv,mpegts,mpegps,ogg,mp3,aac,flac,wav,aiff,ac3,webp_pipe,image2,image2pipe,gif,mjpeg,png_pipe,bmp_pipe,tiff_pipe,ico,ppm_pipe"
 REQ_PARSERS="h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,mpegaudio,aac,opus,vorbis,flac,ac3,mjpeg,png,webp,bmp,gif"
-REQ_FILTERS="scale,fps,format,palettegen,paletteuse,split,color,sine,null,anull,aresample,aformat,transpose,crop,pad,hwupload,scale_vaapi,hwdownload,vpp_qsv"
-[[ "$IS_LINUX" -eq 1 ]] || REQ_FILTERS="scale,fps,format,palettegen,paletteuse,split,color,sine,null,anull,aresample,aformat,transpose,crop,pad"
+REQ_FILTERS="scale,fps,format,palettegen,paletteuse,split,color,sine,testsrc,null,anull,aresample,aformat,transpose,crop,pad,hwupload,scale_vaapi,hwdownload,vpp_qsv"
+[[ "$IS_LINUX" -eq 1 ]] || REQ_FILTERS="scale,fps,format,palettegen,paletteuse,split,color,sine,testsrc,null,anull,aresample,aformat,transpose,crop,pad"
 
 build_profile_pair() {
   local mode="$1" out_dir="$2"
   local link_flags=()
+  local win_static_ld=""
   if [[ "$mode" == "shared" ]]; then
     link_flags=(--enable-shared --disable-static)
   else
     link_flags=(--disable-shared --enable-static)
+    [[ "$IS_WIN" -eq 1 ]] && win_static_ld="-static"
   fi
   local svt_flag=()
   [[ "$HAVE_SVTAV1" -eq 1 ]] && svt_flag=(--enable-libsvtav1)
@@ -437,15 +459,16 @@ build_profile_pair() {
   mkdir -p "$out_dir" "$WORK/b-ffmpeg-$mode" "$WORK/b-ffprobe-$mode"
 
   # Profile A: FFmpeg (minimal encoders/muxers/decoders/demuxers/filters/HW)
-  echo "→ Building minimal FFmpeg ($mode) for $TRIPLE…"
+  echo "-> Building minimal FFmpeg (${mode}) for ${TRIPLE}..."
   (cd "$WORK/b-ffmpeg-$mode"
     "$FF_SRC/configure" \
       --prefix="$out_dir/ff" \
       --pkg-config-flags="--static" \
-      "${CROSS_FLAGS[@]}" \
-      "${link_flags[@]}" \
-      "${HW_FLAGS[@]}" \
-      "${svt_flag[@]}" \
+      ${CROSS_FLAGS[@]+"${CROSS_FLAGS[@]}"} \
+      ${WIN_TOOL_FLAGS[@]+"${WIN_TOOL_FLAGS[@]}"} \
+      ${link_flags[@]+"${link_flags[@]}"} \
+      ${HW_FLAGS[@]+"${HW_FLAGS[@]}"} \
+      ${svt_flag[@]+"${svt_flag[@]}"} \
       --enable-gpl --enable-version3 \
       --enable-libx264 --enable-libx265 --enable-libvpx \
       --enable-libwebp --enable-libmp3lame --enable-libopus --enable-libvorbis \
@@ -462,19 +485,20 @@ build_profile_pair() {
       --disable-filters --enable-filter="$REQ_FILTERS" \
       --disable-protocols --enable-protocol=file,pipe \
       --extra-cflags="-I$PREFIX/include $PLATFORM_CFLAGS" \
-      --extra-ldflags="-L$PREFIX/lib $PLATFORM_LDFLAGS" \
+      --extra-ldflags="-L$PREFIX/lib $PLATFORM_LDFLAGS $win_static_ld" \
       || { tail -n 120 ffbuild/config.log >&2 || true; exit 1; }
     make -j"$JOBS" && make install
   )
 
-  # Profile B: FFprobe (NO encoders, NO muxers, NO filters — probe/JSON only!)
-  echo "→ Building minimal FFprobe ($mode) for $TRIPLE…"
+  # Profile B: FFprobe (NO encoders, NO muxers, NO filters -- probe/JSON only!)
+  echo "-> Building minimal FFprobe (${mode}) for ${TRIPLE}..."
   (cd "$WORK/b-ffprobe-$mode"
     "$FF_SRC/configure" \
       --prefix="$out_dir/fp" \
       --pkg-config-flags="--static" \
-      "${CROSS_FLAGS[@]}" \
-      "${link_flags[@]}" \
+      ${CROSS_FLAGS[@]+"${CROSS_FLAGS[@]}"} \
+      ${WIN_TOOL_FLAGS[@]+"${WIN_TOOL_FLAGS[@]}"} \
+      ${link_flags[@]+"${link_flags[@]}"} \
       --disable-ffmpeg --disable-ffplay \
       --disable-doc --disable-htmlpages --disable-manpages --disable-podpages --disable-txtpages \
       --disable-debug --disable-network --disable-symver \
@@ -485,7 +509,7 @@ build_profile_pair() {
       --disable-parsers --enable-parser="$REQ_PARSERS" \
       --disable-protocols --enable-protocol=file,pipe \
       --extra-cflags="-I$PREFIX/include $PLATFORM_CFLAGS" \
-      --extra-ldflags="-L$PREFIX/lib $PLATFORM_LDFLAGS" \
+      --extra-ldflags="-L$PREFIX/lib $PLATFORM_LDFLAGS $win_static_ld" \
       || { tail -n 120 ffbuild/config.log >&2 || true; exit 1; }
     make -j"$JOBS" && make install
   )
@@ -535,5 +559,5 @@ fi
   echo "$(sha_of "$FP_OUT")  $(basename "$FP_OUT")"
 } > "$MANIFEST"
 
-echo "✓ Installed minimal sidecars for $TRIPLE ($LINK_MODE):"
+echo "OK Installed minimal sidecars for ${TRIPLE} (${LINK_MODE}):"
 ls -lh "$FF_OUT" "$FP_OUT" "$MANIFEST"
