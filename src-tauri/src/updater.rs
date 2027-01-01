@@ -1316,7 +1316,10 @@ Full long release notes here...";
 | Windows | [EXE](https://example.com) |
 ";
         assert_eq!(extract_updater_summary(hidden, "fa"), "- **خلاصه مخفی**");
-        assert_eq!(extract_updater_summary(hidden, "en"), "- **Hidden summary**");
+        assert_eq!(
+            extract_updater_summary(hidden, "en"),
+            "- **Hidden summary**"
+        );
 
         let table_notes = "\
 ## 📥 دانلود مستقیم / Direct Download
