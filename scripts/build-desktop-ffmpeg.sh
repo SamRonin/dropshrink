@@ -259,6 +259,11 @@ mkdir -p "$WORK/b-ogg" && (cd "$WORK/b-ogg"
 # libvorbis
 fetch_verified "$LIBVORBIS_URL" "$WORK/libvorbis.tar.gz" "$LIBVORBIS_SHA256" "libvorbis $LIBVORBIS_VER"
 tar -xzf "$WORK/libvorbis.tar.gz" -C "$SRC"
+if [[ "$IS_DARWIN" -eq 1 ]]; then
+  # Xcode 16 ld removed -force_cpusubtype_ALL which libvorbis 1.3.7 hardcodes on darwin.
+  sed -i.bak 's/-force_cpusubtype_ALL//g' "$SRC/libvorbis-${LIBVORBIS_VER}/configure"
+  rm -f "$SRC/libvorbis-${LIBVORBIS_VER}/configure.bak"
+fi
 mkdir -p "$WORK/b-vorbis" && (cd "$WORK/b-vorbis"
   VB_HOST=""
   [[ "$IS_DARWIN" -eq 1 && "$FF_ARCH" == "x86_64" && "$HOST_ARCH" != "x86_64" ]] && VB_HOST="--host=x86_64-apple-darwin"
@@ -272,9 +277,11 @@ fetch_verified "$OPUS_URL" "$WORK/opus.tar.gz" "$OPUS_SHA256" "libopus $OPUS_VER
 tar -xzf "$WORK/opus.tar.gz" -C "$SRC"
 mkdir -p "$WORK/b-opus" && (cd "$WORK/b-opus"
   OP_HOST=""
+  OP_EXTRA=""
   [[ "$IS_DARWIN" -eq 1 && "$FF_ARCH" == "x86_64" && "$HOST_ARCH" != "x86_64" ]] && OP_HOST="--host=x86_64-apple-darwin"
+  [[ "$IS_WIN" -eq 1 && "$FF_ARCH" == "aarch64" ]] && OP_EXTRA="--disable-rtcd"
   CC="$CC_BIN" CFLAGS="$PLATFORM_CFLAGS" LDFLAGS="$PLATFORM_LDFLAGS" \
-    "$SRC/opus-${OPUS_VER}/configure" --prefix="$PREFIX" --enable-static --disable-shared --with-pic --disable-doc --disable-extra-programs $OP_HOST
+    "$SRC/opus-${OPUS_VER}/configure" --prefix="$PREFIX" --enable-static --disable-shared --with-pic --disable-doc --disable-extra-programs $OP_HOST $OP_EXTRA
   make -j"$JOBS" && make install
 )
 
@@ -434,8 +441,8 @@ REQ_ENCODERS="libx264,libx265,libvpx_vp8,libvpx_vp9,mpeg4,mpeg2video,wmv2,flv,li
 [[ -n "$HW_ENCODERS" ]] && REQ_ENCODERS="$REQ_ENCODERS,$HW_ENCODERS"
 
 REQ_DECODERS="h264,hevc,vp8,vp9,av1,mpeg4,mpeg2video,mpeg1video,wmv1,wmv2,wmv3,vc1,flv,h263,theora,mjpeg,png,webp,gif,bmp,tiff,targa,ppm,ico,mp3,aac,opus,vorbis,flac,alac,wmav1,wmav2,ac3,eac3,mp2,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s32le,pcm_f32le,pcm_u8,rawvideo,wrapped_avframe"
-REQ_MUXERS="mp4,mov,ipod,matroska,webm,avi,asf,flv,mpegts,mpeg1system,ogg,opus,mp3,adts,flac,wav,aiff,ac3,webp,image2,image2pipe,gif,mjpeg,ico,null"
-REQ_DEMUXERS="mov,matroska,avi,asf,flv,mpegts,mpegps,ogg,mp3,aac,flac,wav,aiff,ac3,image_webp_pipe,image_png_pipe,image_bmp_pipe,image_tiff_pipe,image_ppm_pipe,image2,image2pipe,gif,mjpeg,ico"
+REQ_MUXERS="mp4,mov,ipod,matroska,webm,avi,asf,flv,mpegts,mpeg1system,mpeg2vob,ogg,opus,mp3,adts,flac,wav,aiff,ac3,webp,image2,image2pipe,gif,mjpeg,ico,null"
+REQ_DEMUXERS="mov,matroska,avi,asf,flv,mpegts,mpegps,mpegvideo,ogg,mp3,aac,flac,wav,aiff,ac3,image_webp_pipe,image_png_pipe,image_bmp_pipe,image_tiff_pipe,image_ppm_pipe,image2,image2pipe,gif,mjpeg,ico"
 REQ_PARSERS="h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,mpegaudio,aac,opus,vorbis,flac,ac3,mjpeg,png,webp,bmp,gif"
 REQ_FILTERS="scale,fps,format,palettegen,paletteuse,split,color,sine,testsrc,null,anull,aresample,aformat,transpose,crop,pad,hwupload,scale_vaapi,hwdownload,vpp_qsv"
 [[ "$IS_LINUX" -eq 1 ]] || REQ_FILTERS="scale,fps,format,palettegen,paletteuse,split,color,sine,testsrc,null,anull,aresample,aformat,transpose,crop,pad"
