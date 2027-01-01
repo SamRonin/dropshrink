@@ -145,4 +145,45 @@ describe('PreviewDialog — accurate error classification', () => {
     })
     expect(screen.queryByText(/asset protocol/i)).toBeNull()
   })
+
+  it('falls back from Android loopback URL to asset URL on video error and reports per-pane failure', async () => {
+    vi.mocked(api.videoPreview).mockResolvedValueOnce({
+      inputFirst: '/tmp/in-1.jpg',
+      inputMiddle: '/tmp/in-2.jpg',
+      outputFirst: '/tmp/out-1.jpg',
+      outputMiddle: '/tmp/out-2.jpg',
+      durationSecs: 5,
+      width: 1280,
+      height: 720,
+    })
+    useAppStore.setState({
+      jobs: [
+        imageJob({
+          id: 'vid-1',
+          kind: 'video',
+          inputPath: '/cache/imports/clip.mp4',
+          outputPath: '/cache/outputs/ds-clip.mp4',
+          fileName: 'clip.mp4',
+        }),
+      ],
+      previewJobId: 'vid-1',
+    })
+
+    const { container } = render(
+      <I18nProvider>
+        <PreviewDialog />
+      </I18nProvider>,
+    )
+
+    const videos = await waitFor(() => {
+      const els = container.querySelectorAll('video')
+      expect(els.length).toBe(2)
+      return els
+    })
+    fireEvent.error(videos[1])
+    await waitFor(() => {
+      const errMsg = screen.getByText(/could not be loaded or decoded for preview/)
+      expect(errMsg.textContent).toContain('Compressed')
+    })
+  })
 })

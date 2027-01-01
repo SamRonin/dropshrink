@@ -266,6 +266,71 @@ pub(crate) fn lookup_sha256sum(contents: &str, target: &str) -> Option<String> {
     None
 }
 
+/// Extract a concise, updater-friendly Markdown summary from a GitHub release
+/// body. Prefers explicit `<!-- updater-summary:<lang> -->` blocks (then `en`,
+/// then generic `<!-- updater-summary -->`), and otherwise trims legacy long
+/// bilingual notes to a clean, bounded preview.
+pub(crate) fn extract_updater_summary(body: &str, lang: &str) -> String {
+    fn extract_between(text: &str, start_tag: &str, end_tag: &str) -> Option<String> {
+        let start = text.find(start_tag)? + start_tag.len();
+        let rest = &text[start..];
+        let end = rest.find(end_tag)?;
+        let inner = rest[..end].trim();
+        if inner.is_empty() {
+            None
+        } else {
+            Some(inner.to_string())
+        }
+    }
+
+    let normalized_lang = crate::android_sync::normalize_lang(lang);
+    for candidate in [normalized_lang, "en"] {
+        let start_tag = format!("<!-- updater-summary:{candidate} -->");
+        let end_tag = format!("<!-- /updater-summary:{candidate} -->");
+        if let Some(found) = extract_between(body, &start_tag, &end_tag) {
+            return found;
+        }
+    }
+    if let Some(found) = extract_between(
+        body,
+        "<!-- updater-summary -->",
+        "<!-- /updater-summary -->",
+    ) {
+        return found;
+    }
+
+    // Fallback for releases without summary markers: keep the first language
+    // section only (stop before the bilingual divider) and cap length cleanly.
+    let mut out = String::new();
+    let mut out_chars = 0usize;
+    let mut out_bullets = 0usize;
+    let normalized = body.replace("\r\n", "\n");
+    for raw in normalized.lines() {
+        let trimmed = raw.trim();
+        if trimmed.contains("ــــــــــــ") || (trimmed == "---" && !out.is_empty()) {
+            break;
+        }
+        if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
+            continue;
+        }
+        if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+            if out_bullets >= 6 {
+                break;
+            }
+            out_bullets += 1;
+        }
+        if out_chars + trimmed.len() > 900 && !out.is_empty() {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(raw);
+        out_chars += raw.len() + 1;
+    }
+    out.trim().to_string()
+}
+
 /// Verify magic bytes match the downloaded installer/package extension.
 pub(crate) fn verify_magic_bytes(asset_name: &str, header: &[u8]) -> Result<(), String> {
     let lower = asset_name.to_ascii_lowercase();
@@ -279,6 +344,8 @@ pub(crate) fn verify_magic_bytes(asset_name: &str, header: &[u8]) -> Result<(), 
         header.len() >= 4 && header.starts_with(b"\x7fELF")
     } else if lower.ends_with(".deb") {
         header.len() >= 8 && header.starts_with(b"!<arch>\n")
+    } else if lower.ends_with(".rpm") {
+        header.len() >= 4 && header.starts_with(&[0xED, 0xAB, 0xEE, 0xDB])
     } else if lower.ends_with(".dmg") {
         header.len() >= 4
     } else {
@@ -304,13 +371,14 @@ pub(crate) fn select_asset_index(
         |pred: &dyn Fn(&str) -> bool| names.iter().position(|n| pred(&n.to_ascii_lowercase()));
 
     match os {
-        "android" => {
-            if arch == "aarch64" {
-                find(&|n| n.ends_with("_arm64.apk"))
-            } else {
-                None
-            }
-        }
+        "android" => match arch {
+            "aarch64" => find(&|n| n.ends_with("_arm64.apk"))
+                .or_else(|| find(&|n| n.ends_with("_arm64-v8a.apk"))),
+            "arm" => find(&|n| n.ends_with("_armeabi-v7a.apk")),
+            "x86_64" => find(&|n| n.ends_with("_x86_64.apk")),
+            "x86" => find(&|n| n.ends_with("_x86.apk")),
+            _ => None,
+        },
         "windows" => {
             if arch == "aarch64" {
                 find(&|n| n.ends_with("_arm64-setup.exe"))
@@ -332,15 +400,28 @@ pub(crate) fn select_asset_index(
             }
         }
         "linux" => {
-            if arch != "x86_64" {
-                return None;
-            }
-            if is_appimage {
-                find(&|n| n.ends_with("_amd64.appimage"))
-                    .or_else(|| find(&|n| n.ends_with("_amd64.deb")))
+            if arch == "x86_64" {
+                if is_appimage {
+                    find(&|n| n.ends_with("_amd64.appimage"))
+                        .or_else(|| find(&|n| n.ends_with("_amd64.deb")))
+                        .or_else(|| find(&|n| n.ends_with(".x86_64.rpm")))
+                } else {
+                    find(&|n| n.ends_with("_amd64.deb"))
+                        .or_else(|| find(&|n| n.ends_with("_amd64.appimage")))
+                        .or_else(|| find(&|n| n.ends_with(".x86_64.rpm")))
+                }
+            } else if arch == "aarch64" {
+                if is_appimage {
+                    find(&|n| n.ends_with("_aarch64.appimage"))
+                        .or_else(|| find(&|n| n.ends_with("_arm64.deb")))
+                        .or_else(|| find(&|n| n.ends_with(".aarch64.rpm")))
+                } else {
+                    find(&|n| n.ends_with("_arm64.deb"))
+                        .or_else(|| find(&|n| n.ends_with("_aarch64.appimage")))
+                        .or_else(|| find(&|n| n.ends_with(".aarch64.rpm")))
+                }
             } else {
-                find(&|n| n.ends_with("_amd64.deb"))
-                    .or_else(|| find(&|n| n.ends_with("_amd64.appimage")))
+                None
             }
         }
         _ => None,
@@ -439,6 +520,7 @@ fn fetch_checksums_txt(
 
 pub async fn check_for_update(state: &AppState) -> Result<Option<UpdateInfo>, String> {
     let current = current_version();
+    let ui_lang = state.ui_lang.lock().unwrap().clone();
     let (info, verified) = tauri::async_runtime::spawn_blocking(
         move || -> Result<(Option<UpdateInfo>, Option<VerifiedUpdate>), String> {
             let agent = http_agent();
@@ -522,11 +604,13 @@ pub async fn check_for_update(state: &AppState) -> Result<Option<UpdateInfo>, St
                     (None, None, None, None, None)
                 };
 
+            let release_notes =
+                extract_updater_summary(release.body.as_deref().unwrap_or_default(), &ui_lang);
             Ok((
                 Some(UpdateInfo {
                     version: latest_clean,
                     current_version: current,
-                    release_notes: release.body.unwrap_or_default(),
+                    release_notes,
                     release_url: release.html_url,
                     asset_name,
                     asset_url,
@@ -988,6 +1072,11 @@ mod tests {
             "DropShrink_0.8.0_amd64.AppImage",
             "DropShrink_0.8.0_amd64.deb",
             "DropShrink_0.8.0_arm64.apk",
+            "DropShrink_0.8.0_armeabi-v7a.apk",
+            "DropShrink_0.8.0_x86_64.apk",
+            "DropShrink_0.8.0_x86.apk",
+            "DropShrink_0.8.0_aarch64.AppImage",
+            "DropShrink_0.8.0_arm64.deb",
         ];
         assert_eq!(
             select_asset_index(&assets, "macos", "aarch64", false),
@@ -1018,8 +1107,61 @@ mod tests {
             Some(6)
         );
         assert_eq!(
-            select_asset_index(&assets, "android", "x86_64", false),
-            None
+            select_asset_index(&assets, "android", "arm", false),
+            Some(7)
         );
+        assert_eq!(
+            select_asset_index(&assets, "android", "x86_64", false),
+            Some(8)
+        );
+        assert_eq!(
+            select_asset_index(&assets, "android", "x86", false),
+            Some(9)
+        );
+        assert_eq!(
+            select_asset_index(&assets, "linux", "aarch64", true),
+            Some(10)
+        );
+        assert_eq!(
+            select_asset_index(&assets, "linux", "aarch64", false),
+            Some(11)
+        );
+    }
+
+    #[test]
+    fn extract_updater_summary_prefers_lang_marker_and_trims_fallback() {
+        let body = "\
+<!-- updater-summary:fa -->
+- **سریع‌تر** و سبک‌تر
+<!-- /updater-summary:fa -->
+<!-- updater-summary:en -->
+- **Faster** and smaller
+<!-- /updater-summary:en -->
+Full long release notes here...";
+        assert_eq!(extract_updater_summary(body, "fa"), "- **سریع‌تر** و سبک‌تر");
+        assert_eq!(
+            extract_updater_summary(body, "en"),
+            "- **Faster** and smaller"
+        );
+        assert_eq!(
+            extract_updater_summary(body, "de"),
+            "- **Faster** and smaller"
+        );
+
+        let unmarked = "Intro\n- One\n- Two\n- Three\n- Four\n- Five\n- Six\n- Seven\n---\nSecond";
+        let trimmed = extract_updater_summary(unmarked, "en");
+        assert!(trimmed.contains("- Six"));
+        assert!(!trimmed.contains("- Seven"));
+        assert!(!trimmed.contains("Second"));
+    }
+
+    #[test]
+    fn verify_magic_bytes_accepts_rpm_header() {
+        assert!(verify_magic_bytes(
+            "DropShrink-0.9.0-1.x86_64.rpm",
+            &[0xED, 0xAB, 0xEE, 0xDB, 0, 0]
+        )
+        .is_ok());
+        assert!(verify_magic_bytes("DropShrink-0.9.0-1.x86_64.rpm", b"nope").is_err());
     }
 }

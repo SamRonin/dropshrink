@@ -201,14 +201,35 @@ function CompareView({
 interface DualVideoPlayerProps {
   originalUrl: string
   compressedUrl: string
+  originalFallbackUrl?: string
+  compressedFallbackUrl?: string
   originalLabel: string
   compressedLabel: string
+}
+
+function describeMediaError(video: HTMLVideoElement | null): string | null {
+  const err = video?.error
+  if (!err) return null
+  switch (err.code) {
+    case 1:
+      return 'MEDIA_ERR_ABORTED'
+    case 2:
+      return 'MEDIA_ERR_NETWORK'
+    case 3:
+      return 'MEDIA_ERR_DECODE'
+    case 4:
+      return 'MEDIA_ERR_SRC_NOT_SUPPORTED'
+    default:
+      return `MEDIA_ERR_${err.code}`
+  }
 }
 
 /** Two <video> elements kept in lockstep by a shared transport. */
 function DualVideoPlayer({
   originalUrl,
   compressedUrl,
+  originalFallbackUrl,
+  compressedFallbackUrl,
   originalLabel,
   compressedLabel,
 }: DualVideoPlayerProps) {
@@ -218,24 +239,62 @@ function DualVideoPlayer({
   const [playing, setPlaying] = useState(false)
   const [time, setTime] = useState(0)
   const [duration, setDuration] = useState(0)
-  const [videoError, setVideoError] = useState(false)
+  const [useOrigFallback, setUseOrigFallback] = useState(false)
+  const [useCompFallback, setUseCompFallback] = useState(false)
+  const [origErr, setOrigErr] = useState<string | null>(null)
+  const [compErr, setCompErr] = useState<string | null>(null)
+
+  const activeOrigUrl =
+    useOrigFallback && originalFallbackUrl ? originalFallbackUrl : originalUrl
+  const activeCompUrl =
+    useCompFallback && compressedFallbackUrl ? compressedFallbackUrl : compressedUrl
+
+  useEffect(() => {
+    setUseOrigFallback(false)
+    setUseCompFallback(false)
+    setOrigErr(null)
+    setCompErr(null)
+    setPlaying(false)
+    setTime(0)
+    setDuration(0)
+  }, [originalUrl, compressedUrl])
+
+  const handlePaneError = (pane: 'original' | 'compressed', video: HTMLVideoElement | null) => {
+    if (pane === 'original') {
+      if (!useOrigFallback && originalFallbackUrl && originalFallbackUrl !== originalUrl) {
+        setUseOrigFallback(true)
+        return
+      }
+      setOrigErr(describeMediaError(video) ?? 'MEDIA_ERR')
+    } else {
+      if (!useCompFallback && compressedFallbackUrl && compressedFallbackUrl !== compressedUrl) {
+        setUseCompFallback(true)
+        return
+      }
+      setCompErr(describeMediaError(video) ?? 'MEDIA_ERR')
+    }
+  }
 
   const toggle = () => {
     const a = originalRef.current
     const b = compressedRef.current
-    if (!a || !b) return
+    if (!a && !b) return
     if (playing) {
-      a.pause()
-      b.pause()
+      a?.pause()
+      b?.pause()
       setPlaying(false)
     } else {
-      setVideoError(false)
-      b.currentTime = a.currentTime
-      void Promise.allSettled([a.play(), b.play()]).then((results) => {
+      if (a && b) b.currentTime = a.currentTime
+      const plays: Promise<void>[] = []
+      if (a && !origErr) plays.push(a.play())
+      if (b && !compErr) plays.push(b.play())
+      if (plays.length === 0) return
+      void Promise.allSettled(plays).then((results) => {
         if (results.some((r) => r.status === 'fulfilled')) {
           setPlaying(true)
         } else {
-          setVideoError(true)
+          if (a && !origErr) setOrigErr(describeMediaError(a) ?? 'MEDIA_ERR')
+          if (b && !compErr) setCompErr(describeMediaError(b) ?? 'MEDIA_ERR')
           setPlaying(false)
         }
       })
@@ -256,15 +315,17 @@ function DualVideoPlayer({
     const interval = window.setInterval(() => {
       const a = originalRef.current
       const b = compressedRef.current
-      if (!a || !b) return
-      if (Math.abs(a.currentTime - b.currentTime) > 0.25) {
+      const lead = !origErr && a ? a : b
+      if (a && b && !origErr && !compErr && Math.abs(a.currentTime - b.currentTime) > 0.25) {
         b.currentTime = a.currentTime
       }
-      setTime(a.currentTime)
-      if (a.duration && Number.isFinite(a.duration)) setDuration(a.duration)
+      if (lead) {
+        setTime(lead.currentTime)
+        if (lead.duration && Number.isFinite(lead.duration)) setDuration(lead.duration)
+      }
     }, 250)
     return () => window.clearInterval(interval)
-  }, [playing])
+  }, [playing, origErr, compErr])
 
   // Explicitly release hardware media decoders on unmount.
   useEffect(() => {
@@ -290,38 +351,53 @@ function DualVideoPlayer({
         <div className="relative overflow-hidden rounded-xl bg-ink-900">
           <PaneLabel text={originalLabel} tone="original" />
           <video
+            key={activeOrigUrl}
             ref={originalRef}
-            src={originalUrl}
+            src={activeOrigUrl}
             muted
             playsInline
-            preload="auto"
+            preload="metadata"
             className="max-h-[34vh] w-full bg-black object-contain"
             onLoadedMetadata={(e) => {
+              setOrigErr(null)
               const d = e.currentTarget.duration
-              if (Number.isFinite(d)) setDuration(d)
+              if (Number.isFinite(d)) setDuration((prev) => prev || d)
             }}
-            onError={() => setVideoError(true)}
+            onError={(e) => handlePaneError('original', e.currentTarget)}
             onPlay={() => setPlaying(true)}
-            onPause={() => setPlaying(false)}
+            onPause={() => {
+              if (!compressedRef.current || compressedRef.current.paused) setPlaying(false)
+            }}
           />
         </div>
         <div className="relative overflow-hidden rounded-xl bg-ink-900">
           <PaneLabel text={compressedLabel} tone="compressed" />
           <video
+            key={activeCompUrl}
             ref={compressedRef}
-            src={compressedUrl}
+            src={activeCompUrl}
             muted
             playsInline
-            preload="auto"
+            preload="metadata"
             className="max-h-[34vh] w-full bg-black object-contain"
-            onError={() => setVideoError(true)}
+            onLoadedMetadata={(e) => {
+              setCompErr(null)
+              const d = e.currentTarget.duration
+              if (Number.isFinite(d)) setDuration((prev) => prev || d)
+            }}
+            onError={(e) => handlePaneError('compressed', e.currentTarget)}
           />
         </div>
       </div>
 
-      {videoError && (
-        <p className="mt-2 text-center text-xs text-rose-300">
+      {(origErr || compErr) && (
+        <p className="mt-2 text-center text-xs text-rose-300" dir="auto">
           {t('error.preview_decode')}
+          {origErr && compErr
+            ? ` (${origErr})`
+            : origErr
+              ? ` — ${originalLabel} (${origErr})`
+              : ` — ${compressedLabel} (${compErr})`}
         </p>
       )}
 
@@ -616,17 +692,27 @@ export function PreviewDialog() {
     panelRef,
   })
 
-  // Memoize Android loopback preview URLs so they are registered once per open
-  // instead of on every 250ms playback progress re-render.
+  // Memoize Android loopback preview URLs and keep Tauri asset:// fallback URLs
+  // ready so playback falls back seamlessly if loopback transport fails.
+  const mediaOriginalFallbackUrl = useMemo(() => {
+    if (!inputPath || !open || (!isVideo && !isAudio)) return ''
+    return convertFileSrc(inputPath)
+  }, [inputPath, open, isVideo, isAudio])
+
+  const mediaCompressedFallbackUrl = useMemo(() => {
+    if (!outputPath || !open || (!isVideo && !isAudio)) return ''
+    return convertFileSrc(outputPath)
+  }, [outputPath, open, isVideo, isAudio])
+
   const mediaOriginalUrl = useMemo(() => {
     if (!inputPath || !open || (!isVideo && !isAudio)) return ''
-    return getAndroidBridge()?.registerPreviewVideo?.(inputPath) || convertFileSrc(inputPath)
-  }, [inputPath, open, isVideo, isAudio])
+    return getAndroidBridge()?.registerPreviewVideo?.(inputPath) || mediaOriginalFallbackUrl
+  }, [inputPath, open, isVideo, isAudio, mediaOriginalFallbackUrl])
 
   const mediaCompressedUrl = useMemo(() => {
     if (!outputPath || !open || (!isVideo && !isAudio)) return ''
-    return getAndroidBridge()?.registerPreviewVideo?.(outputPath) || convertFileSrc(outputPath)
-  }, [outputPath, open, isVideo, isAudio])
+    return getAndroidBridge()?.registerPreviewVideo?.(outputPath) || mediaCompressedFallbackUrl
+  }, [outputPath, open, isVideo, isAudio, mediaCompressedFallbackUrl])
 
   // Revoke loopback preview tokens and cancel any in-flight FFmpeg preview when closing.
   useEffect(() => {
@@ -820,6 +906,8 @@ export function PreviewDialog() {
             <DualVideoPlayer
               originalUrl={mediaOriginalUrl}
               compressedUrl={mediaCompressedUrl}
+              originalFallbackUrl={mediaOriginalFallbackUrl}
+              compressedFallbackUrl={mediaCompressedFallbackUrl}
               originalLabel={t('preview.original')}
               compressedLabel={t('preview.compressed')}
             />

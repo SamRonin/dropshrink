@@ -4,6 +4,7 @@ import { AnimatePresence, motion } from 'framer-motion'
 import { Download, ExternalLink, Sparkles, X } from 'lucide-react'
 
 import { useDialog } from '../hooks/useDialog'
+import { MarkdownView } from './MarkdownView'
 import {
   api,
   getAndroidBridge,
@@ -150,13 +151,8 @@ export function UpdateDialog() {
 
             {updateInfo.releaseNotes && (
               <div className="mt-4 min-h-0 flex-1 overflow-y-auto rounded-xl border border-overlay/[0.06] bg-ink-900 p-3.5">
-                <p className="mb-1.5 text-[11px] font-medium text-zinc-400">{t('update.notes')}</p>
-                <div
-                  className="whitespace-pre-wrap break-words text-xs leading-relaxed text-zinc-300"
-                  dir="auto"
-                >
-                  {updateInfo.releaseNotes}
-                </div>
+                <p className="mb-2 text-[11px] font-medium text-zinc-400">{t('update.notes')}</p>
+                <MarkdownView source={updateInfo.releaseNotes} />
               </div>
             )}
 

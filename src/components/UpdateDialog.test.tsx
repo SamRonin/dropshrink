@@ -106,4 +106,22 @@ describe('UpdateDialog — Escape & Back button behavior', () => {
       expect(screen.getByRole('button', { name: /Later/i }).hasAttribute('disabled')).toBe(false)
     })
   })
+
+  it('renders Markdown release notes summary instead of raw syntax', () => {
+    useAppStore.setState({
+      updateInfo: {
+        ...sampleUpdate,
+        releaseNotes: '## Summary\n- **Smaller** installers with `ffmpeg`',
+      },
+      updateModalOpen: true,
+    })
+    render(
+      <I18nProvider>
+        <UpdateDialog />
+      </I18nProvider>,
+    )
+    expect(screen.getByText('Summary')).toBeTruthy()
+    expect(screen.getByText('Smaller').tagName).toBe('STRONG')
+    expect(screen.getByText('ffmpeg').tagName).toBe('CODE')
+  })
 })

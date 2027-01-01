@@ -1,50 +1,49 @@
 import { describe, expect, it } from 'vitest'
 
 import ar from './ar.json'
+import de from './de.json'
 import en from './en.json'
+import es from './es.json'
 import fa from './fa.json'
-import { isRtlLang, translate } from './index'
+import fr from './fr.json'
+import ru from './ru.json'
+import tr from './tr.json'
+import zh from './zh.json'
+import { isRtlLang, SUPPORTED_LANGS, translate, type Lang } from './index'
 
-const faDict = fa as Record<string, string>
-const enDict = en as Record<string, string>
-const arDict = ar as Record<string, string>
+const DICTS: Record<Lang, Record<string, string>> = {
+  fa: fa as Record<string, string>,
+  en: en as Record<string, string>,
+  ar: ar as Record<string, string>,
+  es: es as Record<string, string>,
+  fr: fr as Record<string, string>,
+  de: de as Record<string, string>,
+  tr: tr as Record<string, string>,
+  ru: ru as Record<string, string>,
+  zh: zh as Record<string, string>,
+}
+const faDict = DICTS.fa
+const enDict = DICTS.en
+const arDict = DICTS.ar
 
 describe('translation key parity', () => {
-  it('has exactly the same keys in fa, en, and ar', () => {
-    const faKeys = Object.keys(faDict).sort()
+  it('has exactly the same keys in all supported languages', () => {
     const enKeys = Object.keys(enDict).sort()
-    const arKeys = Object.keys(arDict).sort()
-    const onlyFa = faKeys.filter((k) => !enKeys.includes(k))
-    const onlyEn = enKeys.filter((k) => !faKeys.includes(k))
-    const missingAr = enKeys.filter((k) => !arKeys.includes(k))
-    const extraAr = arKeys.filter((k) => !enKeys.includes(k))
-    expect(
-      onlyFa,
-      `keys missing from en.json: ${onlyFa.join(', ')}`,
-    ).toEqual([])
-    expect(
-      onlyEn,
-      `keys missing from fa.json: ${onlyEn.join(', ')}`,
-    ).toEqual([])
-    expect(
-      missingAr,
-      `keys missing from ar.json: ${missingAr.join(', ')}`,
-    ).toEqual([])
-    expect(
-      extraAr,
-      `extra keys in ar.json: ${extraAr.join(', ')}`,
-    ).toEqual([])
+    for (const lang of SUPPORTED_LANGS) {
+      if (lang === 'en') continue
+      const keys = Object.keys(DICTS[lang]).sort()
+      const missing = enKeys.filter((k) => !keys.includes(k))
+      const extra = keys.filter((k) => !enKeys.includes(k))
+      expect(missing, `keys missing from ${lang}.json: ${missing.join(', ')}`).toEqual([])
+      expect(extra, `extra keys in ${lang}.json: ${extra.join(', ')}`).toEqual([])
+    }
   })
 
   it('maps every key to a non-empty string in all languages', () => {
-    for (const [name, dict] of [
-      ['fa', faDict],
-      ['en', enDict],
-      ['ar', arDict],
-    ] as const) {
-      for (const [key, value] of Object.entries(dict)) {
-        expect(typeof value, `${name}:${key}`).toBe('string')
-        expect(value.trim().length, `${name}:${key}`).toBeGreaterThan(0)
+    for (const lang of SUPPORTED_LANGS) {
+      for (const [key, value] of Object.entries(DICTS[lang])) {
+        expect(typeof value, `${lang}:${key}`).toBe('string')
+        expect(value.trim().length, `${lang}:${key}`).toBeGreaterThan(0)
       }
     }
   })
@@ -53,8 +52,10 @@ describe('translation key parity', () => {
     const placeholders = (value: string) => [...value.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort()
     for (const key of Object.keys(enDict)) {
       const enSet = placeholders(enDict[key])
-      expect(placeholders(faDict[key]), `fa:${key}`).toEqual(enSet)
-      expect(placeholders(arDict[key]), `ar:${key}`).toEqual(enSet)
+      for (const lang of SUPPORTED_LANGS) {
+        if (lang === 'en') continue
+        expect(placeholders(DICTS[lang][key]), `${lang}:${key}`).toEqual(enSet)
+      }
     }
   })
 
@@ -80,16 +81,20 @@ describe('translation key parity', () => {
       'error.encode_failed',
     ]
     for (const key of required) {
-      expect(faDict[key], `fa.json missing ${key}`).toBeDefined()
-      expect(enDict[key], `en.json missing ${key}`).toBeDefined()
-      expect(arDict[key], `ar.json missing ${key}`).toBeDefined()
+      for (const lang of SUPPORTED_LANGS) {
+        expect(DICTS[lang][key], `${lang}.json missing ${key}`).toBeDefined()
+      }
     }
   })
 
-  it('classifies fa and ar as RTL and en as LTR', () => {
+  it('classifies fa and ar as RTL and all others as LTR', () => {
     expect(isRtlLang('fa')).toBe(true)
     expect(isRtlLang('ar')).toBe(true)
-    expect(isRtlLang('en')).toBe(false)
+    for (const lang of SUPPORTED_LANGS) {
+      if (lang !== 'fa' && lang !== 'ar') {
+        expect(isRtlLang(lang), lang).toBe(false)
+      }
+    }
   })
 })
 

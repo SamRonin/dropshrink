@@ -1,8 +1,7 @@
 name: CI
 
-# Quality gates for every pull request and every push to main.
-# This workflow never publishes anything — releases only happen in
-# release.yml, and only from a valid version tag.
+# Quality gates for every pull request and every push to main across all
+# supported OS families and architectures (never publishes releases).
 on:
   pull_request:
     branches: [main]
@@ -10,9 +9,6 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# Least privilege: CI only reads the repository (tests, builds, lint). It
-# never publishes anything, so nothing beyond `contents: read` is granted —
-# neither here nor per job.
 permissions:
   contents: read
 
@@ -25,60 +21,36 @@ jobs:
     name: Frontend — type check, tests, build
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: bash scripts/test-fetch-binaries.sh
+      - run: npm run build
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Frontend tests (vitest)
-        run: npm test
-
-      # Offline logic tests for scripts/fetch-binaries.sh (manifest
-      # revalidation, tamper → refetch, abort-on-failure) with a stubbed
-      # downloader — no network access needed.
-      - name: Fetch-script logic tests (bash)
-        run: bash scripts/test-fetch-binaries.sh
-
-      - name: Build frontend (tsc + vite)
-        run: npm run build
-
-  rust:
-    name: Rust & packaged smoke test (Linux)
-    runs-on: ubuntu-latest
+  rust-linux-x64:
+    name: Linux x64 — Rust, parity & packaged smoke test
+    runs-on: ubuntu-22.04
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-
-      - name: Cache Rust build
-        uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-
-      # Needed to compile the crate (Tauri links GTK/WebKit on Linux) and to
-      # run the real packaged desktop smoke test under headless Xvfb.
+          key: linux-x64-ci
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb ffmpeg
-
       - name: Stage sidecar binaries for build & smoke test
         working-directory: src-tauri
         run: |
@@ -86,25 +58,15 @@ jobs:
           cp "$(command -v ffmpeg)" binaries/ffmpeg-x86_64-unknown-linux-gnu
           cp "$(command -v ffprobe)" binaries/ffprobe-x86_64-unknown-linux-gnu
           chmod +x binaries/ffmpeg-x86_64-unknown-linux-gnu binaries/ffprobe-x86_64-unknown-linux-gnu
-
-      - name: rustfmt
-        working-directory: src-tauri
+      - working-directory: src-tauri
         run: cargo fmt --all -- --check
-
-      - name: clippy
-        working-directory: src-tauri
+      - working-directory: src-tauri
         run: cargo clippy --all-targets -- -D warnings
-
-      - name: tests
-        working-directory: src-tauri
+      - working-directory: src-tauri
         run: cargo test
-
-      - name: Install frontend dependencies
-        run: npm ci
-
+      - run: npm ci
       - name: Build real packaged desktop binary (embedded UI)
         run: npx tauri build --debug --no-bundle
-
       - name: End-to-end packaged app smoke test (Xvfb + WebView + FFmpeg)
         run: |
           cp src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu src-tauri/target/debug/ffmpeg-x86_64-unknown-linux-gnu
@@ -114,44 +76,55 @@ jobs:
             src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu \
             src-tauri/binaries/ffprobe-x86_64-unknown-linux-gnu
 
-  windows:
-    name: Windows — PowerShell manifest & Rust tests
-    runs-on: windows-latest
+  rust-linux-arm64:
+    name: Linux ARM64 — Rust clippy & tests
+    runs-on: ubuntu-22.04-arm
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Fetch-script logic tests (PowerShell)
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/test-fetch-binaries.ps1
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-
-      - name: Cache Rust build
-        uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          key: windows-ci
+          key: linux-arm64-ci
+      - name: Install Linux ARM64 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev ffmpeg
+      - name: Stage sidecar placeholders
+        working-directory: src-tauri
+        run: |
+          mkdir -p binaries
+          cp "$(command -v ffmpeg)" binaries/ffmpeg-aarch64-unknown-linux-gnu
+          cp "$(command -v ffprobe)" binaries/ffprobe-aarch64-unknown-linux-gnu
+          chmod +x binaries/ffmpeg-aarch64-unknown-linux-gnu binaries/ffprobe-aarch64-unknown-linux-gnu
+      - working-directory: src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+      - working-directory: src-tauri
+        run: cargo test
 
+  windows-x64:
+    name: Windows x64 — PowerShell manifest & Rust tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/test-fetch-binaries.ps1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: windows-x64-ci
       - name: Create sidecar placeholders
         working-directory: src-tauri
         run: |
           New-Item -ItemType Directory -Force -Path binaries | Out-Null
           Set-Content -Path binaries\ffmpeg-x86_64-pc-windows-msvc.exe -Value ""
           Set-Content -Path binaries\ffprobe-x86_64-pc-windows-msvc.exe -Value ""
-
-      - name: clippy (Windows target)
-        working-directory: src-tauri
+      - working-directory: src-tauri
         run: cargo clippy --all-targets -- -D warnings
-
-      # Cargo does not embed Tauri's Common-Controls v6 manifest into `--lib`
-      # unit-test binaries (`rustc-link-arg-bins` only applies to `--bins`),
-      # which otherwise causes Windows to load comctl32 v5 and abort with
-      # 0xc0000139 (`TaskDialogIndirect` missing). Using `cargo rustc` passes
-      # the manifest link args ONLY to `dropshrink_lib` (preserving the cached
-      # dependency build) before executing the compiled test binary.
       - name: Rust unit & Windows backup-replace tests
         working-directory: src-tauri
         run: |
@@ -174,71 +147,126 @@ jobs:
           & $TestExe.FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-  android:
-    name: Android — full APK build & verification (arm64-v8a)
-    runs-on: ubuntu-22.04
+  windows-arm64:
+    name: Windows ARM64 — Rust compile check
+    runs-on: windows-11-arm
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: windows-arm64-ci
+      - name: Create sidecar placeholders
+        working-directory: src-tauri
+        run: |
+          New-Item -ItemType Directory -Force -Path binaries | Out-Null
+          Set-Content -Path binaries\ffmpeg-aarch64-pc-windows-msvc.exe -Value ""
+          Set-Content -Path binaries\ffprobe-aarch64-pc-windows-msvc.exe -Value ""
+      - working-directory: src-tauri
+        run: cargo check --all-targets --target aarch64-pc-windows-msvc
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+  macos:
+    name: macOS (arm64 + x86_64) — Rust check
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: macos-15-ci
+      - name: Create sidecar placeholders
+        working-directory: src-tauri
+        run: |
+          mkdir -p binaries
+          touch binaries/ffmpeg-aarch64-apple-darwin binaries/ffprobe-aarch64-apple-darwin
+          touch binaries/ffmpeg-x86_64-apple-darwin binaries/ffprobe-x86_64-apple-darwin
+          chmod +x binaries/*
+      - working-directory: src-tauri
+        run: cargo check --all-targets --target aarch64-apple-darwin
+      - working-directory: src-tauri
+        run: cargo check --all-targets --target x86_64-apple-darwin
+
+  android:
+    name: Android (${{ matrix.abi }}) — APK build & verify
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            rust_target: aarch64-linux-android
+            tauri_target: aarch64
+            ndk_cc: aarch64-linux-android24-clang
+            apk_suffix: arm64
+          - abi: armeabi-v7a
+            rust_target: armv7-linux-androideabi
+            tauri_target: armv7
+            ndk_cc: armv7a-linux-androideabi24-clang
+            apk_suffix: armeabi-v7a
+          - abi: x86_64
+            rust_target: x86_64-linux-android
+            tauri_target: x86_64
+            ndk_cc: x86_64-linux-android24-clang
+            apk_suffix: x86_64
+          - abi: x86
+            rust_target: i686-linux-android
+            tauri_target: i686
+            ndk_cc: i686-linux-android24-clang
+            apk_suffix: x86
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
-
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
-
-      - name: Install Android NDK
+      - name: Install Android NDK & nasm
         run: |
+          sudo apt-get update && sudo apt-get install -y nasm
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
           echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
-          echo "CC_aarch64_linux_android=$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
-          echo "AR_aarch64_linux_android=$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" >> "$GITHUB_ENV"
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+          CC_ENV="CC_$(echo '${{ matrix.rust_target }}' | tr '-' '_')"
+          AR_ENV="AR_$(echo '${{ matrix.rust_target }}' | tr '-' '_')"
+          echo "${CC_ENV}=$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/${{ matrix.ndk_cc }}" >> "$GITHUB_ENV"
+          echo "${AR_ENV}=$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
-
-      - name: Cache Rust Android build
-        uses: swatinem/rust-cache@v2
+          targets: ${{ matrix.rust_target }}
+      - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          key: aarch64-linux-android
-
-      - name: Install dependencies
-        run: npm ci
-
+          key: android-${{ matrix.abi }}
+      - run: npm ci
       - name: Initialize & patch Android project
         run: |
           mkdir -p src-tauri/binaries
-          touch src-tauri/binaries/ffmpeg-aarch64-linux-android src-tauri/binaries/ffprobe-aarch64-linux-android
+          touch src-tauri/binaries/ffmpeg-${{ matrix.rust_target }} src-tauri/binaries/ffprobe-${{ matrix.rust_target }}
           npx tauri android init --ci
           bash scripts/patch-android-project.sh
-
-      - name: Cache Android FFmpeg sidecars
+      - name: Cache Android FFmpeg sidecars (${{ matrix.abi }})
         uses: actions/cache@v4
         with:
-          path: src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
-          key: android-ffmpeg-arm64-v8a-${{ hashFiles('scripts/build-android-ffmpeg.sh') }}
-
-      - name: Build Android FFmpeg & FFprobe sidecars
-        run: bash scripts/build-android-ffmpeg.sh arm64-v8a
-
-      - name: Build Android APK
-        run: npx tauri android build --apk --target aarch64
-
-      - name: Sign & verify Android APK
+          path: src-tauri/gen/android/app/src/main/jniLibs/${{ matrix.abi }}
+          key: android-ffmpeg-v91-${{ matrix.abi }}-${{ hashFiles('scripts/build-android-ffmpeg.sh') }}
+      - name: Build Android FFmpeg & FFprobe sidecars (${{ matrix.abi }})
+        run: bash scripts/build-android-ffmpeg.sh ${{ matrix.abi }}
+      - name: Build Android APK (${{ matrix.abi }})
+        run: npx tauri android build --apk --target ${{ matrix.tauri_target }}
+      - name: Sign & verify Android APK (${{ matrix.abi }})
         run: |
           set -euo pipefail
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | sort | head -n1)
           test -f "$APK"
-          bash scripts/sign-and-verify-apk.sh "$APK" "DropShrink_${VERSION}_arm64.apk"
+          bash scripts/sign-and-verify-apk.sh "$APK" "DropShrink_${VERSION}_${{ matrix.apk_suffix }}.apk" "${{ matrix.abi }}"

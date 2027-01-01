@@ -6,7 +6,7 @@
 #   src-tauri/gen/android/app/src/main/jniLibs/<abi>/libffmpeg.so
 #   src-tauri/gen/android/app/src/main/jniLibs/<abi>/libffprobe.so
 #
-# Usage: bash scripts/build-android-ffmpeg.sh [arm64-v8a|x86_64]
+# Usage: bash scripts/build-android-ffmpeg.sh [arm64-v8a|armeabi-v7a|x86_64|x86]
 set -euo pipefail
 
 ABI="${1:-arm64-v8a}"
@@ -37,6 +37,15 @@ case "$ABI" in
     ARCH="aarch64"
     CPU="armv8-a"
     ELF_MACHINE="AArch64"
+    FF_EXTRA_ARCH=""
+    ;;
+  armeabi-v7a)
+    TARGET="armv7a-linux-androideabi"
+    GNU_HOST="arm-linux-gnueabihf"
+    ARCH="arm"
+    CPU="armv7-a"
+    ELF_MACHINE="ARM"
+    FF_EXTRA_ARCH="--enable-neon --disable-asm"
     ;;
   x86_64)
     TARGET="x86_64-linux-android"
@@ -44,6 +53,15 @@ case "$ABI" in
     ARCH="x86_64"
     CPU="x86-64"
     ELF_MACHINE="Advanced Micro Devices X86-64"
+    FF_EXTRA_ARCH=""
+    ;;
+  x86)
+    TARGET="i686-linux-android"
+    GNU_HOST="i686-linux-gnu"
+    ARCH="x86"
+    CPU="i686"
+    ELF_MACHINE="Intel 80386"
+    FF_EXTRA_ARCH="--disable-asm"
     ;;
   *)
     echo "Unsupported ABI: $ABI" >&2
@@ -193,7 +211,8 @@ cd "$WORK/ffmpeg-${FFMPEG_VER}"
   --enable-muxer=mp4,mov,ipod,matroska,webm,avi,asf,flv,mpegts,mpeg,ogg,opus,mp3,adts,flac,wav,aiff,ac3,webp,image2,gif,mjpeg,ico,null \
   --disable-protocols \
   --enable-protocol=file,pipe \
-  --extra-cflags="-I$PREFIX/include -O3 -fPIE -ffunction-sections -fdata-sections" \
+  $FF_EXTRA_ARCH \
+  --extra-cflags="-I$PREFIX/include -O2 -fPIE -ffunction-sections -fdata-sections" \
   --extra-ldflags="-L$PREFIX/lib -Wl,-z,max-page-size=16384 -Wl,--gc-sections -lmediandk -landroid" \
   --extra-ldexeflags="-pie" \
   || {

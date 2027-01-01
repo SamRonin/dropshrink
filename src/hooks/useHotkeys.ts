@@ -2,7 +2,7 @@ import { useEffect } from 'react'
 
 import { hasOpenDialog } from './useDialog'
 import { useAppStore } from '../store/useAppStore'
-import { useI18n } from '../i18n'
+import { SUPPORTED_LANGS, useI18n } from '../i18n'
 
 /** Window event name DropZone listens for to open the native file picker. */
 export const PICK_FILES_EVENT = 'dropshrink:pick-files'
@@ -29,7 +29,8 @@ export function useHotkeys(): void {
         useAppStore.getState().setSettingsOpen(true)
       } else if (key === 'l') {
         event.preventDefault()
-        setLang(lang === 'fa' ? 'en' : lang === 'en' ? 'ar' : 'fa')
+        const idx = SUPPORTED_LANGS.indexOf(lang)
+        setLang(SUPPORTED_LANGS[(idx + 1) % SUPPORTED_LANGS.length])
       }
     }
 

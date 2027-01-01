@@ -45,6 +45,12 @@ const LANGUAGE_OPTIONS: Array<{ id: Lang; label: string }> = [
   { id: 'fa', label: 'فارسی' },
   { id: 'en', label: 'English' },
   { id: 'ar', label: 'العربية' },
+  { id: 'es', label: 'Español' },
+  { id: 'fr', label: 'Français' },
+  { id: 'de', label: 'Deutsch' },
+  { id: 'tr', label: 'Türkçe' },
+  { id: 'ru', label: 'Русский' },
+  { id: 'zh', label: '简体中文' },
 ]
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -606,7 +612,7 @@ export function SettingsDialog() {
                     {t('settings.version')}
                   </p>
                   <p dir="ltr" className="mt-0.5 font-mono text-xs text-zinc-400">
-                    v{appVersion ?? '0.8.0'}
+                    v{appVersion ?? '0.9.0'}
                   </p>
                 </div>
                 <button

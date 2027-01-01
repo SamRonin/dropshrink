@@ -679,6 +679,12 @@ class CompressionService : Service() {
       when (lastLang) {
         "fa" -> "پیشرفت پردازش"
         "ar" -> "تقدم المعالجة"
+        "es" -> "Progreso de procesamiento"
+        "fr" -> "Progression du traitement"
+        "de" -> "Verarbeitungsfortschritt"
+        "tr" -> "İşleme ilerlemesi"
+        "ru" -> "Ход обработки"
+        "zh" -> "处理进度"
         else -> "Processing progress"
       },
       NotificationManager.IMPORTANCE_LOW
@@ -692,6 +698,12 @@ class CompressionService : Service() {
       when (lastLang) {
         "fa" -> "اتمام پردازش"
         "ar" -> "اكتمال المعالجة"
+        "es" -> "Procesamiento completado"
+        "fr" -> "Traitement terminé"
+        "de" -> "Verarbeitung abgeschlossen"
+        "tr" -> "İşlem tamamlandı"
+        "ru" -> "Обработка завершена"
+        "zh" -> "处理完成"
         else -> "Processing complete"
       },
       NotificationManager.IMPORTANCE_DEFAULT
@@ -713,12 +725,13 @@ class CompressionService : Service() {
   }
 
   private fun readPreferredLang(): String {
+    val supported = setOf("fa", "en", "ar", "es", "fr", "de", "tr", "ru", "zh")
     return try {
       val f = File(cacheDir, "android_prefs.json")
       if (f.isFile) {
         val obj = JSONObject(f.readText())
         val l = obj.optString("lang", "")
-        if (l == "en" || l == "fa" || l == "ar") l else lastLang
+        if (l in supported) l else lastLang
       } else {
         lastLang
       }
@@ -805,7 +818,8 @@ class CompressionService : Service() {
     val currentPercent = if (obj.isNull("currentPercent")) null else obj.optInt("currentPercent")
     val currentEta = if (obj.isNull("currentEtaSecs")) null else obj.optLong("currentEtaSecs")
     val stateLang = obj.optString("lang", langPref)
-    val lang = if (stateLang == "en" || stateLang == "fa" || stateLang == "ar") stateLang else langPref
+    val supported = setOf("fa", "en", "ar", "es", "fr", "de", "tr", "ru", "zh")
+    val lang = if (stateLang in supported) stateLang else langPref
     lastLang = lang
     lastPaused = paused
     lastThrottle = throttleLevel
@@ -932,16 +946,96 @@ class CompressionService : Service() {
     val isConvert = mode == "convert"
     val isFinalizing = status == "processing" && (percent ?: 0) >= 98
     val title = when {
-      paused -> when { isFa -> "صف موقتاً متوقف شده"; isAr -> "القائمة متوقفة مؤقتاً"; else -> "Queue paused" }
-      status == "importing" -> when { isFa -> "در حال آماده‌سازی فایل…"; isAr -> "جارٍ تحضير الملف…"; else -> "Preparing file…" }
-      status == "probing" -> when { isFa -> "در حال بررسی مشخصات…"; isAr -> "جارٍ تحليل الملف…"; else -> "Analyzing file…" }
-      status == "canceling" -> when { isFa -> "در حال لغو…"; isAr -> "جارٍ الإلغاء…"; else -> "Canceling…" }
-      status == "queued" -> when { isFa -> "در صف پردازش…"; isAr -> "في انتظار المعالجة…"; else -> "Waiting in queue…" }
-      isFinalizing -> when { isFa -> "در حال نهایی‌سازی…"; isAr -> "جارٍ الإنهاء…"; else -> "Finalizing…" }
+      paused -> when (lang) {
+        "fa" -> "صف موقتاً متوقف شده"
+        "ar" -> "القائمة متوقفة مؤقتاً"
+        "es" -> "Cola en pausa"
+        "fr" -> "File en pause"
+        "de" -> "Warteschlange pausiert"
+        "tr" -> "Kuyruk duraklatıldı"
+        "ru" -> "Очередь на паузе"
+        "zh" -> "队列已暂停"
+        else -> "Queue paused"
+      }
+      status == "importing" -> when (lang) {
+        "fa" -> "در حال آماده‌سازی فایل…"
+        "ar" -> "جارٍ تحضير الملف…"
+        "es" -> "Preparando archivo…"
+        "fr" -> "Préparation du fichier…"
+        "de" -> "Datei wird vorbereitet…"
+        "tr" -> "Dosya hazırlanıyor…"
+        "ru" -> "Подготовка файла…"
+        "zh" -> "正在准备文件…"
+        else -> "Preparing file…"
+      }
+      status == "probing" -> when (lang) {
+        "fa" -> "در حال بررسی مشخصات…"
+        "ar" -> "جارٍ تحليل الملف…"
+        "es" -> "Analizando archivo…"
+        "fr" -> "Analyse du fichier…"
+        "de" -> "Datei wird analysiert…"
+        "tr" -> "Dosya inceleniyor…"
+        "ru" -> "Анализ файла…"
+        "zh" -> "正在分析文件…"
+        else -> "Analyzing file…"
+      }
+      status == "canceling" -> when (lang) {
+        "fa" -> "در حال لغو…"
+        "ar" -> "جارٍ الإلغاء…"
+        "es" -> "Cancelando…"
+        "fr" -> "Annulation…"
+        "de" -> "Abbruch…"
+        "tr" -> "İptal ediliyor…"
+        "ru" -> "Отмена…"
+        "zh" -> "正在取消…"
+        else -> "Canceling…"
+      }
+      status == "queued" -> when (lang) {
+        "fa" -> "در صف پردازش…"
+        "ar" -> "في انتظار المعالجة…"
+        "es" -> "En cola…"
+        "fr" -> "En attente…"
+        "de" -> "In Warteschlange…"
+        "tr" -> "Sırada…"
+        "ru" -> "В очереди…"
+        "zh" -> "排队中…"
+        else -> "Waiting in queue…"
+      }
+      isFinalizing -> when (lang) {
+        "fa" -> "در حال نهایی‌سازی…"
+        "ar" -> "جارٍ الإنهاء…"
+        "es" -> "Finalizando…"
+        "fr" -> "Finalisation…"
+        "de" -> "Abschluss…"
+        "tr" -> "Tamamlanıyor…"
+        "ru" -> "Завершение…"
+        "zh" -> "正在收尾…"
+        else -> "Finalizing…"
+      }
       else -> if (isConvert) {
-        when { isFa -> "در حال تبدیل فرمت"; isAr -> "جارٍ تحويل الصيغة"; else -> "Converting file" }
+        when (lang) {
+          "fa" -> "در حال تبدیل فرمت"
+          "ar" -> "جارٍ تحويل الصيغة"
+          "es" -> "Convirtiendo archivo"
+          "fr" -> "Conversion en cours"
+          "de" -> "Konvertiere Datei"
+          "tr" -> "Dönüştürülüyor"
+          "ru" -> "Конвертация файла"
+          "zh" -> "正在转换格式"
+          else -> "Converting file"
+        }
       } else {
-        when { isFa -> "در حال فشرده‌سازی"; isAr -> "جارٍ الضغط"; else -> "Compressing file" }
+        when (lang) {
+          "fa" -> "در حال فشرده‌سازی"
+          "ar" -> "جارٍ الضغط"
+          "es" -> "Comprimiendo archivo"
+          "fr" -> "Compression en cours"
+          "de" -> "Komprimiere Datei"
+          "tr" -> "Sıkıştırılıyor"
+          "ru" -> "Сжатие файла"
+          "zh" -> "正在压缩"
+          else -> "Compressing file"
+        }
       }
     }
 
@@ -958,26 +1052,44 @@ class CompressionService : Service() {
     if (!fileName.isNullOrBlank()) bodyParts.add(fileName)
     if (etaSecs != null && etaSecs > 0L && status == "processing" && (percent ?: 0) >= 2) {
       bodyParts.add(
-        when {
-          isFa -> "\${fmtEta(etaSecs, lang)} باقی‌مانده"
-          isAr -> "المتبقي \${fmtEta(etaSecs, lang)}"
+        when (lang) {
+          "fa" -> "\${fmtEta(etaSecs, lang)} باقی‌مانده"
+          "ar" -> "المتبقي \${fmtEta(etaSecs, lang)}"
+          "es" -> "\${fmtEta(etaSecs, lang)} restante"
+          "fr" -> "\${fmtEta(etaSecs, lang)} restant"
+          "de" -> "\${fmtEta(etaSecs, lang)} übrig"
+          "tr" -> "\${fmtEta(etaSecs, lang)} kaldı"
+          "ru" -> "осталось \${fmtEta(etaSecs, lang)}"
+          "zh" -> "剩余 \${fmtEta(etaSecs, lang)}"
           else -> "\${fmtEta(etaSecs, lang)} left"
         }
       )
     }
     if (throttleLevel == "moderate" || throttleLevel == "severe") {
       bodyParts.add(
-        when {
-          isFa -> "کاهش سرعت برای خنک ماندن دستگاه"
-          isAr -> "تم تقليل السرعة للحفاظ على برودة الجهاز"
+        when (lang) {
+          "fa" -> "کاهش سرعت برای خنک ماندن دستگاه"
+          "ar" -> "تم تقليل السرعة للحفاظ على برودة الجهاز"
+          "es" -> "Velocidad reducida por temperatura"
+          "fr" -> "Vitesse réduite (température)"
+          "de" -> "Gedrosselt wegen Temperatur"
+          "tr" -> "Sıcaklık nedeniyle yavaşlatıldı"
+          "ru" -> "Снижена скорость (температура)"
+          "zh" -> "因设备温度已降速"
           else -> "Throttled for device temperature"
         }
       )
     }
     val bodyText = if (bodyParts.isEmpty()) {
-      when {
-        isFa -> "پردازش به‌صورت آفلاین ادامه دارد"
-        isAr -> "تستمر المعالجة بدون إنترنت"
+      when (lang) {
+        "fa" -> "پردازش به‌صورت آفلاین ادامه دارد"
+        "ar" -> "تستمر المعالجة بدون إنترنت"
+        "es" -> "El procesamiento continúa sin conexión"
+        "fr" -> "Le traitement continue hors ligne"
+        "de" -> "Verarbeitung läuft offline weiter"
+        "tr" -> "İşleme çevrimdışı devam ediyor"
+        "ru" -> "Обработка продолжается офлайн"
+        "zh" -> "正在离线继续处理"
         else -> "Processing continues offline"
       }
     } else {
@@ -985,19 +1097,49 @@ class CompressionService : Service() {
     }
 
     val subText = if (total > 0) {
-      when {
-        isFa -> "\${fmtNum(done, lang)} از \${fmtNum(total, lang)}"
-        isAr -> "\${fmtNum(done, lang)} من \${fmtNum(total, lang)}"
+      when (lang) {
+        "fa" -> "\${fmtNum(done, lang)} از \${fmtNum(total, lang)}"
+        "ar" -> "\${fmtNum(done, lang)} من \${fmtNum(total, lang)}"
         else -> "\$done / \$total"
       }
     } else null
 
     val indeterminate = percent == null || status != "processing"
-    val cancelLabel = when { isFa -> "لغو همه"; isAr -> "إلغاء الكل"; else -> "Cancel all" }
+    val cancelLabel = when (lang) {
+      "fa" -> "لغو همه"
+      "ar" -> "إلغاء الكل"
+      "es" -> "Cancelar todo"
+      "fr" -> "Tout annuler"
+      "de" -> "Alle abbrechen"
+      "tr" -> "Tümünü iptal et"
+      "ru" -> "Отменить все"
+      "zh" -> "全部取消"
+      else -> "Cancel all"
+    }
     val pauseLabel = if (paused) {
-      when { isFa -> "ادامه صف"; isAr -> "استئناف القائمة"; else -> "Resume queue" }
+      when (lang) {
+        "fa" -> "ادامه صف"
+        "ar" -> "استئناف القائمة"
+        "es" -> "Reanudar"
+        "fr" -> "Reprendre"
+        "de" -> "Fortsetzen"
+        "tr" -> "Devam et"
+        "ru" -> "Продолжить"
+        "zh" -> "恢复队列"
+        else -> "Resume queue"
+      }
     } else {
-      when { isFa -> "توقف صف"; isAr -> "إيقاف مؤقت"; else -> "Pause queue" }
+      when (lang) {
+        "fa" -> "توقف صف"
+        "ar" -> "إيقاف مؤقت"
+        "es" -> "Pausar"
+        "fr" -> "Pause"
+        "de" -> "Pausieren"
+        "tr" -> "Duraklat"
+        "ru" -> "Пауза"
+        "zh" -> "暂停队列"
+        else -> "Pause queue"
+      }
     }
 
     val builder = NotificationCompat.Builder(this, CHANNEL_PROGRESS)
@@ -1027,53 +1169,117 @@ class CompressionService : Service() {
     val isFa = lang == "fa"
     val isAr = lang == "ar"
     val title = when {
-      errors > 0 && done == 0 -> when { isFa -> "پردازش با خطا متوقف شد"; isAr -> "فشلت المعالجة"; else -> "Processing failed" }
-      canceled > 0 && done == 0 -> when { isFa -> "پردازش لغو شد"; isAr -> "تم إلغاء المعالجة"; else -> "Processing canceled" }
-      errors > 0 -> when { isFa -> "پردازش کامل شد (با چند خطا)"; isAr -> "اكتملت المعالجة مع أخطاء"; else -> "Completed with errors" }
-      else -> when { isFa -> "پردازش کامل شد"; isAr -> "اكتملت المعالجة"; else -> "Processing complete" }
+      errors > 0 && done == 0 -> when (lang) {
+        "fa" -> "پردازش با خطا متوقف شد"
+        "ar" -> "فشلت المعالجة"
+        "es" -> "El procesamiento falló"
+        "fr" -> "Échec du traitement"
+        "de" -> "Verarbeitung fehlgeschlagen"
+        "tr" -> "İşleme başarısız"
+        "ru" -> "Ошибка обработки"
+        "zh" -> "处理失败"
+        else -> "Processing failed"
+      }
+      canceled > 0 && done == 0 -> when (lang) {
+        "fa" -> "پردازش لغو شد"
+        "ar" -> "تم إلغاء المعالجة"
+        "es" -> "Procesamiento cancelado"
+        "fr" -> "Traitement annulé"
+        "de" -> "Verarbeitung abgebrochen"
+        "tr" -> "İşleme iptal edildi"
+        "ru" -> "Обработка отменена"
+        "zh" -> "处理已取消"
+        else -> "Processing canceled"
+      }
+      errors > 0 -> when (lang) {
+        "fa" -> "پردازش کامل شد (با چند خطا)"
+        "ar" -> "اكتملت المعالجة مع أخطاء"
+        "es" -> "Completado con errores"
+        "fr" -> "Terminé avec des erreurs"
+        "de" -> "Mit Fehlern abgeschlossen"
+        "tr" -> "Hatalarla tamamlandı"
+        "ru" -> "Завершено с ошибками"
+        "zh" -> "完成（含错误）"
+        else -> "Completed with errors"
+      }
+      else -> when (lang) {
+        "fa" -> "پردازش کامل شد"
+        "ar" -> "اكتملت المعالجة"
+        "es" -> "Procesamiento completado"
+        "fr" -> "Traitement terminé"
+        "de" -> "Verarbeitung abgeschlossen"
+        "tr" -> "İşlem tamamlandı"
+        "ru" -> "Обработка завершена"
+        "zh" -> "处理完成"
+        else -> "Processing complete"
+      }
     }
     val details = mutableListOf<String>()
     if (done > 0) {
       details.add(
-        when {
-          isFa -> "\${fmtNum(done, lang)} فایل موفق"
-          isAr -> "نجح \${fmtNum(done, lang)}"
+        when (lang) {
+          "fa" -> "\${fmtNum(done, lang)} فایل موفق"
+          "ar" -> "نجح \${fmtNum(done, lang)}"
+          "es" -> "\$done correctos"
+          "fr" -> "\$done réussi(s)"
+          "de" -> "\$done erfolgreich"
+          "tr" -> "\$done başarılı"
+          "ru" -> "успешно: \$done"
+          "zh" -> "成功 \$done"
           else -> "\$done succeeded"
         }
       )
     }
     if (errors > 0) {
       details.add(
-        when {
-          isFa -> "\${fmtNum(errors, lang)} خطا"
-          isAr -> "فشل \${fmtNum(errors, lang)}"
+        when (lang) {
+          "fa" -> "\${fmtNum(errors, lang)} خطا"
+          "ar" -> "فشل \${fmtNum(errors, lang)}"
+          "es" -> "\$errors fallidos"
+          "fr" -> "\$errors échec(s)"
+          "de" -> "\$errors fehlgeschlagen"
+          "tr" -> "\$errors hatalı"
+          "ru" -> "ошибок: \$errors"
+          "zh" -> "失败 \$errors"
           else -> "\$errors failed"
         }
       )
     }
     if (canceled > 0) {
       details.add(
-        when {
-          isFa -> "\${fmtNum(canceled, lang)} لغوشده"
-          isAr -> "ملغى \${fmtNum(canceled, lang)}"
+        when (lang) {
+          "fa" -> "\${fmtNum(canceled, lang)} لغوشده"
+          "ar" -> "ملغى \${fmtNum(canceled, lang)}"
+          "es" -> "\$canceled cancelados"
+          "fr" -> "\$canceled annulé(s)"
+          "de" -> "\$canceled abgebrochen"
+          "tr" -> "\$canceled iptal"
+          "ru" -> "отменено: \$canceled"
+          "zh" -> "已取消 \$canceled"
           else -> "\$canceled canceled"
         }
       )
     }
     if (details.isEmpty()) {
       details.add(
-        when {
-          isFa -> "\${fmtNum(total, lang)} فایل بررسی شد"
-          isAr -> "تمت معالجة \${fmtNum(total, lang)}"
+        when (lang) {
+          "fa" -> "\${fmtNum(total, lang)} فایل بررسی شد"
+          "ar" -> "تمت معالجة \${fmtNum(total, lang)}"
           else -> "\$total processed"
         }
       )
     }
     if (savedCount > 0) {
       details.add(
-        when {
-          isFa -> "ذخیره شد در پوشه DropShrink"
-          isAr -> "تم الحفظ في مجلد DropShrink"
+        when (lang) {
+          "fa" -> "ذخیره شد در پوشه DropShrink"
+          "ar" -> "تم الحفظ في مجلد DropShrink"
+          "es" -> "Guardado en DropShrink"
+          "fr" -> "Enregistré dans DropShrink"
+          "de" -> "In DropShrink gespeichert"
+          "tr" -> "DropShrink klasörüne kaydedildi"
+          "ru" -> "Сохранено в DropShrink"
+          "zh" -> "已保存到 DropShrink"
           else -> "Saved to DropShrink folder"
         }
       )
@@ -1149,17 +1355,17 @@ class MainActivity : TauriActivity() {
   private var mediaServer: ServerSocket? = null
   private var mediaServerPort = 0
   private val mediaServerToken = UUID.randomUUID().toString().replace("-", "")
-  private val mediaPool = Executors.newFixedThreadPool(4)
+  private val mediaPool = Executors.newFixedThreadPool(8)
   private val pendingIntentLock = Any()
   private var thermalListener: Any? = null
   private var saveResultReceiver: BroadcastReceiver? = null
   private val saveResultRegistered = java.util.concurrent.atomic.AtomicBoolean(false)
 
-  // LRU-capped allowlist (max 16 preview media paths) preventing unbounded growth.
+  // LRU-capped allowlist (max 24 preview media paths) preventing unbounded growth.
   private val allowedPreviewMedia: MutableMap<String, String> = Collections.synchronizedMap(
-    object : LinkedHashMap<String, String>(16, 0.75f, true) {
+    object : LinkedHashMap<String, String>(24, 0.75f, true) {
       override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
-        return size > 16
+        return size > 24
       }
     }
   )
@@ -1222,7 +1428,8 @@ class MainActivity : TauriActivity() {
     if (mediaServer != null && mediaServerPort > 0) return mediaServerPort
     synchronized(this) {
       if (mediaServer != null && mediaServerPort > 0) return mediaServerPort
-      val server = ServerSocket(0, 8, InetAddress.getLoopbackAddress())
+      // Bind explicitly to IPv4 loopback 127.0.0.1 so URL host & socket family always match.
+      val server = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
       mediaServer = server
       mediaServerPort = server.localPort
       Thread {
@@ -1245,7 +1452,8 @@ class MainActivity : TauriActivity() {
 
   private fun isAllowedPreviewPath(file: File): Boolean {
     if (SaveHelper.isInsideDir(file, File(cacheDir, "imports")) ||
-      SaveHelper.isInsideDir(file, File(cacheDir, "outputs"))
+      SaveHelper.isInsideDir(file, File(cacheDir, "outputs")) ||
+      SaveHelper.isInsideDir(file, File(cacheDir, "previews"))
     ) {
       return true
     }
@@ -1257,22 +1465,38 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private fun writeHttpError(out: java.io.OutputStream, code: String, extraHeaders: String = "") {
+    val body = "\$code\r\n"
+    val resp = "HTTP/1.1 \$code\r\nContent-Type: text/plain\r\nContent-Length: \${body.toByteArray().size}\r\n\$extraHeaders" + "Connection: close\r\n\r\n\$body"
+    try {
+      out.write(resp.toByteArray(Charsets.UTF_8))
+      out.flush()
+    } catch (_: Exception) {
+    }
+  }
+
   private fun handleMediaClient(socket: Socket) {
     socket.use { s ->
       try {
-        s.soTimeout = 10_000
+        s.soTimeout = 15_000
+        s.tcpNoDelay = true
         val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+        val out = s.getOutputStream()
         val requestLine = reader.readLine() ?: return
         val parts = requestLine.split(" ")
-        if (parts.size < 2) return
+        if (parts.size < 2) {
+          writeHttpError(out, "400 Bad Request")
+          return
+        }
         val method = parts[0].uppercase()
-        if (method != "GET" && method != "HEAD") {
-          s.getOutputStream().write("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n".toByteArray())
+        if (method != "GET" && method != "HEAD" && method != "OPTIONS") {
+          writeHttpError(out, "405 Method Not Allowed")
           return
         }
         val rawTarget = parts[1].substringBefore('?')
         var rangeHeader: String? = null
         var hostHeader: String? = null
+        var originHeader: String? = null
         var headerCount = 0
         while (headerCount < 64) {
           val line = reader.readLine() ?: break
@@ -1282,27 +1506,63 @@ class MainActivity : TauriActivity() {
             rangeHeader = line.substringAfter(':').trim()
           } else if (line.startsWith("Host:", ignoreCase = true)) {
             hostHeader = line.substringAfter(':').trim().lowercase()
+          } else if (line.startsWith("Origin:", ignoreCase = true)) {
+            originHeader = line.substringAfter(':').trim().lowercase()
           }
         }
         val expectedHostA = "127.0.0.1:\$mediaServerPort"
         val expectedHostB = "localhost:\$mediaServerPort"
-        if (hostHeader != expectedHostA && hostHeader != expectedHostB) return
+        if (hostHeader != expectedHostA && hostHeader != expectedHostB) {
+          writeHttpError(out, "403 Forbidden")
+          return
+        }
+        val allowedOrigin = when (originHeader) {
+          "http://tauri.localhost", "https://tauri.localhost", "http://localhost:1420" -> originHeader
+          else -> null
+        }
+        val corsHeaders = if (allowedOrigin != null) {
+          "Access-Control-Allow-Origin: \$allowedOrigin\r\nVary: Origin\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n"
+        } else {
+          ""
+        }
+        if (method == "OPTIONS") {
+          val preflight = "HTTP/1.1 204 No Content\r\n\$corsHeaders" + "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nConnection: close\r\n\r\n"
+          out.write(preflight.toByteArray(Charsets.UTF_8))
+          out.flush()
+          return
+        }
 
         val segs = rawTarget.split("/")
         // Expected: ["", "media", "<token>", "<id>"]
-        if (segs.size != 4 || segs[1] != "media") return
+        if (segs.size != 4 || segs[1] != "media") {
+          writeHttpError(out, "404 Not Found")
+          return
+        }
         val tokenOk = MessageDigest.isEqual(
           segs[2].toByteArray(Charsets.UTF_8),
           mediaServerToken.toByteArray(Charsets.UTF_8)
         )
-        if (!tokenOk) return
+        if (!tokenOk) {
+          writeHttpError(out, "403 Forbidden")
+          return
+        }
 
         val id = segs[3]
-        val filePath = allowedPreviewMedia[id] ?: return
+        val filePath = allowedPreviewMedia[id]
+        if (filePath == null) {
+          writeHttpError(out, "404 Not Found")
+          return
+        }
         val file = File(filePath)
-        if (!isAllowedPreviewPath(file)) return
+        if (!isAllowedPreviewPath(file)) {
+          writeHttpError(out, "403 Forbidden")
+          return
+        }
         val total = file.length()
-        if (total <= 0L) return
+        if (total <= 0L) {
+          writeHttpError(out, "404 Not Found")
+          return
+        }
         val mime = SaveHelper.mimeForFileName(file.name)
         var start = 0L
         var end = total - 1L
@@ -1312,13 +1572,24 @@ class MainActivity : TauriActivity() {
           val bounds = spec.split("-")
           if (bounds.size == 2) {
             if (bounds[0].isNotEmpty()) {
-              start = bounds[0].toLongOrNull()?.coerceIn(0L, (total - 1L).coerceAtLeast(0L)) ?: 0L
-              if (bounds[1].isNotEmpty()) {
-                end = bounds[1].toLongOrNull()?.coerceIn(start, (total - 1L).coerceAtLeast(0L)) ?: (total - 1L)
+              val reqStart = bounds[0].toLongOrNull()
+              if (reqStart == null || reqStart >= total) {
+                writeHttpError(out, "416 Range Not Satisfiable", "Content-Range: bytes */\$total\r\n")
+                return
+              }
+              start = reqStart.coerceAtLeast(0L)
+              end = if (bounds[1].isNotEmpty()) {
+                (bounds[1].toLongOrNull() ?: (total - 1L)).coerceIn(start, total - 1L)
+              } else {
+                total - 1L
               }
               partial = true
             } else if (bounds[1].isNotEmpty()) {
               val suffix = bounds[1].toLongOrNull() ?: 0L
+              if (suffix <= 0L) {
+                writeHttpError(out, "416 Range Not Satisfiable", "Content-Range: bytes */\$total\r\n")
+                return
+              }
               start = (total - suffix).coerceAtLeast(0L)
               end = total - 1L
               partial = true
@@ -1326,7 +1597,6 @@ class MainActivity : TauriActivity() {
           }
         }
         val contentLength = (end - start + 1L).coerceAtLeast(0L)
-        val out = s.getOutputStream()
         val status = if (partial) "206 Partial Content" else "200 OK"
         val headers = StringBuilder()
           .append("HTTP/1.1 \$status\r\n")
@@ -1335,6 +1605,7 @@ class MainActivity : TauriActivity() {
           .append("Content-Length: \$contentLength\r\n")
           .append("Cache-Control: no-store\r\n")
           .append("X-Content-Type-Options: nosniff\r\n")
+          .append(corsHeaders)
           .append("Connection: close\r\n")
         if (partial) {
           headers.append("Content-Range: bytes \$start-\$end/\$total\r\n")
@@ -1770,7 +2041,8 @@ class MainActivity : TauriActivity() {
 
           @JavascriptInterface
           fun clearPreviewVideos() {
-            allowedPreviewMedia.clear()
+            // Retain active entries under the LRU cap (24) so in-flight WebView
+            // Range requests never race against a closing dialog; cleared on destroy.
           }
 
           @JavascriptInterface
