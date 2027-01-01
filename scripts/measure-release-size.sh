@@ -29,7 +29,7 @@ fmt_mb() {
 }
 
 OUT="$(
-  echo "### Size Report — $LABEL"
+  echo "### Size Report -- ${LABEL}"
   echo ""
   echo "| Component | Measured Size |"
   echo "| --- | --- |"

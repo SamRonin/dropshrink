@@ -42,7 +42,7 @@ check_list() {
   done
 }
 
-echo "→ Checking capability lists for $TRIPLE…"
+echo "-> Checking capability lists for ${TRIPLE}..."
 check_list "encoder" "$ENCODERS" \
   libx264 libx265 libvpx libvpx-vp9 mpeg4 mpeg2video wmv2 flv \
   libwebp mjpeg png gif bmp tiff tga ppm \
@@ -83,25 +83,24 @@ if [[ "$FAILS" -gt 0 ]]; then
   echo "ERROR: $FAILS required FFmpeg capability check(s) failed!" >&2
   exit 1
 fi
-echo "✓ All required capability lists verified."
+echo "OK All required capability lists verified."
 
-echo "→ Generating synthetic video & audio fixtures…"
+echo "-> Generating synthetic video & audio fixtures..."
 SRC_V="$WORK/src.mp4"
 SRC_I="$WORK/src.png"
 SRC_A="$WORK/src.wav"
 
 "$FFMPEG" -hide_banner -loglevel error -y \
-  -filter_complex "color=c=0x102030:s=320x240:r=25:d=1.0" \
-  -filter_complex "sine=frequency=440:duration=1.0" \
-  -map 0 -map 1 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -b:a 96k \
+  -filter_complex "color=c=0x102030:s=320x240:r=25:d=1.0[v];sine=frequency=440:duration=1.0[a]" \
+  -map "[v]" -map "[a]" -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -b:a 96k \
   -metadata title="DropShrinkParityTest" \
   "$SRC_V"
 
 "$FFMPEG" -hide_banner -loglevel error -y \
-  -filter_complex "color=c=0x3df9ca:s=320x240:r=25:d=0.1" -frames:v 1 "$SRC_I"
+  -filter_complex "color=c=0x3df9ca:s=320x240:r=25:d=0.1[v]" -map "[v]" -frames:v 1 "$SRC_I"
 
 "$FFMPEG" -hide_banner -loglevel error -y \
-  -filter_complex "sine=frequency=440:duration=0.8" -c:a pcm_s16le "$SRC_A"
+  -filter_complex "sine=frequency=440:duration=0.8[a]" -map "[a]" -c:a pcm_s16le "$SRC_A"
 
 check_probe_json() {
   local file="$1" expect_kind="$2"
@@ -137,10 +136,10 @@ run_encode() {
   "$FFMPEG" -hide_banner -loglevel error -y "$@" "$out"
   test -s "$out"
   check_probe_json "$out" "$kind"
-  echo "  ✓ $label"
+  echo "  OK ${label}"
 }
 
-echo "→ Running real encode/decode/probe parity checks…"
+echo "-> Running real encode/decode/probe parity checks..."
 run_encode "H.264 MP4 + resize + strip metadata" video "$WORK/out_h264.mp4" \
   -i "$SRC_V" -map_metadata -1 -vf "scale=w='min(240,iw)':h=-2" -c:v libx264 -preset ultrafast -crf 24 -pix_fmt yuv420p -c:a aac -b:a 96k -movflags +faststart
 run_encode "H.265/HEVC MP4" video "$WORK/out_hevc.mp4" \
@@ -169,7 +168,7 @@ if [[ -n "$META_CHECK" ]]; then
   echo "::error::Metadata stripping failed (title still present: $META_CHECK)" >&2
   exit 1
 fi
-echo "  ✓ Metadata strip verified"
+echo "  OK Metadata strip verified"
 
 # Images
 run_encode "JPEG" image "$WORK/out.jpg" -i "$SRC_I" -q:v 4
@@ -196,6 +195,6 @@ run_encode "AIFF" audio "$WORK/out.aiff" -i "$SRC_A" -c:a pcm_s16be
 # Verify pipe protocol works
 "$FFMPEG" -hide_banner -loglevel error -y -i "$SRC_I" -f image2pipe -c:v png - > "$WORK/pipe.png"
 test -s "$WORK/pipe.png"
-echo "  ✓ pipe protocol verified"
+echo "  OK pipe protocol verified"
 
-echo "✓ Feature parity suite PASSED for $TRIPLE!"
+echo "OK Feature parity suite PASSED for ${TRIPLE}!"

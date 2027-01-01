@@ -51,15 +51,15 @@ try {
     $SrcI = Join-Path $Work "src.png"
     $SrcA = Join-Path $Work "src.wav"
 
-    & $FfmpegBin -hide_banner -loglevel error -y -filter_complex "color=c=0x102030:s=320x240:r=25:d=1.0" -filter_complex "sine=frequency=440:duration=1.0" -map 0 -map 1 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -b:a 96k -metadata title="DropShrinkParityTest" $SrcV
+    & $FfmpegBin -hide_banner -loglevel error -y -filter_complex "color=c=0x102030:s=320x240:r=25:d=1.0[v];sine=frequency=440:duration=1.0[a]" -map "[v]" -map "[a]" -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -b:a 96k -metadata title="DropShrinkParityTest" $SrcV
     if ($LASTEXITCODE -ne 0) { throw "Failed generating src.mp4" }
-    & $FfmpegBin -hide_banner -loglevel error -y -filter_complex "color=c=0x3df9ca:s=320x240:r=25:d=0.1" -frames:v 1 $SrcI
+    & $FfmpegBin -hide_banner -loglevel error -y -filter_complex "color=c=0x3df9ca:s=320x240:r=25:d=0.1[v]" -map "[v]" -frames:v 1 $SrcI
     if ($LASTEXITCODE -ne 0) { throw "Failed generating src.png" }
-    & $FfmpegBin -hide_banner -loglevel error -y -filter_complex "sine=frequency=440:duration=0.8" -c:a pcm_s16le $SrcA
+    & $FfmpegBin -hide_banner -loglevel error -y -filter_complex "sine=frequency=440:duration=0.8[a]" -map "[a]" -c:a pcm_s16le $SrcA
     if ($LASTEXITCODE -ne 0) { throw "Failed generating src.wav" }
 
-    function Invoke-ParityEncode([string]$Label, [string]$Kind, [string]$OutFile, [string[]]$Args) {
-        & $FfmpegBin -hide_banner -loglevel error -y @Args $OutFile
+    function Invoke-ParityEncode([string]$Label, [string]$Kind, [string]$OutFile, [string[]]$FfArgs) {
+        & $FfmpegBin -hide_banner -loglevel error -y @FfArgs $OutFile
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $OutFile) -or (Get-Item $OutFile).Length -le 0) {
             throw "Parity encode failed: $Label"
         }
