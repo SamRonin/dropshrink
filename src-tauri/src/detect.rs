@@ -248,12 +248,8 @@ async fn encoder_works(ffmpeg_path: &Path, encoder: &str) -> bool {
             "vaapi=va:/dev/dri/renderD128",
             "-filter_hw_device",
             "va",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=c=black:s=64x64:d=0.04",
-            "-vf",
-            "format=nv12,hwupload=extra_hw_frames=8",
+            "-filter_complex",
+            "color=c=black:s=64x64:r=25:d=0.04,format=nv12,hwupload=extra_hw_frames=8",
             "-c:v",
             encoder,
             "-frames:v",
@@ -263,14 +259,13 @@ async fn encoder_works(ffmpeg_path: &Path, encoder: &str) -> bool {
             "-",
         ]);
     } else if encoder.ends_with("mediacodec") {
+        // Use `-filter_complex color=...` so probing works even when
+        // libavdevice (`-f lavfi`) is compiled out on minimal Android builds.
         // Many Android hardware encoders reject 64×64 frames or missing
-        // explicit NDK/pixel-format flags. Probe a tiny 160×128 NV12 encode
-        // using the standalone NDK backend (`-ndk_codec 1`, no JVM needed).
+        // explicit NDK/pixel-format flags.
         cmd.args([
-            "-f",
-            "lavfi",
-            "-i",
-            "color=c=black:s=160x128:d=0.08",
+            "-filter_complex",
+            "color=c=black:s=160x128:r=25:d=0.08",
             "-c:v",
             encoder,
             "-ndk_codec",
@@ -289,10 +284,8 @@ async fn encoder_works(ffmpeg_path: &Path, encoder: &str) -> bool {
         ]);
     } else {
         cmd.args([
-            "-f",
-            "lavfi",
-            "-i",
-            "color=c=black:s=64x64:d=0.04",
+            "-filter_complex",
+            "color=c=black:s=64x64:r=25:d=0.04",
             "-c:v",
             encoder,
             "-frames:v",

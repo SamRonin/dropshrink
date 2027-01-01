@@ -79,11 +79,17 @@ pub struct RecoveryJobEntry {
     pub target_format: Option<String>,
 }
 
-/// Normalize UI language tags to supported app languages (`"fa"`, `"en"`, `"ar"`).
+/// Normalize UI language tags to supported app languages.
 pub fn normalize_lang(lang: &str) -> &'static str {
     match lang {
         "en" => "en",
         "ar" => "ar",
+        "es" => "es",
+        "fr" => "fr",
+        "de" => "de",
+        "tr" => "tr",
+        "ru" => "ru",
+        "zh" => "zh",
         _ => "fa",
     }
 }
@@ -266,7 +272,7 @@ pub fn load_saved_lang(cache_dir: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(cache_dir.join(ANDROID_PREFS_FILE)).ok()?;
     let prefs: AndroidPrefs = serde_json::from_str(&raw).ok()?;
     match prefs.lang.as_str() {
-        "fa" | "en" | "ar" => Some(prefs.lang),
+        "fa" | "en" | "ar" | "es" | "fr" | "de" | "tr" | "ru" | "zh" => Some(prefs.lang),
         _ => None,
     }
 }

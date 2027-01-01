@@ -15,11 +15,12 @@
 # PKCS12 keystore is generated automatically so the APK is still properly signed
 # and installable out of the box.
 #
-# Usage: bash scripts/sign-and-verify-apk.sh <input.apk> <output.apk>
+# Usage: bash scripts/sign-and-verify-apk.sh <input.apk> <output.apk> [abi]
 set -euo pipefail
 
-IN_APK="${1:?Usage: sign-and-verify-apk.sh <input.apk> <output.apk>}"
-OUT_APK="${2:?Usage: sign-and-verify-apk.sh <input.apk> <output.apk>}"
+IN_APK="${1:?Usage: sign-and-verify-apk.sh <input.apk> <output.apk> [abi]}"
+OUT_APK="${2:?Usage: sign-and-verify-apk.sh <input.apk> <output.apk> [abi]}"
+ABI="${3:-arm64-v8a}"
 
 if [[ ! -f "$IN_APK" ]]; then
   echo "ERROR: Input APK not found: $IN_APK" >&2
@@ -41,12 +42,12 @@ if [[ ! -x "$ZIPALIGN" || ! -x "$APKSIGNER" ]]; then
   exit 1
 fi
 
-echo "→ Inspecting packaged native libraries inside $IN_APK…"
+echo "→ Inspecting packaged native libraries ($ABI) inside $IN_APK…"
 APK_LIST="$(unzip -l "$IN_APK")"
 for REQUIRED_SO in \
-  "lib/arm64-v8a/libdropshrink_lib.so" \
-  "lib/arm64-v8a/libffmpeg.so" \
-  "lib/arm64-v8a/libffprobe.so"
+  "lib/${ABI}/libdropshrink_lib.so" \
+  "lib/${ABI}/libffmpeg.so" \
+  "lib/${ABI}/libffprobe.so"
 do
   if ! grep -Fq "$REQUIRED_SO" <<< "$APK_LIST"; then
     echo "ERROR: Missing required native binary in APK: $REQUIRED_SO" >&2
@@ -54,7 +55,7 @@ do
     exit 1
   fi
 done
-echo "✓ Verified all 3 arm64-v8a native binaries inside APK"
+echo "✓ Verified all 3 $ABI native binaries inside APK"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT

@@ -1,9 +1,26 @@
 import type { Lang } from '../i18n'
 
 function numberLocale(lang: Lang): string {
-  if (lang === 'fa') return 'fa-IR'
-  if (lang === 'ar') return 'ar-EG'
-  return 'en-US'
+  switch (lang) {
+    case 'fa':
+      return 'fa-IR'
+    case 'ar':
+      return 'ar-EG'
+    case 'es':
+      return 'es-ES'
+    case 'fr':
+      return 'fr-FR'
+    case 'de':
+      return 'de-DE'
+    case 'tr':
+      return 'tr-TR'
+    case 'ru':
+      return 'ru-RU'
+    case 'zh':
+      return 'zh-CN'
+    default:
+      return 'en-US'
+  }
 }
 
 /** Locale-aware number formatting (Persian digits for fa, Arabic-Indic for ar). */
@@ -21,7 +38,11 @@ export function formatBytes(
       ? ['بایت', 'کیلوبایت', 'مگابایت', 'گیگابایت']
       : lang === 'ar'
         ? ['بايت', 'كيلوبايت', 'ميجابايت', 'جيجابايت']
-        : ['B', 'KB', 'MB', 'GB']
+        : lang === 'ru'
+          ? ['Б', 'КБ', 'МБ', 'ГБ']
+          : lang === 'fr'
+            ? ['o', 'Ko', 'Mo', 'Go']
+            : ['B', 'KB', 'MB', 'GB']
   let value = bytes
   let unit = 0
   while (value >= 1024 && unit < units.length - 1) {

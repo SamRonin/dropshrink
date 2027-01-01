@@ -26,6 +26,13 @@
   --emerald-300: 110 231 183;
   --amber-300: 252 211 77;
   --rose-300: 253 164 175;
+  /* Launch splash motion tokens */
+  --splash-aura: rgba(61, 249, 202, 0.24);
+  --splash-stroke: #3df9ca;
+  --splash-word-drop: #f4f4f5;
+  --splash-word-shrink: #3df9ca;
+  --splash-progress-track: rgba(255, 255, 255, 0.08);
+  --splash-progress-fill: #3df9ca;
 }
 
 /* Light theme, applied by useTheme() through data-theme on <html>. */
@@ -50,6 +57,13 @@
   --emerald-300: 4 120 87;
   --amber-300: 180 83 9;
   --rose-300: 190 18 60;
+  /* Launch splash motion tokens (light surface) */
+  --splash-aura: rgba(13, 148, 136, 0.14);
+  --splash-stroke: #0d9488;
+  --splash-word-drop: #13181d;
+  --splash-word-shrink: #0d9488;
+  --splash-progress-track: rgba(0, 0, 0, 0.08);
+  --splash-progress-fill: #0d9488;
 }
 
 html[lang='fa'],
@@ -126,6 +140,460 @@ textarea,
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* ============================================================================
+ * Launch splash — "Precision Compression" (GPU-only: transform, opacity,
+ * stroke-dashoffset). Respects theme tokens and html.theme-switching.
+ * ============================================================================ */
+
+@keyframes ls-mark-scale {
+  from {
+    transform: scale(0.9);
+  }
+  to {
+    transform: scale(1);
+  }
+}
+
+@keyframes ls-squircle-opacity {
+  from {
+    opacity: 0.22;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ls-aura-bloom {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.35;
+  }
+  34.4% {
+    transform: scale(1);
+    opacity: 0.62;
+  }
+  64.1% {
+    transform: scale(1.04);
+    opacity: 0.92;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 0.65;
+  }
+}
+
+@keyframes ls-reticle-scale {
+  from {
+    transform: scale(1.04);
+  }
+  to {
+    transform: scale(1);
+  }
+}
+
+@keyframes ls-guide-ring {
+  0% {
+    opacity: 0.1;
+  }
+  30% {
+    opacity: 0.18;
+  }
+  70% {
+    opacity: 0.14;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes ls-reticle-arc {
+  0% {
+    stroke-dashoffset: 100;
+    opacity: 0.25;
+  }
+  35% {
+    stroke-dashoffset: 0;
+    opacity: 0.85;
+  }
+  70% {
+    stroke-dashoffset: 0;
+    opacity: 0.85;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 0;
+  }
+}
+
+@keyframes ls-rim-trace {
+  0% {
+    stroke-dashoffset: 100;
+    opacity: 0.55;
+  }
+  33.9% {
+    stroke-dashoffset: 0;
+    opacity: 0.85;
+  }
+  69.4% {
+    stroke-dashoffset: 0;
+    opacity: 0.85;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 0;
+  }
+}
+
+@keyframes ls-rim-glint {
+  0% {
+    stroke-dashoffset: 0;
+    opacity: 0;
+  }
+  22% {
+    opacity: 0.92;
+  }
+  100% {
+    stroke-dashoffset: -80;
+    opacity: 0;
+  }
+}
+
+@keyframes ls-chevron-tl {
+  from {
+    transform: translate(-80px, -80px);
+  }
+  to {
+    transform: translate(0, 0);
+  }
+}
+
+@keyframes ls-chevron-tr {
+  from {
+    transform: translate(80px, -80px);
+  }
+  to {
+    transform: translate(0, 0);
+  }
+}
+
+@keyframes ls-chevron-bl {
+  from {
+    transform: translate(-80px, 80px);
+  }
+  to {
+    transform: translate(0, 0);
+  }
+}
+
+@keyframes ls-chevron-br {
+  from {
+    transform: translate(80px, 80px);
+  }
+  to {
+    transform: translate(0, 0);
+  }
+}
+
+@keyframes ls-chevron-opacity {
+  from {
+    opacity: 0.22;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ls-core-scale {
+  from {
+    transform: scale(1.12);
+  }
+  to {
+    transform: scale(1);
+  }
+}
+
+@keyframes ls-core-opacity {
+  from {
+    opacity: 0.18;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ls-core-flash {
+  0% {
+    opacity: 0;
+  }
+  26.9% {
+    opacity: 0.92;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes ls-core-halo {
+  0% {
+    transform: scale(0.85);
+    opacity: 0;
+  }
+  32% {
+    opacity: 0.42;
+  }
+  58% {
+    transform: scale(1.18);
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(0.95);
+    opacity: 0;
+  }
+}
+
+@keyframes ls-shockwave-primary {
+  0% {
+    transform: scale(1);
+    opacity: 0;
+  }
+  13% {
+    opacity: 0.72;
+  }
+  100% {
+    transform: scale(1.6714);
+    opacity: 0;
+  }
+}
+
+@keyframes ls-shockwave-echo {
+  0% {
+    transform: scale(1);
+    opacity: 0;
+  }
+  14% {
+    opacity: 0.36;
+  }
+  100% {
+    transform: scale(1.7333);
+    opacity: 0;
+  }
+}
+
+@keyframes ls-text-reveal {
+  from {
+    transform: translateY(10px);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+@keyframes ls-tagline-reveal {
+  from {
+    transform: translateY(6px);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+@keyframes ls-progress-fill {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+@keyframes ls-progress-fade {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes ls-overlay-exit {
+  from {
+    transform: scale(1);
+    opacity: 1;
+  }
+  to {
+    transform: scale(1.035);
+    opacity: 0;
+  }
+}
+
+@keyframes ls-overlay-skip {
+  from {
+    transform: scale(1);
+    opacity: 1;
+  }
+  to {
+    transform: scale(1.028);
+    opacity: 0;
+  }
+}
+
+.launch-splash {
+  transform-origin: center center;
+}
+
+.launch-splash--exiting {
+  pointer-events: none;
+  animation: ls-overlay-exit 380ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+
+.launch-splash--skipping {
+  pointer-events: none;
+  animation: ls-overlay-skip 220ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+
+.launch-splash__aura {
+  background: radial-gradient(circle, var(--splash-aura) 0%, transparent 68%);
+  animation: ls-aura-bloom 1280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.launch-splash__reticle,
+.launch-splash__shockwave-primary,
+.launch-splash__shockwave-echo {
+  transform-origin: 256px 256px;
+}
+
+.launch-splash__reticle {
+  animation: ls-reticle-scale 1000ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.launch-splash__guide-ring {
+  animation: ls-guide-ring 1240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.launch-splash__reticle-arc {
+  stroke-dasharray: 100 100;
+  animation: ls-reticle-arc 1200ms cubic-bezier(0.22, 1, 0.36, 1) 40ms both;
+}
+
+.launch-splash__shockwave-primary {
+  animation: ls-shockwave-primary 460ms cubic-bezier(0.16, 1, 0.3, 1) 780ms both;
+}
+
+.launch-splash__shockwave-echo {
+  animation: ls-shockwave-echo 430ms cubic-bezier(0.16, 1, 0.3, 1) 830ms both;
+}
+
+.launch-splash__mark-scale {
+  transform-origin: center center;
+  animation: ls-mark-scale 440ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.launch-splash__squircle {
+  animation: ls-squircle-opacity 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.launch-splash__rim-trace {
+  stroke-dasharray: 100 100;
+  animation: ls-rim-trace 1240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.launch-splash__rim-glint {
+  stroke-dasharray: 20 100;
+  animation: ls-rim-glint 500ms cubic-bezier(0.16, 1, 0.3, 1) 740ms both;
+}
+
+.launch-splash__chevron-tl {
+  animation:
+    ls-chevron-tl 580ms cubic-bezier(0.22, 1, 0.36, 1) 300ms both,
+    ls-chevron-opacity 180ms cubic-bezier(0.22, 1, 0.36, 1) 300ms both;
+}
+
+.launch-splash__chevron-br {
+  animation:
+    ls-chevron-br 580ms cubic-bezier(0.22, 1, 0.36, 1) 300ms both,
+    ls-chevron-opacity 180ms cubic-bezier(0.22, 1, 0.36, 1) 300ms both;
+}
+
+.launch-splash__chevron-tr {
+  animation:
+    ls-chevron-tr 580ms cubic-bezier(0.22, 1, 0.36, 1) 330ms both,
+    ls-chevron-opacity 180ms cubic-bezier(0.22, 1, 0.36, 1) 330ms both;
+}
+
+.launch-splash__chevron-bl {
+  animation:
+    ls-chevron-bl 580ms cubic-bezier(0.22, 1, 0.36, 1) 330ms both,
+    ls-chevron-opacity 180ms cubic-bezier(0.22, 1, 0.36, 1) 330ms both;
+}
+
+.launch-splash__core,
+.launch-splash__core-halo {
+  transform-origin: 512px 512px;
+}
+
+.launch-splash__core {
+  animation:
+    ls-core-scale 700ms cubic-bezier(0.22, 1, 0.36, 1) 180ms both,
+    ls-core-opacity 340ms cubic-bezier(0.22, 1, 0.36, 1) 180ms both;
+}
+
+.launch-splash__core-flash {
+  animation: ls-core-flash 520ms cubic-bezier(0.16, 1, 0.3, 1) 680ms both;
+}
+
+.launch-splash__core-halo {
+  animation: ls-core-halo 1000ms cubic-bezier(0.22, 1, 0.36, 1) 240ms both;
+}
+
+.launch-splash__wordmark {
+  animation: ls-text-reveal 440ms cubic-bezier(0.22, 1, 0.36, 1) 780ms both;
+}
+
+.launch-splash__tagline {
+  animation: ls-tagline-reveal 380ms cubic-bezier(0.22, 1, 0.36, 1) 900ms both;
+}
+
+.launch-splash__progress-track {
+  background-color: var(--splash-progress-track);
+  animation: ls-progress-fade 150ms cubic-bezier(0.4, 0, 0.2, 1) 1550ms both;
+}
+
+.launch-splash__progress-fill {
+  background-color: var(--splash-progress-fill);
+  animation: ls-progress-fill 1430ms cubic-bezier(0.22, 1, 0.36, 1) 120ms both;
+}
+
+/* Reduced-motion safe path: static canonical mark, no spatial motion. */
+.launch-splash--reduced .launch-splash__aura {
+  animation: none;
+  opacity: 0.45;
+  transform: none;
+}
+
+.launch-splash--reduced .launch-splash__mark-scale,
+.launch-splash--reduced .launch-splash__squircle,
+.launch-splash--reduced .launch-splash__chevron-tl,
+.launch-splash--reduced .launch-splash__chevron-tr,
+.launch-splash--reduced .launch-splash__chevron-bl,
+.launch-splash--reduced .launch-splash__chevron-br,
+.launch-splash--reduced .launch-splash__core,
+.launch-splash--reduced .launch-splash__wordmark,
+.launch-splash--reduced .launch-splash__tagline {
+  animation: none;
+  opacity: 1;
+  transform: none;
+}
+
+.launch-splash--reduced.launch-splash--exiting,
+.launch-splash--reduced.launch-splash--skipping {
+  animation: none;
+  opacity: 0;
 }
 
 @layer components {

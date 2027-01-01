@@ -11,9 +11,27 @@ import {
 import fa from './fa.json'
 import en from './en.json'
 import ar from './ar.json'
+import es from './es.json'
+import fr from './fr.json'
+import de from './de.json'
+import tr from './tr.json'
+import ru from './ru.json'
+import zh from './zh.json'
 import { api } from '../lib/tauri'
 
-export type Lang = 'fa' | 'en' | 'ar'
+export type Lang = 'fa' | 'en' | 'ar' | 'es' | 'fr' | 'de' | 'tr' | 'ru' | 'zh'
+
+export const SUPPORTED_LANGS: readonly Lang[] = [
+  'fa',
+  'en',
+  'ar',
+  'es',
+  'fr',
+  'de',
+  'tr',
+  'ru',
+  'zh',
+]
 
 export function isRtlLang(lang: Lang): boolean {
   return lang === 'fa' || lang === 'ar'
@@ -25,6 +43,12 @@ const dictionaries: Record<Lang, Record<string, string>> = {
   fa: fa as Record<string, string>,
   en: en as Record<string, string>,
   ar: ar as Record<string, string>,
+  es: es as Record<string, string>,
+  fr: fr as Record<string, string>,
+  de: de as Record<string, string>,
+  tr: tr as Record<string, string>,
+  ru: ru as Record<string, string>,
+  zh: zh as Record<string, string>,
 }
 
 interface I18nContextValue {
@@ -59,13 +83,17 @@ export function translate(
 function detectInitialLang(): Lang {
   try {
     const saved = localStorage.getItem(LS_KEY)
-    if (saved === 'fa' || saved === 'en' || saved === 'ar') return saved
+    if (saved && (SUPPORTED_LANGS as readonly string[]).includes(saved)) {
+      return saved as Lang
+    }
   } catch {
     /* ignore */
   }
   const nav = typeof navigator !== 'undefined' ? navigator.language?.toLowerCase() ?? 'en' : 'en'
-  if (nav.startsWith('fa')) return 'fa'
-  if (nav.startsWith('ar')) return 'ar'
+  const prefix = nav.split('-')[0]
+  if ((SUPPORTED_LANGS as readonly string[]).includes(prefix)) {
+    return prefix as Lang
+  }
   return 'en'
 }
 

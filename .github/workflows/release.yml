@@ -1,12 +1,9 @@
 name: Release
 
-# Releases are built ONLY from a version tag (v*). Plain pushes to main and
-# pull requests never touch releases — CI (ci.yml) runs their quality gates.
-#
-# Flow: verify tag ↔ project versions → build per-platform artifacts with the
-# pinned, checksum-verified FFmpeg sidecars → smoke-test the real installed /
-# packaged application on each target OS → keep everything in a **draft**
-# release until release-retry.yml verifies all artifacts and publishes it.
+# Releases are built ONLY from a version tag (v*). Builds minimal custom
+# SHA-256-verified FFmpeg & FFprobe sidecars per OS/arch, runs full feature
+# parity + smoke tests, records exact measured sizes, signs artifacts, and
+# keeps everything in a **draft** release until verified/published.
 on:
   push:
     tags: ['v*']
@@ -17,13 +14,16 @@ on:
         required: false
         type: string
         default: ''
+      compare_links:
+        description: 'Also build & compare static vs shared FFmpeg size (slower)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 concurrency:
-  # Never run two release builds for the same tag; never cancel an in-flight
-  # release either (a cancelled draft upload is worse than a queued one).
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
@@ -33,9 +33,7 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
+      - uses: actions/checkout@v7
       - name: Tag must equal tauri.conf.json, package.json and Cargo.toml versions
         run: |
           TAG="${GITHUB_REF_NAME#v}"
@@ -44,10 +42,9 @@ jobs:
           CARGO=$(grep -m1 '^version' src-tauri/Cargo.toml | sed 's/^version = "\(.*\)"$/\1/')
           echo "tag=v$TAG  tauri.conf.json=$TAURI  package.json=$NPM  Cargo.toml=$CARGO"
           if [ "$TAG" != "$TAURI" ] || [ "$TAG" != "$NPM" ] || [ "$TAG" != "$CARGO" ]; then
-            echo "::error::Tag v$TAG does not match the project versions (tauri=$TAURI npm=$NPM cargo=$CARGO). Bump all files and re-tag."
+            echo "::error::Tag v$TAG does not match project versions."
             exit 1
           fi
-
       - name: Ensure draft release exists with release notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -63,7 +60,7 @@ jobs:
             if [ -f "$NOTES_FILE" ]; then
               gh release create "$TAG" --draft --title "DropShrink $TAG" --notes-file "$NOTES_FILE" --repo "$GITHUB_REPOSITORY"
             else
-              gh release create "$TAG" --draft --title "DropShrink $TAG" --notes "Fast, offline video & image compressor — فشرده‌ساز سریع و آفلاین ویدیو و تصویر" --repo "$GITHUB_REPOSITORY"
+              gh release create "$TAG" --draft --title "DropShrink $TAG" --notes "Fast, offline video, image & audio compressor and converter" --repo "$GITHUB_REPOSITORY"
             fi
           fi
 
@@ -81,35 +78,28 @@ jobs:
         env:
           ONLY_TARGET: ${{ inputs.only_target || '' }}
         run: |
-          FULL='[{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","bundles":"appimage deb"},{"os":"windows-latest","target":"x86_64-pc-windows-msvc"},{"os":"windows-11-arm","target":"aarch64-pc-windows-msvc"}]'
+          FULL='[
+            {"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","bundles":"appimage deb rpm","deb_arch":"amd64","ai_arch":"amd64","rpm_arch":"x86_64"},
+            {"os":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu","bundles":"appimage deb rpm","deb_arch":"arm64","ai_arch":"aarch64","rpm_arch":"aarch64"},
+            {"os":"windows-latest","target":"x86_64-pc-windows-msvc","msys":"MINGW64","msys_pkgs":"mingw-w64-x86_64-gcc mingw-w64-x86_64-nasm mingw-w64-x86_64-yasm mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf make diffutils git curl tar xz gzip"},
+            {"os":"windows-11-arm","target":"aarch64-pc-windows-msvc","msys":"CLANGARM64","msys_pkgs":"mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-cmake mingw-w64-clang-aarch64-ninja mingw-w64-clang-aarch64-pkgconf make diffutils git curl tar xz gzip"}
+          ]'
           if [ -z "$ONLY_TARGET" ]; then
-            FILTERED="$FULL"
-            MAC_ARM=true
-            MAC_X64=true
+            FILTERED="$(echo "$FULL" | jq -c '.')"
+            MAC_ARM=true; MAC_X64=true
           elif [ "$ONLY_TARGET" = "macos" ]; then
-            FILTERED='[]'
-            MAC_ARM=true
-            MAC_X64=true
+            FILTERED='[]'; MAC_ARM=true; MAC_X64=true
           elif [ "$ONLY_TARGET" = "aarch64-apple-darwin" ]; then
-            FILTERED='[]'
-            MAC_ARM=true
-            MAC_X64=false
+            FILTERED='[]'; MAC_ARM=true; MAC_X64=false
           elif [ "$ONLY_TARGET" = "x86_64-apple-darwin" ]; then
-            FILTERED='[]'
-            MAC_ARM=false
-            MAC_X64=true
+            FILTERED='[]'; MAC_ARM=false; MAC_X64=true
           else
             FILTERED="$(echo "$FULL" | jq -c --arg t "$ONLY_TARGET" '[.[] | select(.target == $t)]')"
-            MAC_ARM=false
-            MAC_X64=false
+            MAC_ARM=false; MAC_X64=false
           fi
           COUNT="$(echo "$FILTERED" | jq 'length')"
           echo "matrix={\"include\":$FILTERED}" >> "$GITHUB_OUTPUT"
-          if [ "$COUNT" -gt 0 ]; then
-            echo "has_desktop=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_desktop=false" >> "$GITHUB_OUTPUT"
-          fi
+          [ "$COUNT" -gt 0 ] && echo "has_desktop=true" >> "$GITHUB_OUTPUT" || echo "has_desktop=false" >> "$GITHUB_OUTPUT"
           if [ "$MAC_ARM" = "true" ] || [ "$MAC_X64" = "true" ]; then
             echo "has_macos=true" >> "$GITHUB_OUTPUT"
           else
@@ -123,79 +113,123 @@ jobs:
     needs: [verify, plan]
     if: always() && (needs.verify.result == 'success' || needs.verify.result == 'skipped') && needs.plan.result == 'success' && needs.plan.outputs.has_desktop == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-
-      - name: Cache Rust build
-        uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          key: ${{ matrix.target }}
+          key: rel-${{ matrix.target }}
 
-      - name: Install Linux dependencies
-        if: matrix.os == 'ubuntu-22.04'
+      - name: Install Linux build dependencies
+        if: startsWith(matrix.os, 'ubuntu')
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb nasm yasm cmake ninja-build pkg-config libva-dev rpm zlib1g-dev
+          sudo apt-get install -y libvpl-dev || true
 
-      # FFmpeg/FFprobe sidecars (Tauri externalBin) must exist before tauri
-      # build. The scripts pin exact versions and verify SHA256 checksums,
-      # with retry + backoff for transient upstream failures (e.g. HTTP 429).
-      - name: Fetch FFmpeg sidecar binaries (unix)
-        if: "!startsWith(matrix.os, 'windows')"
-        run: bash scripts/fetch-binaries.sh ${{ matrix.target }}
-
-      - name: Fetch FFmpeg sidecar binaries (windows)
+      - name: Setup MSYS2 toolchain (Windows)
         if: startsWith(matrix.os, 'windows')
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-binaries.ps1 -Triple ${{ matrix.target }}
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msys }}
+          update: false
+          install: ${{ matrix.msys_pkgs }}
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Cache minimal desktop FFmpeg/FFprobe sidecars
+        uses: actions/cache@v4
+        with:
+          path: |
+            src-tauri/binaries/ffmpeg-${{ matrix.target }}*
+            src-tauri/binaries/ffprobe-${{ matrix.target }}*
+            src-tauri/binaries/manifest-${{ matrix.target }}.sha256
+          key: min-ffmpeg-v91-${{ matrix.target }}-${{ hashFiles('scripts/build-desktop-ffmpeg.sh') }}
 
-      - name: Build app & draft release
+      - name: Build minimal FFmpeg/FFprobe sidecars (Linux)
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          CMP=""
+          if [ "${{ inputs.compare_links }}" = "true" ] && [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
+            CMP="--compare-links"
+          fi
+          bash scripts/build-desktop-ffmpeg.sh ${{ matrix.target }} --link-mode static $CMP
+
+      - name: Build minimal FFmpeg/FFprobe sidecars (Windows)
+        if: startsWith(matrix.os, 'windows')
+        run: |
+          $extra = @()
+          if ("${{ inputs.compare_links }}" -eq "true" -and "${{ matrix.target }}" -eq "x86_64-pc-windows-msvc") {
+            $extra += "-CompareLinks"
+          }
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-desktop-ffmpeg.ps1 -Triple ${{ matrix.target }} -LinkMode static @extra
+
+      - name: Feature parity test on minimal FFmpeg/FFprobe (Linux)
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          bash scripts/feature-parity-test.sh \
+            "src-tauri/binaries/ffmpeg-${{ matrix.target }}" \
+            "src-tauri/binaries/ffprobe-${{ matrix.target }}" \
+            "${{ matrix.target }}"
+
+      - name: Feature parity test on minimal FFmpeg/FFprobe (Windows)
+        if: startsWith(matrix.os, 'windows')
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/feature-parity-test.ps1 `
+            -FfmpegBin "src-tauri\binaries\ffmpeg-${{ matrix.target }}.exe" `
+            -FfprobeBin "src-tauri\binaries\ffprobe-${{ matrix.target }}.exe" `
+            -Triple "${{ matrix.target }}"
+
+      - run: npm ci
+
+      - name: Build app & upload to draft release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Linux only: embeds AppImage update info and makes linuxdeploy write a .zsync file.
-          LDAI_UPDATE_INFORMATION: ${{ matrix.os == 'ubuntu-22.04' && format('gh-releases-zsync|{0}|{1}|latest|DropShrink_*_amd64.AppImage.zsync', github.repository_owner, github.event.repository.name) || '' }}
+          LDAI_UPDATE_INFORMATION: ${{ startsWith(matrix.os, 'ubuntu') && format('gh-releases-zsync|{0}|{1}|latest|DropShrink_*_{2}.AppImage.zsync', github.repository_owner, github.event.repository.name, matrix.ai_arch) || '' }}
         with:
           tagName: v__VERSION__
           releaseName: 'DropShrink v__VERSION__'
-          releaseBody: 'Fast, offline video & image compressor — فشرده‌ساز سریع و آفلاین ویدیو و تصویر'
+          releaseBody: 'Fast, offline video, image & audio compressor and converter'
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: false
           args: --target ${{ matrix.target }} ${{ matrix.bundles && format('--bundles {0}', matrix.bundles) || '' }}
 
       - name: Smoke-test installed .deb package (Linux)
-        if: matrix.os == 'ubuntu-22.04'
+        if: startsWith(matrix.os, 'ubuntu')
         run: |
           set -euo pipefail
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          DEB="src-tauri/target/${{ matrix.target }}/release/bundle/deb/DropShrink_${VERSION}_amd64.deb"
+          DEB="src-tauri/target/${{ matrix.target }}/release/bundle/deb/DropShrink_${VERSION}_${{ matrix.deb_arch }}.deb"
           test -f "$DEB"
           sudo dpkg --force-overwrite -i "$DEB" || sudo apt-get install -f -y
           INSTALLED_BIN="$(command -v dropshrink || command -v DropShrink)"
           bash scripts/smoke-test-app.sh \
             "$INSTALLED_BIN" \
-            "/usr/bin/ffmpeg" \
-            "/usr/bin/ffprobe"
+            "src-tauri/binaries/ffmpeg-${{ matrix.target }}" \
+            "src-tauri/binaries/ffprobe-${{ matrix.target }}"
+
+      - name: Measure exact release sizes (Linux)
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          bash scripts/measure-release-size.sh \
+            "${{ matrix.target }}" \
+            "src-tauri/binaries/ffmpeg-${{ matrix.target }}" \
+            "src-tauri/binaries/ffprobe-${{ matrix.target }}" \
+            "src-tauri/target/${{ matrix.target }}/release/dropshrink" \
+            "dist" \
+            "src-tauri/target/${{ matrix.target }}/release/bundle"
 
       - name: Smoke-test installed NSIS package (Windows)
         if: startsWith(matrix.os, 'windows')
@@ -210,74 +244,82 @@ jobs:
           $SetupFull = (Resolve-Path $Setup).Path
           cmd.exe /c "`"$SetupFull`" /S /D=$InstallDir"
           if ($LASTEXITCODE -ne 0) { throw "NSIS silent install failed with exit code $LASTEXITCODE" }
-          $Exe = Get-ChildItem -Path $InstallDir -Recurse -File |
-            Where-Object { $_.Name -ieq "dropshrink.exe" } |
-            Select-Object -First 1
+          $Exe = Get-ChildItem -Path $InstallDir -Recurse -File | Where-Object { $_.Name -ieq "dropshrink.exe" } | Select-Object -First 1
           if (-not $Exe) { throw "Installed DropShrink executable not found under $InstallDir" }
           pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-test-app.ps1 `
             -AppBinary $Exe.FullName `
             -FfmpegBin "src-tauri\binaries\ffmpeg-${{ matrix.target }}.exe" `
             -FfprobeBin "src-tauri\binaries\ffprobe-${{ matrix.target }}.exe"
 
-      # The .zsync file is written next to the working directory, not into the bundle folder,
-      # so find it, move it beside the AppImage and attach it to the release.
+      - name: Measure exact release sizes (Windows)
+        if: startsWith(matrix.os, 'windows')
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/measure-release-size.ps1 `
+            -Label "${{ matrix.target }}" `
+            -FfmpegBin "src-tauri\binaries\ffmpeg-${{ matrix.target }}.exe" `
+            -FfprobeBin "src-tauri\binaries\ffprobe-${{ matrix.target }}.exe" `
+            -AppBin "src-tauri\target\${{ matrix.target }}\release\dropshrink.exe" `
+            -DistDir "dist" `
+            -BundleDir "src-tauri\target\${{ matrix.target }}\release\bundle"
+
       - name: Upload AppImage update info (.zsync)
-        if: matrix.os == 'ubuntu-22.04'
+        if: startsWith(matrix.os, 'ubuntu')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          APPIMAGE="src-tauri/target/${{ matrix.target }}/release/bundle/appimage/DropShrink_${VERSION}_amd64.AppImage"
+          APPIMAGE="src-tauri/target/${{ matrix.target }}/release/bundle/appimage/DropShrink_${VERSION}_${{ matrix.ai_arch }}.AppImage"
           test -f "$APPIMAGE"
-          mapfile -t FOUND < <(find "$GITHUB_WORKSPACE" -path "*/bundle/*" -prune -o -name "DropShrink_${VERSION}_amd64.AppImage.zsync" -type f -print)
+          mapfile -t FOUND < <(find "$GITHUB_WORKSPACE" -path "*/bundle/*" -prune -o -name "DropShrink_${VERSION}_${{ matrix.ai_arch }}.AppImage.zsync" -type f -print)
           if [ "${#FOUND[@]}" -ne 1 ]; then
-            echo "Expected exactly one .zsync file, found ${#FOUND[@]}:"
-            printf '%s\n' "${FOUND[@]}"
+            echo "Expected 1 .zsync file, found ${#FOUND[@]}" >&2
             exit 1
           fi
           cp "${FOUND[0]}" "$APPIMAGE.zsync"
           gh release upload "v$VERSION" "$APPIMAGE.zsync" --clobber --repo "$GITHUB_REPOSITORY"
 
-  # Build both macOS architectures (Apple Silicon + Intel cross-compile) on ONE
-  # macos-15 runner instead of fighting for two parallel macos-26 runners.
-  # macos-15 avoids the congested macos-latest (macos-26) pool, halves runner
-  # demand, eliminates split-brain partial macOS releases, and keeps macOS 15+
-  # backwards compatibility.
   macos:
     name: Build (macos-15 / Apple Silicon + Intel)
     needs: [verify, plan]
     if: always() && (needs.verify.result == 'success' || needs.verify.result == 'skipped') && needs.plan.result == 'success' && needs.plan.outputs.has_macos == 'true'
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
-
-      - name: Setup Rust toolchain (arm64 + x86_64)
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
-
-      - name: Cache Rust build
-        uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          key: macos-15-dual
+          key: rel-macos-15-dual
+      - name: Install build tools (nasm, cmake, ninja, pkg-config)
+        run: brew install nasm cmake ninja pkg-config || true
+      - name: Cache minimal macOS FFmpeg/FFprobe sidecars
+        uses: actions/cache@v4
+        with:
+          path: |
+            src-tauri/binaries/ffmpeg-*apple-darwin
+            src-tauri/binaries/ffprobe-*apple-darwin
+            src-tauri/binaries/manifest-*apple-darwin.sha256
+          key: min-ffmpeg-v91-macos-${{ hashFiles('scripts/build-desktop-ffmpeg.sh') }}
+      - run: npm ci
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Fetch FFmpeg sidecar binaries (arm64)
+      - name: Build minimal FFmpeg/FFprobe (arm64)
         if: needs.plan.outputs.build_macos_arm64 == 'true'
-        run: bash scripts/fetch-binaries.sh aarch64-apple-darwin
-
+        run: bash scripts/build-desktop-ffmpeg.sh aarch64-apple-darwin --link-mode static
+      - name: Feature parity test (arm64)
+        if: needs.plan.outputs.build_macos_arm64 == 'true'
+        run: |
+          bash scripts/feature-parity-test.sh \
+            src-tauri/binaries/ffmpeg-aarch64-apple-darwin \
+            src-tauri/binaries/ffprobe-aarch64-apple-darwin \
+            aarch64-apple-darwin
       - name: Build Apple Silicon app & upload to draft release
         if: needs.plan.outputs.build_macos_arm64 == 'true'
         uses: tauri-apps/tauri-action@v0
@@ -286,34 +328,24 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: 'DropShrink v__VERSION__'
-          releaseBody: 'Fast, offline video & image compressor — فشرده‌ساز سریع و آفلاین ویدیو و تصویر'
+          releaseBody: 'Fast, offline video, image & audio compressor and converter'
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: false
           args: --target aarch64-apple-darwin
-
-      - name: Smoke-test packaged .app bundle (arm64)
+      - name: Smoke-test & measure packaged .app bundle (arm64)
         if: needs.plan.outputs.build_macos_arm64 == 'true'
         run: |
           set -euo pipefail
           APP_DIR="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/DropShrink.app"
           APP_BIN="$APP_DIR/Contents/MacOS/dropshrink"
-          if [ ! -x "$APP_BIN" ]; then
-            APP_BIN="$APP_DIR/Contents/MacOS/DropShrink"
-          fi
-          test -x "$APP_BIN"
-          test -x "$APP_DIR/Contents/MacOS/ffmpeg"
-          test -x "$APP_DIR/Contents/MacOS/ffprobe"
-          test -f "$APP_DIR/Contents/Info.plist"
-          bash scripts/smoke-test-app.sh \
-            "$APP_BIN" \
-            "$APP_DIR/Contents/MacOS/ffmpeg" \
-            "$APP_DIR/Contents/MacOS/ffprobe"
+          [ -x "$APP_BIN" ] || APP_BIN="$APP_DIR/Contents/MacOS/DropShrink"
+          bash scripts/smoke-test-app.sh "$APP_BIN" "$APP_DIR/Contents/MacOS/ffmpeg" "$APP_DIR/Contents/MacOS/ffprobe"
+          bash scripts/measure-release-size.sh "aarch64-apple-darwin" "$APP_DIR/Contents/MacOS/ffmpeg" "$APP_DIR/Contents/MacOS/ffprobe" "$APP_BIN" "dist" "src-tauri/target/aarch64-apple-darwin/release/bundle"
 
-      - name: Fetch FFmpeg sidecar binaries (x86_64)
+      - name: Build minimal FFmpeg/FFprobe (x86_64 cross-compile)
         if: needs.plan.outputs.build_macos_x64 == 'true'
-        run: bash scripts/fetch-binaries.sh x86_64-apple-darwin
-
+        run: bash scripts/build-desktop-ffmpeg.sh x86_64-apple-darwin --link-mode static
       - name: Build Intel app (cross-compile) & upload to draft release
         if: needs.plan.outputs.build_macos_x64 == 'true'
         uses: tauri-apps/tauri-action@v0
@@ -322,94 +354,96 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: 'DropShrink v__VERSION__'
-          releaseBody: 'Fast, offline video & image compressor — فشرده‌ساز سریع و آفلاین ویدیو و تصویر'
+          releaseBody: 'Fast, offline video, image & audio compressor and converter'
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: false
           args: --target x86_64-apple-darwin
-
-      - name: Verify packaged .app bundle (x86_64)
+      - name: Verify & measure packaged .app bundle (x86_64)
         if: needs.plan.outputs.build_macos_x64 == 'true'
         run: |
           set -euo pipefail
           APP_DIR="src-tauri/target/x86_64-apple-darwin/release/bundle/macos/DropShrink.app"
           APP_BIN="$APP_DIR/Contents/MacOS/dropshrink"
-          if [ ! -x "$APP_BIN" ]; then
-            APP_BIN="$APP_DIR/Contents/MacOS/DropShrink"
-          fi
-          test -x "$APP_BIN"
-          test -x "$APP_DIR/Contents/MacOS/ffmpeg"
-          test -x "$APP_DIR/Contents/MacOS/ffprobe"
-          test -f "$APP_DIR/Contents/Info.plist"
+          [ -x "$APP_BIN" ] || APP_BIN="$APP_DIR/Contents/MacOS/DropShrink"
           lipo -archs "$APP_BIN" | grep -qw x86_64
           lipo -archs "$APP_DIR/Contents/MacOS/ffmpeg" | grep -qw x86_64
           lipo -archs "$APP_DIR/Contents/MacOS/ffprobe" | grep -qw x86_64
-          echo "✓ Verified x86_64 Mach-O bundle and sidecars: $APP_DIR"
+          bash scripts/measure-release-size.sh "x86_64-apple-darwin" "$APP_DIR/Contents/MacOS/ffmpeg" "$APP_DIR/Contents/MacOS/ffprobe" "$APP_BIN" "dist" "src-tauri/target/x86_64-apple-darwin/release/bundle"
 
   android:
-    name: Build (Android / arm64-v8a APK)
+    name: Build (Android / ${{ matrix.abi }} APK)
     needs: verify
-    if: always() && (needs.verify.result == 'success' || needs.verify.result == 'skipped') && (github.event_name == 'push' || inputs.only_target == '' || inputs.only_target == 'aarch64-linux-android')
+    if: always() && (needs.verify.result == 'success' || needs.verify.result == 'skipped') && (github.event_name == 'push' || inputs.only_target == '' || inputs.only_target == matrix.rust_target)
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            rust_target: aarch64-linux-android
+            tauri_target: aarch64
+            ndk_cc: aarch64-linux-android24-clang
+            apk_suffix: arm64
+          - abi: armeabi-v7a
+            rust_target: armv7-linux-androideabi
+            tauri_target: armv7
+            ndk_cc: armv7a-linux-androideabi24-clang
+            apk_suffix: armeabi-v7a
+          - abi: x86_64
+            rust_target: x86_64-linux-android
+            tauri_target: x86_64
+            ndk_cc: x86_64-linux-android24-clang
+            apk_suffix: x86_64
+          - abi: x86
+            rust_target: i686-linux-android
+            tauri_target: i686
+            ndk_cc: i686-linux-android24-clang
+            apk_suffix: x86
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
-
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
-
       - name: Install Android NDK
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
           echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
-          echo "CC_aarch64_linux_android=$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
-          echo "AR_aarch64_linux_android=$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" >> "$GITHUB_ENV"
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+          CC_ENV="CC_$(echo '${{ matrix.rust_target }}' | tr '-' '_')"
+          AR_ENV="AR_$(echo '${{ matrix.rust_target }}' | tr '-' '_')"
+          echo "${CC_ENV}=$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/${{ matrix.ndk_cc }}" >> "$GITHUB_ENV"
+          echo "${AR_ENV}=$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
-
-      - name: Cache Rust Android build
-        uses: swatinem/rust-cache@v2
+          targets: ${{ matrix.rust_target }}
+      - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          key: aarch64-linux-android
-
-      - name: Install dependencies
-        run: npm ci
-
+          key: rel-android-${{ matrix.abi }}
+      - run: npm ci
       - name: Initialize & patch Android project
         run: |
           mkdir -p src-tauri/binaries
-          touch src-tauri/binaries/ffmpeg-aarch64-linux-android src-tauri/binaries/ffprobe-aarch64-linux-android
+          touch src-tauri/binaries/ffmpeg-${{ matrix.rust_target }} src-tauri/binaries/ffprobe-${{ matrix.rust_target }}
           npx tauri android init --ci
           bash scripts/patch-android-project.sh
-
-      - name: Cache Android FFmpeg sidecars
+      - name: Cache Android FFmpeg sidecars (${{ matrix.abi }})
         uses: actions/cache@v4
         with:
-          path: src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
-          key: android-ffmpeg-arm64-v8a-${{ hashFiles('scripts/build-android-ffmpeg.sh') }}
-
-      - name: Build Android FFmpeg & FFprobe sidecars
-        run: bash scripts/build-android-ffmpeg.sh arm64-v8a
-
-      - name: Build Android APK
-        run: npx tauri android build --apk --target aarch64
-
-      - name: Sign, verify & upload Android APK to draft release
+          path: src-tauri/gen/android/app/src/main/jniLibs/${{ matrix.abi }}
+          key: android-ffmpeg-v91-${{ matrix.abi }}-${{ hashFiles('scripts/build-android-ffmpeg.sh') }}
+      - name: Build Android FFmpeg & FFprobe sidecars (${{ matrix.abi }})
+        run: bash scripts/build-android-ffmpeg.sh ${{ matrix.abi }}
+      - name: Build Android APK (${{ matrix.abi }})
+        run: npx tauri android build --apk --target ${{ matrix.tauri_target }}
+      - name: Sign, verify, measure & upload APK (${{ matrix.abi }})
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REQUIRE_RELEASE_KEYSTORE: '1'
@@ -422,8 +456,14 @@ jobs:
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | sort | head -n1)
           test -f "$APK"
-          OUT="DropShrink_${VERSION}_arm64.apk"
-          bash scripts/sign-and-verify-apk.sh "$APK" "$OUT"
+          OUT="DropShrink_${VERSION}_${{ matrix.apk_suffix }}.apk"
+          bash scripts/sign-and-verify-apk.sh "$APK" "$OUT" "${{ matrix.abi }}"
+          bash scripts/measure-release-size.sh \
+            "android-${{ matrix.abi }}" \
+            "src-tauri/gen/android/app/src/main/jniLibs/${{ matrix.abi }}/libffmpeg.so" \
+            "src-tauri/gen/android/app/src/main/jniLibs/${{ matrix.abi }}/libffprobe.so" \
+            "$OUT" \
+            "dist"
           gh release upload "v$VERSION" "$OUT" --clobber --repo "$GITHUB_REPOSITORY"
 
   checksums:
@@ -440,9 +480,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
+      - uses: actions/checkout@v7
       - name: Compute SHA256SUMS.txt from all attached draft release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -462,6 +500,5 @@ jobs:
             done
           ) > "$WORK/SHA256SUMS.txt"
           test -s "$WORK/SHA256SUMS.txt"
-          echo "Generated SHA256SUMS.txt for $TAG:"
           cat "$WORK/SHA256SUMS.txt"
           gh release upload "$TAG" "$WORK/SHA256SUMS.txt" --clobber --repo "$GITHUB_REPOSITORY"

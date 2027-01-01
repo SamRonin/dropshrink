@@ -1,7 +1,7 @@
 {
   "name": "dropshrink",
   "private": true,
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Fast, offline drag-and-drop video, image & audio compressor and converter powered by FFmpeg — فشرده‌ساز و مبدل آفلاین ویدیو، تصویر و صدا",
   "type": "module",
   "scripts": {

@@ -7,6 +7,19 @@
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, interactive-widget=resizes-content, viewport-fit=cover"
     />
     <meta name="color-scheme" content="dark light" />
+    <style>
+      :where(html, body) {
+        background-color: #09090b;
+      }
+      @media (prefers-color-scheme: light) {
+        :where(html:not([data-theme='dark']), html:not([data-theme='dark']) body) {
+          background-color: #f3f4f6;
+        }
+      }
+      :where(html[data-theme='light'], html[data-theme='light'] body) {
+        background-color: #f3f4f6;
+      }
+    </style>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>DropShrink</title>
   </head>
