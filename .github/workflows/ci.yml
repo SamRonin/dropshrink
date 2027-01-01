@@ -229,8 +229,9 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - name: Install Android NDK
+      - name: Install Android NDK & nasm
         run: |
+          sudo apt-get update && sudo apt-get install -y nasm
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
           echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"

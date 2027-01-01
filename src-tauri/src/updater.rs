@@ -1136,10 +1136,7 @@ mod tests {
 - **Faster** and smaller
 <!-- /updater-summary:en -->
 Full long release notes here...";
-        assert_eq!(
-            extract_updater_summary(body, "fa"),
-            "- **سریع‌تر** و سبک‌تر"
-        );
+        assert_eq!(extract_updater_summary(body, "fa"), "- **سریع‌تر** و سبک‌تر");
         assert_eq!(
             extract_updater_summary(body, "en"),
             "- **Faster** and smaller"
@@ -1158,10 +1155,11 @@ Full long release notes here...";
 
     #[test]
     fn verify_magic_bytes_accepts_rpm_header() {
-        assert!(
-            verify_magic_bytes("DropShrink-0.9.0-1.x86_64.rpm", &[0xED, 0xAB, 0xEE, 0xDB, 0, 0])
-                .is_ok()
-        );
+        assert!(verify_magic_bytes(
+            "DropShrink-0.9.0-1.x86_64.rpm",
+            &[0xED, 0xAB, 0xEE, 0xDB, 0, 0]
+        )
+        .is_ok());
         assert!(verify_magic_bytes("DropShrink-0.9.0-1.x86_64.rpm", b"nope").is_err());
     }
 }
